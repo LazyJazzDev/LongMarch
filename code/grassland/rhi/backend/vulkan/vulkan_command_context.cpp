@@ -109,8 +109,10 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
     constexpr VkAccessFlags writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                                      VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    // Equal layouts still need a memory dependency for write-after-write/read uses.
-    if (current.layout != layout || (current.access & writes) || (current.access && (access & writes))) {
+    // Equal layouts still need dependencies for writes and for making older
+    // writes visible to a newly introduced read stage or access type.
+    if (current.layout != layout || (current.access & writes) || (current.access && (access & writes)) ||
+        (stages & ~current.stages) || (access & ~current.access)) {
       VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       barrier.oldLayout = current.layout;
       barrier.newLayout = layout;
@@ -818,14 +820,11 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
     end_rendering(command_);
   else
     vkCmdEndRenderPass(command_);
-  // Make reads in this scope complete before later buffer writes, including buffers
-  // first bound inside the scope. Buffer bindings do not change image layouts.
-  VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  barrier.srcAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier,
-                       0, nullptr, 0, nullptr);
+  // Graphics bindings can read or write buffers without changing their tracked
+  // state inside the scope. Invalidate read-only shortcuts so the next use emits
+  // its dependency; the next rendering scope already has a global dependency.
+  for (auto &[buffer, state] : buffer_states_)
+    state = {VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
   render_target_ = nullptr;
   for (auto color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment).Get();

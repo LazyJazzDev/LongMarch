@@ -596,6 +596,63 @@ TEST_P(RhiBuffer, ReadPromotionPreservesWritesAndSubmissionBoundaries) {
   }
 }
 
+TEST_P(RhiBuffer, GraphicsWritesInvalidateEarlierTransferReads) {
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  const std::string source = R"(
+    RHI_RW_STRUCTURED_BUFFER(0, 0, uint, values);
+    float4 VSMain(uint id:SV_VertexID):SV_Position {
+      return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0, 1);
+    }
+    float4 PSMain(float4 position:SV_Position):SV_Target0 {
+      uint index = uint(position.y) * 2 + uint(position.x);
+      values[index] = index + 41;
+      return float4(1, 0, 0, 1);
+    }
+  )";
+  ObjPtr<IShader> vs = device->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.rasterizer.cull_mode = CULL_MODE_NONE;
+  desc.pipeline_layout.groups = {{{{0, BINDING_RW_STRUCTURED_BUFFER, 1, SHADER_VISIBILITY_FRAGMENT, 4}}}};
+  ObjPtr<IProgram> program = device->CreateProgram(desc);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(desc.pipeline_layout.groups[0]);
+  ObjPtr<IBuffer> values = device->CreateBuffer({16});
+  ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ASSERT_TRUE(program && group && values && image);
+  ASSERT_TRUE(group->BindResource(0, values.Get()));
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  std::array<uint32_t, 4> initial{};
+  ASSERT_TRUE(commands->CmdUploadBuffer(values.Get(), 0, initial.data(), sizeof(initial)));
+  // Establish a tracked transfer read before a write through a graphics binding.
+  ObjPtr<IDownloadToken> before = commands->CmdDownloadBuffer(values.Get(), 0, 16);
+  ASSERT_TRUE(before);
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBeginRendering(
+      {{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 0, 0, 1}}}}));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 2, 2, 0, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 2, 2}));
+  ASSERT_TRUE(commands->CmdDraw(3));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ObjPtr<IDownloadToken> after = commands->CmdDownloadBuffer(values.Get(), 0, 16);
+  ASSERT_TRUE(after);
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  std::array<uint32_t, 4> actual{};
+  ASSERT_TRUE(before->CopyTo(actual.data(), sizeof(actual)));
+  EXPECT_EQ(actual, initial);
+  ASSERT_TRUE(after->CopyTo(actual.data(), sizeof(actual)));
+  for (uint32_t i = 0; i < actual.size(); ++i)
+    EXPECT_EQ(actual[i], i + 41);
+}
+
 TEST_P(RhiBuffer, ComputeDispatchUsesReflectedThreeDimensionalThreadgroups) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
