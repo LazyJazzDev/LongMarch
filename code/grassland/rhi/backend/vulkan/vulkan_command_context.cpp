@@ -659,6 +659,7 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command_, &begin, VK_SUBPASS_CONTENTS_INLINE);
   }
+  graphics_scope_seen_ = true;
   render_target_ = images.front();
   return true;
 }
@@ -853,6 +854,14 @@ bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
     return true;
   }  // Graphics buffer accesses are synchronized by the explicit scope boundaries.
   auto known = buffer_states_.find(buffer);
+  // Prior submissions establish availability/visibility through EndRecording's
+  // global dependency or the submission's semaphore waits. Until graphics may
+  // introduce untracked buffer accesses, first use needs no duplicate barrier.
+  // Host reads still require an explicit device-to-host dependency.
+  if (!graphics_scope_seen_ && known == buffer_states_.end() && !(stages & VK_PIPELINE_STAGE_HOST_BIT)) {
+    buffer_states_.emplace(buffer, BufferState{stages, access});
+    return true;
+  }
   constexpr VkAccessFlags reads =
       VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
   if (known != buffer_states_.end() && (known->second.access & ~reads) == 0 && (access & ~reads) == 0) {
