@@ -115,6 +115,13 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
       const uint32_t index = plane * levels + mip;
       auto &current = states[index];
       if (current != state) {
+        // Read-only buffer uses promote from COMMON without a GPU synchronization.
+        // Keep tracking the promoted state so a later write still gets a barrier.
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && current == D3D12_RESOURCE_STATE_COMMON &&
+            (state & D3D12_RESOURCE_STATE_GENERIC_READ) == state) {
+          current = state;
+          continue;
+        }
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition.pResource = resource;
@@ -282,8 +289,13 @@ bool D3D12CommandContextImpl::EndRecording() {
     return false;
   }
 #endif
-  // Restore each resource to its own creation-time default, including non-presented images.
+  // Each submission executes one command list. Buffers decay to COMMON after
+  // ExecuteCommandLists, including explicitly transitioned buffers. Do not force
+  // a GPU synchronization for that free decay. Other defaults still need restoring.
   for (auto &entry : resource_states_) {
+    if (entry.second.default_state == D3D12_RESOURCE_STATE_COMMON &&
+        entry.first->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+      continue;
     if (!TransitionResource(entry.first, entry.second.default_state, entry.second.default_state))
       return false;
   }
