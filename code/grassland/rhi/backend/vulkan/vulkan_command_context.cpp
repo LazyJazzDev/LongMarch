@@ -828,8 +828,14 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
   render_target_ = nullptr;
   for (auto color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment).Get();
-    if (!TransitionImage(image, image->DefaultLayout(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+    // Make completed color writes available for sampling without imposing a
+    // generic memory-write dependency between every post-processing pass.
+    // Other uses retain their explicit transition or rendering-scope dependency.
+    const auto layout = image->DefaultLayout();
+    const VkAccessFlags access = layout == VK_IMAGE_LAYOUT_GENERAL
+                                     ? VK_ACCESS_SHADER_READ_BIT
+                                     : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if (!TransitionImage(image, layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access))
       return false;
   }
   rendering_ = {};
