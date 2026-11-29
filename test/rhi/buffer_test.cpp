@@ -533,6 +533,69 @@ TEST_P(RhiBuffer, ComputeDispatchDependenciesAndBindingSnapshots) {
     EXPECT_EQ(actual[i], i * 4 + 3);
 }
 
+TEST_P(RhiBuffer, ReadPromotionPreservesWritesAndSubmissionBoundaries) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  const std::string source = R"(
+    RHI_STRUCTURED_BUFFER(0, 0, uint, inputValues);
+    RHI_RW_STRUCTURED_BUFFER(0, 1, uint, outputValues);
+    [numthreads(4, 1, 1)] void CSMain(uint3 id : SV_DispatchThreadID) {
+      outputValues[id.x] = inputValues[id.x] * 2 + 1;
+    }
+  )";
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(source, "CSMain", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader);
+  ComputeProgramDesc desc;
+  desc.compute_shader = shader.Get();
+  desc.pipeline_layout.groups = {{{{0, BINDING_STRUCTURED_BUFFER, 1, SHADER_VISIBILITY_COMPUTE, 4},
+                                   {1, BINDING_RW_STRUCTURED_BUFFER, 1, SHADER_VISIBILITY_COMPUTE, 4}}}};
+  ObjPtr<IComputeProgram> program = device->CreateComputeProgram(desc);
+  ASSERT_TRUE(program);
+  ObjPtr<IBuffer> input = device->CreateBuffer({64});
+  ObjPtr<IBuffer> output = device->CreateBuffer({64});
+  ASSERT_TRUE(input && output);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(desc.pipeline_layout.groups[0]);
+  ASSERT_TRUE(group);
+  ASSERT_TRUE(group->BindResource(0, input.Get()));
+  ASSERT_TRUE(group->BindResource(1, output.Get()));
+  std::array<uint32_t, 16> expected{};
+  for (uint32_t i = 0; i < expected.size(); ++i)
+    expected[i] = i;
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands->CmdUploadBuffer(input.Get(), 0, expected.data(), sizeof(expected)));
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  for (int submission = 0; submission < 3; ++submission) {
+    commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
+    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    // The first read may promote from COMMON. Subsequent writes and reads in
+    // this same command list must retain their explicit dependencies.
+    ASSERT_TRUE(commands->CmdDispatch(4));
+    ASSERT_TRUE(commands->CmdCopyBuffer(output.Get(), 0, input.Get(), 0, 64));
+    ASSERT_TRUE(commands->CmdDispatch(4));
+    ASSERT_TRUE(commands->CmdCopyBuffer(output.Get(), 0, input.Get(), 0, 64));
+    done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    // A separate submission starts from the decayed buffer state.
+    commands = queue->CreateCommandContext();
+    ObjPtr<IDownloadToken> downloaded = commands->CmdDownloadBuffer(input.Get(), 0, 64);
+    ASSERT_TRUE(downloaded);
+    done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    std::array<uint32_t, 16> actual{};
+    ASSERT_TRUE(downloaded->CopyTo(actual.data(), sizeof(actual)));
+    for (size_t i = 0; i < expected.size(); ++i) {
+      expected[i] = expected[i] * 4 + 3;
+      EXPECT_EQ(actual[i], expected[i]);
+    }
+  }
+}
+
 TEST_P(RhiBuffer, ComputeDispatchUsesReflectedThreeDimensionalThreadgroups) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
