@@ -43,6 +43,18 @@
 #if defined(LONGMARCH_D3D12_ENABLED) || defined(LONGMARCH_VULKAN_ENABLED) || defined(LONGMARCH_METAL_ENABLED)
 namespace grassland::rhi {
 namespace {
+uint64_t BufferArrayTestAlignment(IDevice *device) {
+  // Keep float4 elements aligned, and honor stricter native descriptor limits.
+#if defined(LONGMARCH_VULKAN_ENABLED)
+  if (auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device)) {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(native->NativePhysicalDevice(), &properties);
+    return std::max<uint64_t>(16, properties.limits.minStorageBufferOffsetAlignment);
+  }
+#endif
+  return 16;
+}
+
 template <size_t N>
 void ReadPixel(IDevice *device, IImage *image, BackendAPI api, uint32_t x, uint32_t y, std::array<uint8_t, N> &output) {
 #if defined(LONGMARCH_METAL_ENABLED)
@@ -1329,7 +1341,8 @@ TEST_P(RhiImage, BindingVersionsPreserveRangesAndArraysAcrossHeapPages) {
   ObjPtr<IImage> red = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
   ObjPtr<IImage> green = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
   ObjPtr<IBuffer> uniform = device->CreateBuffer({512});
-  ObjPtr<IBuffer> factors = device->CreateBuffer({256});
+  const uint64_t factor_offset = BufferArrayTestAlignment(device.Get());
+  ObjPtr<IBuffer> factors = device->CreateBuffer({std::max<uint64_t>(256, factor_offset + 16)});
   ASSERT_TRUE(target && red && green && uniform && factors);
   const std::string source = R"(
     struct Selection { uint textureIndex; };
@@ -1363,7 +1376,10 @@ TEST_P(RhiImage, BindingVersionsPreserveRangesAndArraysAcrossHeapPages) {
   ASSERT_TRUE(material);
   ASSERT_TRUE(material->BindResource(7, std::vector<IImage *>{red.Get(), green.Get()}));
   ASSERT_TRUE(material->BindResource(9, ObjPtr<ISampler>(device->CreateSampler(SamplerDesc{})).Get()));
-  ASSERT_TRUE(material->BindResource(11, std::vector<BufferView>{{factors.Get(), 0, 16}, {factors.Get(), 16, 16}}));
+  if (16 % factor_offset != 0)
+    EXPECT_FALSE(material->BindResource(11, std::vector<BufferView>{{factors.Get(), 0, 16}, {factors.Get(), 16, 16}}));
+  ASSERT_TRUE(
+      material->BindResource(11, std::vector<BufferView>{{factors.Get(), 0, 16}, {factors.Get(), factor_offset, 16}}));
   // Fork only the buffer binding, then destroy the source version. Copied image
   // and sampler descriptors must keep their native handles valid for GPU use.
   WithNativeBindingGroup(material.Get(), [&](auto *native) {
@@ -1378,9 +1394,10 @@ TEST_P(RhiImage, BindingVersionsPreserveRangesAndArraysAcrossHeapPages) {
   ASSERT_TRUE(commands->CmdUploadImage(green.Get(), &green_pixel, 4));
   std::array<uint32_t, 128> constants{};
   constants[64] = 1;
-  const float values[] = {0, 0, 0, 0, 1, 1, 1, 1};
+  const float zero[] = {0, 0, 0, 0}, one[] = {1, 1, 1, 1};
   ASSERT_TRUE(commands->CmdUploadBuffer(uniform.Get(), 0, constants.data(), sizeof(constants)));
-  ASSERT_TRUE(commands->CmdUploadBuffer(factors.Get(), 0, values, sizeof(values)));
+  ASSERT_TRUE(commands->CmdUploadBuffer(factors.Get(), 0, zero, sizeof(zero)));
+  ASSERT_TRUE(commands->CmdUploadBuffer(factors.Get(), factor_offset, one, sizeof(one)));
   ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(1, material.Get()));
   // Changes after binding must not affect this context, including render-pass restarts.
@@ -1908,7 +1925,9 @@ TEST_P(RhiImage, BindingArraysExposeCapturedBufferViewLengths) {
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ObjPtr<IImage> target = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IBuffer> buffer = device->CreateBuffer({1024});
+  const uint64_t alignment = BufferArrayTestAlignment(device.Get());
+  const uint64_t structured_offset = 512 + alignment, raw_offset = 768 + alignment;
+  ObjPtr<IBuffer> buffer = device->CreateBuffer({std::max<uint64_t>(1024, raw_offset + 8)});
   ASSERT_TRUE(buffer && target && queue);
   const std::string source = R"(
     struct Color {float4 value;};
@@ -1939,8 +1958,13 @@ TEST_P(RhiImage, BindingArraysExposeCapturedBufferViewLengths) {
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(desc.pipeline_layout.groups[0]);
   ASSERT_TRUE(group);
   ASSERT_TRUE(group->BindResource(7, std::vector<BufferView>{{buffer.Get(), 0, 256}, {buffer.Get(), 256, 256}}));
-  ASSERT_TRUE(group->BindResource(2, std::vector<BufferView>{{buffer.Get(), 512, 16}, {buffer.Get(), 528, 32}}));
-  ASSERT_TRUE(group->BindResource(9, std::vector<BufferView>{{buffer.Get(), 768, 4}, {buffer.Get(), 784, 8}}));
+  if (528 % alignment != 0)
+    EXPECT_FALSE(group->BindResource(2, std::vector<BufferView>{{buffer.Get(), 512, 16}, {buffer.Get(), 528, 32}}));
+  if (784 % alignment != 0)
+    EXPECT_FALSE(group->BindResource(9, std::vector<BufferView>{{buffer.Get(), 768, 4}, {buffer.Get(), 784, 8}}));
+  ASSERT_TRUE(
+      group->BindResource(2, std::vector<BufferView>{{buffer.Get(), 512, 16}, {buffer.Get(), structured_offset, 32}}));
+  ASSERT_TRUE(group->BindResource(9, std::vector<BufferView>{{buffer.Get(), 768, 4}, {buffer.Get(), raw_offset, 8}}));
   std::array<float, 256> data{};
   data[64] = data[67] = 1;
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
@@ -1949,8 +1973,9 @@ TEST_P(RhiImage, BindingArraysExposeCapturedBufferViewLengths) {
   ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
   // Both the size table and uniform array must remain those captured at BindGroup.
-  ASSERT_TRUE(group->BindResource(2, std::vector<BufferView>{{buffer.Get(), 512, 32}, {buffer.Get(), 528, 16}}));
-  ASSERT_TRUE(group->BindResource(9, std::vector<BufferView>{{buffer.Get(), 768, 8}, {buffer.Get(), 784, 4}}));
+  ASSERT_TRUE(
+      group->BindResource(2, std::vector<BufferView>{{buffer.Get(), 512, 32}, {buffer.Get(), structured_offset, 16}}));
+  ASSERT_TRUE(group->BindResource(9, std::vector<BufferView>{{buffer.Get(), 768, 8}, {buffer.Get(), raw_offset, 4}}));
   ASSERT_TRUE(group->BindResource(7, std::vector<BufferView>{{buffer.Get(), 256, 256}, {buffer.Get(), 0, 256}}));
   group.Release();
   ASSERT_TRUE(commands->CmdBeginRendering(
