@@ -1,12 +1,14 @@
 #include "grassland/rhi/backend/backend_shader_cache.h"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif
 
 #include "grassland/rhi/backend/backend_util.h"
+#include "grassland/util/log.h"
 #include "grassland/util/sha256.h"
 
 namespace grassland::rhi::backend {
@@ -38,9 +40,61 @@ bool ValidKey(const std::string &key) {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
   });
 }
+
+// A directory reservation gives each writer exclusive ownership of its temporary
+// file, including across processes. Readers only ever see complete payloads.
+bool WriteRuntimeCache(const std::string &key, const std::vector<uint8_t> &data) {
+  std::error_code ec;
+  std::filesystem::path reservation;
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    auto candidate = settings.directory /
+                     (key + ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (std::filesystem::create_directory(candidate, ec)) {
+      reservation = std::move(candidate);
+      break;
+    }
+    if (ec)
+      break;
+  }
+  if (reservation.empty()) {
+    LogWarning("Runtime shader cache is not writable: " + settings.directory.string());
+    return true;
+  }
+  const auto temp = reservation / "payload";
+  std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+  file << ShaderCacheKey({std::string(data.begin(), data.end())});
+  file.write(reinterpret_cast<const char *>(data.data()), data.size());
+  file.close();
+  if (file) {
+    const auto path = settings.directory / key;
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+      // Windows does not replace an existing destination. Keep a valid winner
+      // from another writer; replace only a missing or corrupt cache entry.
+      std::vector<uint8_t> existing;
+      if (!ReadShaderCache(key, existing)) {
+        std::filesystem::remove(path, ec);
+        std::filesystem::rename(temp, path, ec);
+      } else {
+        ec.clear();
+      }
+    }
+    if (ec)
+      LogWarning("Cannot finalize runtime shader cache " + key + ": " + ec.message());
+  } else {
+    LogWarning("Cannot write runtime shader cache " + key);
+  }
+  std::filesystem::remove(temp, ec);
+  std::filesystem::remove(reservation, ec);
+  return true;
+}
 }  // namespace
 
 bool ConfigureShaderCache(const ShaderCacheSettings &value) {
+  if (value.runtime_cache && value.read_only) {
+    ReportError(-1, "Runtime shader caching requires writable mode");
+    return false;
+  }
   if (!value.directory.empty()) {
     std::error_code error;
     if (!value.read_only)
@@ -93,7 +147,8 @@ bool ReadShaderCache(const std::string &key, std::vector<uint8_t> &data) {
   }
   auto n = file.tellg();
   if (n < 64 || n > 128 * 1024 * 1024) {
-    ReportError(-1, "Invalid shader cache size: " + key);
+    if (!settings.runtime_cache)
+      ReportError(-1, "Invalid shader cache size: " + key);
     return false;
   }
   file.seekg(0);
@@ -102,7 +157,8 @@ bool ReadShaderCache(const std::string &key, std::vector<uint8_t> &data) {
   std::vector<uint8_t> bytes(static_cast<size_t>(n) - 64);
   file.read(reinterpret_cast<char *>(bytes.data()), bytes.size());
   if (!file || ShaderCacheKey({std::string(bytes.begin(), bytes.end())}) != digest) {
-    ReportError(-1, "Corrupt shader cache: " + key);
+    if (!settings.runtime_cache)
+      ReportError(-1, "Corrupt shader cache: " + key);
     return false;
   }
   data = std::move(bytes);
@@ -114,6 +170,8 @@ bool WriteShaderCache(const std::string &key, const std::vector<uint8_t> &data) 
     return false;
   if (settings.directory.empty() || settings.read_only)
     return true;
+  if (settings.runtime_cache)
+    return WriteRuntimeCache(key, data);
   auto path = settings.directory / key;
   auto temp = path.string() + ".tmp";
   std::ofstream file(temp, std::ios::binary | std::ios::trunc);
