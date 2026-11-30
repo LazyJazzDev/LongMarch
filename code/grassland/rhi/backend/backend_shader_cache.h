@@ -8,8 +8,8 @@
 namespace grassland::rhi::backend {
 typedef enum { Native, Windows, MacOS, Linux, IOS, OHOS } ShaderTargetPlatform;
 
-// Per-thread offline bundle configuration. Prepare and replay must use the same
-// shader sources, compiler version, platform macros and pipeline layouts.
+// Per-thread shader cache configuration. Offline bundle preparation and replay
+// must use the same sources, compiler version, platform macros and layouts.
 struct ShaderCacheSettings {
   std::filesystem::path directory;
   bool read_only{true};
@@ -24,9 +24,10 @@ struct ShaderCacheSettings {
 };
 
 // Configure before creating shaders/programs on this thread. Keep the target
-// policy unchanged while using those programs/bindings. Preparation is a single
-// writer operation; regenerate the entire bundle when sources/includes or the
-// host compiler change. An empty directory disables caching in online builds.
+// policy unchanged while using those programs/bindings. Offline preparation is a
+// single writer operation; regenerate its entire bundle when sources/includes or
+// the host compiler change. Runtime caching permits concurrent writers and
+// recompiles on a miss. An empty directory disables caching in online builds.
 // Failure leaves the previous configuration unchanged.
 bool ConfigureShaderCache(const ShaderCacheSettings &settings);
 const ShaderCacheSettings &GetShaderCacheSettings();
