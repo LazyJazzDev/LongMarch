@@ -20,13 +20,15 @@ static bool CompileMetal(const IShader *shader,
                          std::string &entry,
                          std::array<uint32_t, 3> *threads,
                          bool tier1) {
-  const std::string key =
+  std::string key =
       "msl-" +
       ShaderCacheKey({"rhi-msl-v6", LONGMARCH_SHADER_CACHE_ABI, shader->GetPreprocessedCode(), shader->GetEntry(),
                       std::to_string(shader->GetStage()), ShaderMacroHeader(layout, BACKEND_API_VULKAN, attributes),
                       ShaderBindingLayoutKey(layout),
                       GetShaderCacheSettings().ios ? "ios-simdgroup" : (tier1 ? "macos-tier1" : "macos")});
   std::vector<uint8_t> cached;
+  if (GetShaderCacheSettings().runtime_cache)
+    key = "msl-" + ShaderCacheKey({key, RuntimeShaderCompilerIdentity()});
   if ((GetShaderCacheSettings().read_only || GetShaderCacheSettings().runtime_cache) && ReadShaderCache(key, cached)) {
     auto split = std::find(cached.begin(), cached.end(), uint8_t{0});
     if (split != cached.end() && (!threads || ReadShaderThreadGroup(key, *threads))) {
