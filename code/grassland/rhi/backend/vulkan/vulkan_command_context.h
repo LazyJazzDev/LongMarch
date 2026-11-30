@@ -117,6 +117,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool compute_active_{};
   IVulkanRayTracingProgram *ray_program_{};
   const PipelineLayoutDesc *binding_layout_{};
+  bool graphics_scope_seen_{};
   IVulkanImage *render_target_{};
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};

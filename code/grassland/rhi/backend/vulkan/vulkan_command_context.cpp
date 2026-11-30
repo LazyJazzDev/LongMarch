@@ -102,13 +102,17 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
           .try_emplace(image, levels,
                        ImageState{image->DefaultLayout(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, default_access})
           .first->second;
+  std::vector<VkImageMemoryBarrier> barriers;
+  VkPipelineStageFlags source_stages = 0;
   for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
     auto &current = states[mip];
     constexpr VkAccessFlags writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                                      VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    // Equal layouts still need a memory dependency for write-after-write/read uses.
-    if (current.layout != layout || (current.access & writes) || (current.access && (access & writes))) {
+    // Equal layouts still need dependencies for writes and for making older
+    // writes visible to a newly introduced read stage or access type.
+    if (current.layout != layout || (current.access & writes) || (current.access && (access & writes)) ||
+        (stages & ~current.stages) || (access & ~current.access)) {
       VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
       barrier.oldLayout = current.layout;
       barrier.newLayout = layout;
@@ -117,13 +121,23 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
       barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       barrier.image = image->NativeImage();
       barrier.subresourceRange = {image->Aspect(), mip, 1, 0, 1};
-      vkCmdPipelineBarrier(command_, current.stages, stages, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+      source_stages |= current.stages;
+      if (!barriers.empty() && barriers.back().oldLayout == barrier.oldLayout &&
+          barriers.back().srcAccessMask == barrier.srcAccessMask &&
+          barriers.back().subresourceRange.baseMipLevel + barriers.back().subresourceRange.levelCount == mip) {
+        ++barriers.back().subresourceRange.levelCount;
+      } else {
+        barriers.push_back(barrier);
+      }
       current = {layout, stages, access};
     } else {
       current.stages |= stages;
       current.access |= access;
     }
   }
+  if (!barriers.empty())
+    vkCmdPipelineBarrier(command_, source_stages, stages, 0, 0, nullptr, 0, nullptr,
+                         static_cast<uint32_t>(barriers.size()), barriers.data());
   return true;
 }
 
@@ -220,11 +234,13 @@ bool VulkanCommandContextImpl::EndRecording() {
     return false;
   }
 #endif
-  for (auto &entry : buffer_states_) {
-    if (!TransitionBuffer(entry.first, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
-      return false;
-  }
+  // Preserve the cross-submission memory contract with one dependency rather
+  // than emitting the same all-commands dependency separately for each buffer.
+  VkMemoryBarrier completion{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  completion.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  completion.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                       &completion, 0, nullptr, 0, nullptr);
 #if defined(LONGMARCH_CUDA_RUNTIME)
   // Acquire in a preamble so first use inside a rendering scope is also covered.
   // Release at the end of this command buffer before its queue timeline signal.
@@ -267,6 +283,11 @@ bool VulkanCommandContextImpl::EndRecording() {
 #endif
   for (auto &entry : image_states_) {
     const auto layout = entry.first->DefaultLayout();
+    // The global dependency above already covers memory accesses when no
+    // layout transition is required. Keep per-image barriers for layout changes.
+    if (std::all_of(entry.second.begin(), entry.second.end(),
+                    [layout](const ImageState &state) { return state.layout == layout; }))
+      continue;
     const auto access = layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                             ? VkAccessFlags{0}
                             : VkAccessFlags{VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
@@ -638,6 +659,7 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command_, &begin, VK_SUBPASS_CONTENTS_INLINE);
   }
+  graphics_scope_seen_ = true;
   render_target_ = images.front();
   return true;
 }
@@ -799,19 +821,22 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
     end_rendering(command_);
   else
     vkCmdEndRenderPass(command_);
-  // Make reads in this scope complete before later buffer writes, including buffers
-  // first bound inside the scope. Buffer bindings do not change image layouts.
-  VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  barrier.srcAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-  barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier,
-                       0, nullptr, 0, nullptr);
+  // Graphics bindings can read or write buffers without changing their tracked
+  // state inside the scope. Invalidate read-only shortcuts so the next use emits
+  // its dependency; the next rendering scope already has a global dependency.
+  for (auto &[buffer, state] : buffer_states_)
+    state = {VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
   render_target_ = nullptr;
   for (auto color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment).Get();
-    if (!TransitionImage(image, image->DefaultLayout(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+    // Make completed color writes available for sampling without imposing a
+    // generic memory-write dependency between every post-processing pass.
+    // Other uses retain their explicit transition or rendering-scope dependency.
+    const auto layout = image->DefaultLayout();
+    const VkAccessFlags access = layout == VK_IMAGE_LAYOUT_GENERAL
+                                     ? VK_ACCESS_SHADER_READ_BIT
+                                     : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if (!TransitionImage(image, layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access))
       return false;
   }
   rendering_ = {};
@@ -829,6 +854,14 @@ bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
     return true;
   }  // Graphics buffer accesses are synchronized by the explicit scope boundaries.
   auto known = buffer_states_.find(buffer);
+  // Prior submissions establish availability/visibility through EndRecording's
+  // global dependency or the submission's semaphore waits. Until graphics may
+  // introduce untracked buffer accesses, first use needs no duplicate barrier.
+  // Host reads still require an explicit device-to-host dependency.
+  if (!graphics_scope_seen_ && known == buffer_states_.end() && !(stages & VK_PIPELINE_STAGE_HOST_BIT)) {
+    buffer_states_.emplace(buffer, BufferState{stages, access});
+    return true;
+  }
   constexpr VkAccessFlags reads =
       VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
   if (known != buffer_states_.end() && (known->second.access & ~reads) == 0 && (access & ~reads) == 0) {
