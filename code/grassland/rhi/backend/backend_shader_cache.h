@@ -17,6 +17,10 @@ struct ShaderCacheSettings {
   bool ios{false};
   // Explicit cross-compilation target. Native preserves host detection and ios.
   ShaderTargetPlatform target_platform{ShaderTargetPlatform::Native};
+  // Online read-through cache. Requires read_only=false. Preprocessing still
+  // resolves current includes; only compiled output is reused. Cache failures
+  // must not prevent compilation or execution.
+  bool runtime_cache{false};
 };
 
 // Configure before creating shaders/programs on this thread. Keep the target

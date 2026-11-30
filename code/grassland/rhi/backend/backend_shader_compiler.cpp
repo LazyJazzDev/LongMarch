@@ -241,7 +241,7 @@ class TextWriter final : public ISlangWriter {
 bool PreprocessShader(const ShaderDesc &desc, BackendAPI api, std::string &source) {
   std::vector<uint8_t> original;
   std::string key;
-  if (!GetShaderCacheSettings().directory.empty()) {
+  if (!GetShaderCacheSettings().directory.empty() && !GetShaderCacheSettings().runtime_cache) {
     // Bundle keys identify source requests; regenerate the bundle after changing includes.
     if (desc.file_system) {
       if (desc.file_system->ReadFile(desc.filename, original))
@@ -437,7 +437,7 @@ bool CompileSlang(const IShader *shader_object,
                                  shader_object->GetPreprocessedCode(), shader_object->GetEntry(),
                                  std::to_string(shader_object->GetStage()), std::to_string(api),
                                  std::to_string(static_cast<int>(GetShaderCacheSettings().target_platform))});
-  if (GetShaderCacheSettings().read_only && ReadShaderCache(key, code)) {
+  if ((GetShaderCacheSettings().read_only || GetShaderCacheSettings().runtime_cache) && ReadShaderCache(key, code)) {
     if (!thread_group_size || ReadShaderThreadGroup(key, *thread_group_size))
       return true;
   }

@@ -27,7 +27,7 @@ static bool CompileMetal(const IShader *shader,
                       ShaderBindingLayoutKey(layout),
                       GetShaderCacheSettings().ios ? "ios-simdgroup" : (tier1 ? "macos-tier1" : "macos")});
   std::vector<uint8_t> cached;
-  if (GetShaderCacheSettings().read_only && ReadShaderCache(key, cached)) {
+  if ((GetShaderCacheSettings().read_only || GetShaderCacheSettings().runtime_cache) && ReadShaderCache(key, cached)) {
     auto split = std::find(cached.begin(), cached.end(), uint8_t{0});
     if (split != cached.end() && (!threads || ReadShaderThreadGroup(key, *threads))) {
       entry.assign(cached.begin(), split);
