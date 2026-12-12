@@ -93,6 +93,10 @@ bool ImagePresenter::Record(ICommandContext *commands,
   }
   if (source == target)
     return true;
+  // sRGB sampled views already decode RGB to linear Rec.709. Keep the
+  // presenter from decoding it a second time (or bypassing output encoding).
+  if (IsSRGBFormat(source->GetDesc().format) && source_space == COLOR_SPACE_SRGB_NONLINEAR)
+    source_space = COLOR_SPACE_BT709_LINEAR;
   const auto extent = target->GetDesc();
   auto &program = programs_[{extent.format, source_space, target_space}];
   if (!program) {

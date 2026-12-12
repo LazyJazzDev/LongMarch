@@ -4,7 +4,9 @@
 LONGMARCH_RHI_INTERFACE(grassland::rhi::IDownloadToken, grassland::rhi::IObject, "5cd02111-0a3a-48fb-8b49-81ed1fcf6f75")
 
 namespace grassland::rhi {
-// A zero width/height extends to the corresponding edge of the image.
+// Coordinates are texels. A zero width/height extends to the corresponding edge.
+// BC starts on a block boundary and ends on a block boundary or the mip edge.
+// Readback returns packed block rows, without decompression or sRGB conversion.
 struct ImageDownloadRegion {
   uint32_t x{}, y{}, width{}, height{};
   uint32_t mip_level{};

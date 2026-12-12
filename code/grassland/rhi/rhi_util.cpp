@@ -26,6 +26,10 @@ bool NormalizeImageDesc(const ImageDesc &requested, ImageDesc &resolved) {
       (requested.type == IMAGE_TYPE_CUBE && (requested.depth_or_layers != 6 || requested.width != requested.height)) ||
       (requested.type != IMAGE_TYPE_2D && !IsColorFormat(requested.format)))
     return false;
+  // D3D12 requires whole blocks at the base level. BC volume support is not portable.
+  if (IsBlockCompressed(requested.format) &&
+      (requested.type == IMAGE_TYPE_3D || requested.width % 4 || requested.height % 4))
+    return false;
   resolved = requested;
   if (!resolved.mip_levels)
     resolved.mip_levels = maximum;
@@ -94,6 +98,8 @@ uint32_t ImageFormatSize(ImageFormat format) {
     case IMAGE_FORMAT_R8G8B8A8_INT:
       return 4;
     case IMAGE_FORMAT_R8G8B8A8_UNORM:
+    case IMAGE_FORMAT_R8G8B8A8_SRGB:
+    case IMAGE_FORMAT_B8G8R8A8_SRGB:
       return 4;
     case IMAGE_FORMAT_R32_UINT:
       return 4;
@@ -138,8 +144,36 @@ uint32_t ImageFormatSize(ImageFormat format) {
   }
 }
 
+bool IsBlockCompressed(ImageFormat format) {
+  return format >= IMAGE_FORMAT_BC1_UNORM && format <= IMAGE_FORMAT_BC7_SRGB;
+}
+
+bool IsSRGBFormat(ImageFormat format) {
+  return format == IMAGE_FORMAT_R8G8B8A8_SRGB || format == IMAGE_FORMAT_B8G8R8A8_SRGB ||
+         format == IMAGE_FORMAT_BC1_SRGB || format == IMAGE_FORMAT_BC2_SRGB || format == IMAGE_FORMAT_BC3_SRGB ||
+         format == IMAGE_FORMAT_BC7_SRGB;
+}
+
+ImageFormatBlockInfo ImageFormatBlock(ImageFormat format) {
+  if (!IsBlockCompressed(format))
+    return {1, 1, ImageFormatSize(format)};
+  const bool small = format == IMAGE_FORMAT_BC1_UNORM || format == IMAGE_FORMAT_BC1_SRGB ||
+                     format == IMAGE_FORMAT_BC4_UNORM || format == IMAGE_FORMAT_BC4_SNORM;
+  return {4, 4, small ? 8u : 16u};
+}
+
+uint64_t ImageRowBytes(ImageFormat format, uint32_t width) {
+  const auto block = ImageFormatBlock(format);
+  return (uint64_t(width) + block.width - 1) / block.width * block.bytes;
+}
+
+uint32_t ImageRowCount(ImageFormat format, uint32_t height) {
+  const auto block = ImageFormatBlock(format);
+  return static_cast<uint32_t>((uint64_t(height) + block.height - 1) / block.height);
+}
+
 bool IsColorFormat(ImageFormat format) {
-  return ImageFormatSize(format) != 0 && !IsDepthFormat(format);
+  return IsBlockCompressed(format) || (ImageFormatSize(format) != 0 && !IsDepthFormat(format));
 }
 
 std::string to_string(ColorSpace value) {
@@ -407,6 +441,38 @@ std::string to_string(ImageFormat value) {
       return "IMAGE_FORMAT_R10G10B10A2_UNORM";
     case IMAGE_FORMAT_B10G10R10A2_UNORM:
       return "IMAGE_FORMAT_B10G10R10A2_UNORM";
+    case IMAGE_FORMAT_R8G8B8A8_SRGB:
+      return "IMAGE_FORMAT_R8G8B8A8_SRGB";
+    case IMAGE_FORMAT_B8G8R8A8_SRGB:
+      return "IMAGE_FORMAT_B8G8R8A8_SRGB";
+    case IMAGE_FORMAT_BC1_UNORM:
+      return "IMAGE_FORMAT_BC1_UNORM";
+    case IMAGE_FORMAT_BC1_SRGB:
+      return "IMAGE_FORMAT_BC1_SRGB";
+    case IMAGE_FORMAT_BC2_UNORM:
+      return "IMAGE_FORMAT_BC2_UNORM";
+    case IMAGE_FORMAT_BC2_SRGB:
+      return "IMAGE_FORMAT_BC2_SRGB";
+    case IMAGE_FORMAT_BC3_UNORM:
+      return "IMAGE_FORMAT_BC3_UNORM";
+    case IMAGE_FORMAT_BC3_SRGB:
+      return "IMAGE_FORMAT_BC3_SRGB";
+    case IMAGE_FORMAT_BC4_UNORM:
+      return "IMAGE_FORMAT_BC4_UNORM";
+    case IMAGE_FORMAT_BC4_SNORM:
+      return "IMAGE_FORMAT_BC4_SNORM";
+    case IMAGE_FORMAT_BC5_UNORM:
+      return "IMAGE_FORMAT_BC5_UNORM";
+    case IMAGE_FORMAT_BC5_SNORM:
+      return "IMAGE_FORMAT_BC5_SNORM";
+    case IMAGE_FORMAT_BC6H_UFLOAT:
+      return "IMAGE_FORMAT_BC6H_UFLOAT";
+    case IMAGE_FORMAT_BC6H_SFLOAT:
+      return "IMAGE_FORMAT_BC6H_SFLOAT";
+    case IMAGE_FORMAT_BC7_UNORM:
+      return "IMAGE_FORMAT_BC7_UNORM";
+    case IMAGE_FORMAT_BC7_SRGB:
+      return "IMAGE_FORMAT_BC7_SRGB";
     case IMAGE_FORMAT_D16_UNORM:
       return "IMAGE_FORMAT_D16_UNORM";
     case IMAGE_FORMAT_D32_SFLOAT:
@@ -478,6 +544,38 @@ std::string ImageFormatName(ImageFormat value) {
       return "R10G10B10A2_UNORM";
     case IMAGE_FORMAT_B10G10R10A2_UNORM:
       return "B10G10R10A2_UNORM";
+    case IMAGE_FORMAT_R8G8B8A8_SRGB:
+      return "R8G8B8A8_SRGB";
+    case IMAGE_FORMAT_B8G8R8A8_SRGB:
+      return "B8G8R8A8_SRGB";
+    case IMAGE_FORMAT_BC1_UNORM:
+      return "BC1_UNORM";
+    case IMAGE_FORMAT_BC1_SRGB:
+      return "BC1_SRGB";
+    case IMAGE_FORMAT_BC2_UNORM:
+      return "BC2_UNORM";
+    case IMAGE_FORMAT_BC2_SRGB:
+      return "BC2_SRGB";
+    case IMAGE_FORMAT_BC3_UNORM:
+      return "BC3_UNORM";
+    case IMAGE_FORMAT_BC3_SRGB:
+      return "BC3_SRGB";
+    case IMAGE_FORMAT_BC4_UNORM:
+      return "BC4_UNORM";
+    case IMAGE_FORMAT_BC4_SNORM:
+      return "BC4_SNORM";
+    case IMAGE_FORMAT_BC5_UNORM:
+      return "BC5_UNORM";
+    case IMAGE_FORMAT_BC5_SNORM:
+      return "BC5_SNORM";
+    case IMAGE_FORMAT_BC6H_UFLOAT:
+      return "BC6H_UFLOAT";
+    case IMAGE_FORMAT_BC6H_SFLOAT:
+      return "BC6H_SFLOAT";
+    case IMAGE_FORMAT_BC7_UNORM:
+      return "BC7_UNORM";
+    case IMAGE_FORMAT_BC7_SRGB:
+      return "BC7_SRGB";
     case IMAGE_FORMAT_D16_UNORM:
       return "D16_UNORM";
     case IMAGE_FORMAT_D32_SFLOAT:

@@ -58,9 +58,10 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   if (IsColorFormat(desc.format)) {
     VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(device->NativePhysicalDevice(), format, &properties);
-    const VkFormatFeatureFlags required = (desc.type == IMAGE_TYPE_2D ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0) |
-                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                                          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    VkFormatFeatureFlags required =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (desc.type == IMAGE_TYPE_2D && !IsBlockCompressed(desc.format))
+      required |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     if ((properties.optimalTilingFeatures & required) != required)
       return nullptr;
   }
@@ -76,11 +77,11 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   info.arrayLayers = volume ? 1 : desc.depth_or_layers;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  info.usage =
-      (IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
-      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (desc.type != IMAGE_TYPE_2D) {
-    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  if (desc.type == IMAGE_TYPE_2D && !IsBlockCompressed(desc.format))
+    info.usage |=
+        IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if (desc.type != IMAGE_TYPE_2D || IsBlockCompressed(desc.format)) {
     VkImageFormatProperties limits{};
     if (vkGetPhysicalDeviceImageFormatProperties(device->NativePhysicalDevice(), info.format, info.imageType,
                                                  info.tiling, info.usage, info.flags, &limits) != VK_SUCCESS ||

@@ -1,5 +1,6 @@
 set(RHI_HELLO_MODULES window triangle cube dimensions texture mip pcf blend nbody raytracing ray_query hdr imgui imgui_multi_window)
 add_executable(${DEMO_NAME} main.cpp)
+list(APPEND RHI_HELLO_MODULES bc_srgb)
 target_link_libraries(${DEMO_NAME} PRIVATE grassland_rhi grassland_util snowberg_tui)
 
 foreach(MODULE IN LISTS RHI_HELLO_MODULES)

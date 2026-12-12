@@ -162,7 +162,7 @@ bool MetalProgramImpl::ValidateLayout() const {
   if (desc_.color_formats.size() > 8 || (desc_.color_formats.empty() && !IsDepthFormat(desc_.depth_stencil.format)))
     return false;
   for (auto format : desc_.color_formats)
-    if (!IsColorFormat(format))
+    if (!IsColorFormat(format) || IsBlockCompressed(format))
       return false;
   if (!desc_.blend_states.empty() && desc_.blend_states.size() != desc_.color_formats.size())
     return false;

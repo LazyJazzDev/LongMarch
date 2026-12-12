@@ -29,7 +29,7 @@ D3D12_BLEND_OP NativeBlendOp(BlendOp op) {
 
 bool SupportsImageStorage(::ID3D12Device *device, ImageFormat format) {
   const auto native = NativeImageFormat(format);
-  if (native == DXGI_FORMAT_UNKNOWN || IsDepthFormat(format))
+  if (native == DXGI_FORMAT_UNKNOWN || IsDepthFormat(format) || IsBlockCompressed(format) || IsSRGBFormat(format))
     return false;
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{native};
   if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
@@ -87,6 +87,38 @@ DXGI_FORMAT NativeImageFormat(ImageFormat format) {
       return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case IMAGE_FORMAT_R10G10B10A2_UNORM:
       return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case IMAGE_FORMAT_R8G8B8A8_SRGB:
+      return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case IMAGE_FORMAT_B8G8R8A8_SRGB:
+      return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case IMAGE_FORMAT_BC1_UNORM:
+      return DXGI_FORMAT_BC1_UNORM;
+    case IMAGE_FORMAT_BC1_SRGB:
+      return DXGI_FORMAT_BC1_UNORM_SRGB;
+    case IMAGE_FORMAT_BC2_UNORM:
+      return DXGI_FORMAT_BC2_UNORM;
+    case IMAGE_FORMAT_BC2_SRGB:
+      return DXGI_FORMAT_BC2_UNORM_SRGB;
+    case IMAGE_FORMAT_BC3_UNORM:
+      return DXGI_FORMAT_BC3_UNORM;
+    case IMAGE_FORMAT_BC3_SRGB:
+      return DXGI_FORMAT_BC3_UNORM_SRGB;
+    case IMAGE_FORMAT_BC4_UNORM:
+      return DXGI_FORMAT_BC4_UNORM;
+    case IMAGE_FORMAT_BC4_SNORM:
+      return DXGI_FORMAT_BC4_SNORM;
+    case IMAGE_FORMAT_BC5_UNORM:
+      return DXGI_FORMAT_BC5_UNORM;
+    case IMAGE_FORMAT_BC5_SNORM:
+      return DXGI_FORMAT_BC5_SNORM;
+    case IMAGE_FORMAT_BC6H_UFLOAT:
+      return DXGI_FORMAT_BC6H_UF16;
+    case IMAGE_FORMAT_BC6H_SFLOAT:
+      return DXGI_FORMAT_BC6H_SF16;
+    case IMAGE_FORMAT_BC7_UNORM:
+      return DXGI_FORMAT_BC7_UNORM;
+    case IMAGE_FORMAT_BC7_SRGB:
+      return DXGI_FORMAT_BC7_UNORM_SRGB;
     case IMAGE_FORMAT_D16_UNORM:
       return DXGI_FORMAT_D16_UNORM;
     case IMAGE_FORMAT_D32_SFLOAT:

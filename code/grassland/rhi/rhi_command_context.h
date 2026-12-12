@@ -103,6 +103,8 @@ class ICommandContext : public IObject {
                              uint64_t destination_offset,
                              uint64_t size) = 0;
   virtual bool CmdBindGroup(uint32_t index, IBindingGroup *group) = 0;
+  // row_pitch is the byte stride between texel rows or BC block rows, at
+  // least ImageRowBytes(format, mip_width). Upload never converts sRGB.
   // Upload one complete XY slice at the selected mip (array layer, cube face or volume Z).
   virtual bool CmdUploadImage(IImage *image,
                               const void *data,
@@ -144,6 +146,7 @@ class ICommandContext : public IObject {
   // Shares consumption with CmdPresent. Must be outside a rendering scope.
   virtual bool CmdDrawImGui(IWindow *window, IImage *target) = 0;
   // Input encoding excludes window white scaling; apply it only on output.
+  // Declare sRGB images as COLOR_SPACE_SRGB_NONLINEAR. Sampling decodes them.
   // Convert frame_img from its declared encoding to the window's encoding,
   // then present. Any unconsumed ImGui is drawn by CmdPresent afterwards.
   virtual bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) = 0;

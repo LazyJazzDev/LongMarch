@@ -55,7 +55,7 @@ VkDescriptorType NativeDescriptorType(BindingType type) {
 
 bool SupportsImageStorage(VkPhysicalDevice device, ImageFormat format) {
   const auto native = NativeImageFormat(format);
-  if (native == VK_FORMAT_UNDEFINED || IsDepthFormat(format))
+  if (native == VK_FORMAT_UNDEFINED || IsDepthFormat(format) || IsBlockCompressed(format) || IsSRGBFormat(format))
     return false;
   VkFormatProperties properties{};
   vkGetPhysicalDeviceFormatProperties(device, native, &properties);
@@ -120,6 +120,38 @@ VkFormat NativeImageFormat(ImageFormat format) {
       return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case IMAGE_FORMAT_B10G10R10A2_UNORM:
       return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    case IMAGE_FORMAT_R8G8B8A8_SRGB:
+      return VK_FORMAT_R8G8B8A8_SRGB;
+    case IMAGE_FORMAT_B8G8R8A8_SRGB:
+      return VK_FORMAT_B8G8R8A8_SRGB;
+    case IMAGE_FORMAT_BC1_UNORM:
+      return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case IMAGE_FORMAT_BC1_SRGB:
+      return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case IMAGE_FORMAT_BC2_UNORM:
+      return VK_FORMAT_BC2_UNORM_BLOCK;
+    case IMAGE_FORMAT_BC2_SRGB:
+      return VK_FORMAT_BC2_SRGB_BLOCK;
+    case IMAGE_FORMAT_BC3_UNORM:
+      return VK_FORMAT_BC3_UNORM_BLOCK;
+    case IMAGE_FORMAT_BC3_SRGB:
+      return VK_FORMAT_BC3_SRGB_BLOCK;
+    case IMAGE_FORMAT_BC4_UNORM:
+      return VK_FORMAT_BC4_UNORM_BLOCK;
+    case IMAGE_FORMAT_BC4_SNORM:
+      return VK_FORMAT_BC4_SNORM_BLOCK;
+    case IMAGE_FORMAT_BC5_UNORM:
+      return VK_FORMAT_BC5_UNORM_BLOCK;
+    case IMAGE_FORMAT_BC5_SNORM:
+      return VK_FORMAT_BC5_SNORM_BLOCK;
+    case IMAGE_FORMAT_BC6H_UFLOAT:
+      return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+    case IMAGE_FORMAT_BC6H_SFLOAT:
+      return VK_FORMAT_BC6H_SFLOAT_BLOCK;
+    case IMAGE_FORMAT_BC7_UNORM:
+      return VK_FORMAT_BC7_UNORM_BLOCK;
+    case IMAGE_FORMAT_BC7_SRGB:
+      return VK_FORMAT_BC7_SRGB_BLOCK;
     case IMAGE_FORMAT_D16_UNORM:
       return VK_FORMAT_D16_UNORM;
     case IMAGE_FORMAT_D32_SFLOAT:
