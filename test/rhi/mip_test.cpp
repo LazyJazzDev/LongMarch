@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 
+#include "../../demo/rhi_hello/modules/dimensions/scene.h"
 #include "../../demo/rhi_hello/modules/mip/scene.h"
 #include "grassland/rhi/rhi.h"
 #if defined(LONGMARCH_D3D12_ENABLED)
@@ -677,6 +678,108 @@ TEST_P(RhiMip, DemoDrawsNineAnimatedCubesWithDistinctFiltering) {
           output.write(reinterpret_cast<const char *>(pixels.data() + i), 3);
         ASSERT_TRUE(output);
       }
+  }
+}
+
+TEST(RhiMipDescription, DimensionsHaveDistinctSliceRules) {
+  constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
+  ImageDesc desc, level;
+  EXPECT_FALSE(NormalizeImageDesc({4, 4, format, 1, IMAGE_TYPE_2D, 2}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({4, 4, format, 1, IMAGE_TYPE_CUBE, 5}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({4, 2, format, 1, IMAGE_TYPE_CUBE, 6}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({4, 4, format, 1, IMAGE_TYPE_2D_ARRAY, 0}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({4, 4, IMAGE_FORMAT_D32_SFLOAT, 1, IMAGE_TYPE_3D, 3}, desc));
+  ASSERT_TRUE(NormalizeImageDesc({2, 3, format, 0, IMAGE_TYPE_3D, 9}, desc));
+  EXPECT_EQ(desc.mip_levels, 4u);
+  ASSERT_TRUE(ImageMipDesc(desc, 2, level));
+  EXPECT_EQ(level.depth_or_layers, 2u);
+  ASSERT_TRUE(NormalizeImageDesc({2, 3, format, 0, IMAGE_TYPE_2D_ARRAY, 9}, desc));
+  EXPECT_EQ(desc.mip_levels, 2u);
+  ASSERT_TRUE(ImageMipDesc(desc, 1, level));
+  EXPECT_EQ(level.depth_or_layers, 9u);
+}
+
+TEST_P(RhiMip, DimensionsSliceTransfersAndViewValidation) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  for (const auto type : {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D}) {
+    SCOPED_TRACE(type);
+    ObjPtr<IImage> image = device->CreateImage({6, 6, IMAGE_FORMAT_R8G8B8A8_UNORM, 0, type, 6});
+    ASSERT_TRUE(image);
+    const auto binding = type == IMAGE_TYPE_CUBE ? BINDING_TEXTURECUBE
+                         : type == IMAGE_TYPE_3D ? BINDING_TEXTURE3D
+                                                 : BINDING_TEXTURE2DARRAY;
+    ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, binding}, {1, BINDING_TEXTURE2D}}});
+    ASSERT_TRUE(group);
+    EXPECT_FALSE(group->BindResource(1, image.Get()));
+    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 1}));
+    EXPECT_FALSE(group->BindResource(0, ImageView{image.Get(), 2, 2}));
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    const uint32_t slices = type == IMAGE_TYPE_3D ? 3 : 6;
+    uint32_t pixels[3][5]{};
+    for (uint32_t i = 0; i < slices; ++i) {
+      for (uint32_t y = 0; y < 3; ++y)
+        for (uint32_t x = 0; x < 3; ++x)
+          pixels[y][x] = 100 * i + 10 * y + x;
+      ASSERT_TRUE(commands->CmdUploadImage(image.Get(), pixels, sizeof(pixels[0]), 1, i));
+    }
+    std::vector<ObjPtr<IDownloadToken>> reads;
+    for (uint32_t i = 0; i < slices; ++i) {
+      reads.emplace_back(commands->CmdDownloadImage(image.Get(), {1, 1, 2, 2, 1, i}));
+      ASSERT_TRUE(reads.back());
+    }
+    ObjPtr<ISubmissionToken> submitted = commands->Submit();
+    ASSERT_TRUE(submitted && submitted->WaitHost());
+    for (uint32_t i = 0; i < slices; ++i) {
+      uint32_t result[4]{};
+      ASSERT_EQ(reads[i]->GetSize(), sizeof(result));
+      ASSERT_TRUE(reads[i]->CopyTo(result, sizeof(result)));
+      for (uint32_t j = 0; j < 4; ++j)
+        EXPECT_EQ(result[j], 100 * i + 11 + (j / 2) * 10 + j % 2);
+    }
+    commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    EXPECT_FALSE(commands->CmdUploadImage(image.Get(), pixels, sizeof(pixels[0]), 1, slices));
+    commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    EXPECT_FALSE(commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 1, slices}));
+  }
+}
+
+TEST_P(RhiMip, DimensionsDemoSamplesCubeDiscreteArrayAndContinuousVolume) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  constexpr uint32_t side = 129, width = side * 3;
+  ObjPtr<IImage> frame = device->CreateImage({width, side, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ASSERT_TRUE(frame);
+  rhi_dimensions_demo::Scene scene;
+  ASSERT_TRUE(scene.Initialize(device.Get(), frame->GetDesc().format));
+  // At t = 0 the mirror center points to +Z, the array rounds up to layer 3
+  // and the volume samples exactly half way between slices 2 and 3.
+  const int expected[][3] = {{68, 147, 243}, {35, 212, 172}, {141, 215, 123}};
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && scene.Draw(commands.Get(), frame.Get(), 0));
+  ObjPtr<IDownloadToken> read = commands->CmdDownloadImage(frame.Get());
+  ASSERT_TRUE(read);
+  ObjPtr<ISubmissionToken> submitted = commands->Submit();
+  ASSERT_TRUE(submitted && submitted->WaitHost());
+  std::vector<uint8_t> pixels(width * side * 4);
+  ASSERT_TRUE(read->CopyTo(pixels.data(), pixels.size()));
+  for (int col = 0; col < 3; ++col) {
+    const auto offset = 4 * (side / 2 * width + col * side + side / 2);
+    for (int c = 0; c < 3; ++c)
+      EXPECT_NEAR(pixels[offset + c], expected[col][c], 1) << col << " " << c;
   }
 }
 
