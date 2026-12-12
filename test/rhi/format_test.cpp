@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -442,6 +443,274 @@ TEST_P(RhiFormats, IntegerClearsPreserveBoundDescriptorTablesAndOrderWrites) {
     for (auto pixel : pixels)
       EXPECT_EQ(pixel, 0x80000002u + i * 4);
   }
+}
+
+TEST(RhiBlockLayout, SizesAreInTexelsButTransfersUseWholeBlocks) {
+  EXPECT_EQ(ImageFormatSize(IMAGE_FORMAT_BC1_UNORM), 0u);
+  EXPECT_EQ(ImageRowBytes(IMAGE_FORMAT_BC1_UNORM, 5), 16u);
+  EXPECT_EQ(ImageRowBytes(IMAGE_FORMAT_BC4_SNORM, 1), 8u);
+  EXPECT_EQ(ImageRowBytes(IMAGE_FORMAT_BC6H_SFLOAT, UINT32_MAX), 1ull << 34);
+  EXPECT_EQ(ImageRowCount(IMAGE_FORMAT_BC3_UNORM, 9), 3u);
+  EXPECT_EQ(ImageRowCount(IMAGE_FORMAT_BC7_SRGB, 1), 1u);
+  EXPECT_EQ(ImageRowBytes(IMAGE_FORMAT_B8G8R8A8_SRGB, 5), 20u);
+  EXPECT_EQ(ImageRowCount(IMAGE_FORMAT_R8G8B8A8_SRGB, 9), 9u);
+  ImageDesc resolved;
+  EXPECT_FALSE(NormalizeImageDesc({7, 4, IMAGE_FORMAT_BC2_UNORM}, resolved));
+  EXPECT_FALSE(NormalizeImageDesc({4, 6, IMAGE_FORMAT_BC5_SNORM}, resolved));
+}
+
+TEST_P(RhiFormats, CompressedMipTailsKeepFacesAndLayersIndependent) {
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  constexpr auto format = IMAGE_FORMAT_BC1_SRGB;
+  if (!device->GetPhysicalDevice().format_features[format].sampled)
+    GTEST_SKIP() << "BC1 sRGB sampling unavailable";
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  EXPECT_FALSE(ObjPtr<IImage>(device->CreateImage({8, 8, format, 1, IMAGE_TYPE_3D, 2})));
+  for (auto type : {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY}) {
+    SCOPED_TRACE(type);
+    ObjPtr<IImage> image = device->CreateImage({8, 8, format, 0, type, 6});
+    ASSERT_TRUE(image);
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    // A 1x1 tail still occupies one whole BC1 block. Each slice has a distinct endpoint.
+    std::array<std::array<uint8_t, 8>, 6> blocks{};
+    std::array<ObjPtr<IDownloadToken>, 6> reads;
+    for (uint32_t layer = 0; layer < blocks.size(); ++layer) {
+      blocks[layer][0] = uint8_t(1 + layer);
+      ASSERT_TRUE(commands->CmdUploadImage(image.Get(), blocks[layer].data(), 8, 3, layer));
+    }
+    for (uint32_t layer = 0; layer < reads.size(); ++layer) {
+      reads[layer] = commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 3, layer});
+      ASSERT_TRUE(reads[layer]);
+    }
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    for (uint32_t layer = 0; layer < reads.size(); ++layer) {
+      std::array<uint8_t, 8> actual{};
+      ASSERT_EQ(reads[layer]->GetSize(), actual.size());
+      ASSERT_TRUE(reads[layer]->CopyTo(actual.data(), actual.size()));
+      EXPECT_EQ(actual, blocks[layer]);
+    }
+  }
+}
+
+TEST_P(RhiFormats, BlockRowsPreservePaddedUploadsEdgeRegionsAndMipTails) {
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  for (int i = IMAGE_FORMAT_R8G8B8A8_SRGB; i <= IMAGE_FORMAT_BC7_SRGB; ++i) {
+    const auto format = static_cast<ImageFormat>(i);
+    SCOPED_TRACE(ImageFormatName(format));
+    const auto &feature = device->GetPhysicalDevice().format_features[i];
+    ObjPtr<IImage> image = device->CreateImage({12, 8, format, 0});
+    if (!feature.sampled) {
+      EXPECT_FALSE(image);
+      continue;
+    }
+    ASSERT_TRUE(image);
+    EXPECT_FALSE(feature.storage);
+    EXPECT_FALSE(feature.mip_compute_generation);
+    EXPECT_FALSE(NativeImageSupportsStorage(image.Get()));
+    ObjPtr<IBindingGroup> rw = device->CreateBindingGroup({{{0, BINDING_RW_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}});
+    ASSERT_TRUE(rw);
+    EXPECT_FALSE(rw->BindResource(0, image.Get()));
+    if (IsBlockCompressed(format)) {
+      ObjPtr<ICommandContext> clear = queue->CreateCommandContext();
+      ASSERT_TRUE(clear);
+      EXPECT_FALSE(clear->CmdClearImage(image.Get(), {}));
+      ObjPtr<ICommandContext> render = queue->CreateCommandContext();
+      ASSERT_TRUE(render);
+      EXPECT_FALSE(render->CmdBeginRendering({{{image.Get()}}}));
+      ObjPtr<ICommandContext> invalid = queue->CreateCommandContext();
+      ASSERT_TRUE(invalid);
+      EXPECT_FALSE(invalid->CmdDownloadImage(image.Get(), {1, 0, 4, 4}));
+      ObjPtr<ICommandContext> partial = queue->CreateCommandContext();
+      ASSERT_TRUE(partial);
+      EXPECT_FALSE(partial->CmdDownloadImage(image.Get(), {4, 0, 3, 4}));
+      ObjPtr<ICommandContext> short_row = queue->CreateCommandContext();
+      ASSERT_TRUE(short_row);
+      uint8_t data[96]{};
+      EXPECT_FALSE(short_row->CmdUploadImage(image.Get(), data, 1));
+    }
+    for (uint32_t mip = 0; mip < 4; ++mip) {
+      SCOPED_TRACE(mip);
+      const uint32_t width = 12 >> mip, height = 8 >> mip;
+      const uint64_t packed = ImageRowBytes(format, width), pitch = packed + 7;
+      const uint32_t rows = ImageRowCount(format, height);
+      std::vector<uint8_t> data(pitch * rows);
+      for (size_t j = 0; j < data.size(); ++j)
+        data[j] = uint8_t(j * 17 + i + mip);
+      ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+      ASSERT_TRUE(commands && commands->CmdUploadImage(image.Get(), data.data(), pitch, mip));
+      ObjPtr<IDownloadToken> all = commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, mip});
+      ASSERT_TRUE(all);
+      const uint32_t x = width > 4 ? 4 : 0, y = height > 4 ? 4 : 0;
+      ObjPtr<IDownloadToken> edge = commands->CmdDownloadImage(image.Get(), {x, y, 0, 0, mip});
+      ASSERT_TRUE(edge);
+      ObjPtr<ISubmissionToken> done = commands->Submit();
+      ASSERT_TRUE(done && done->WaitHost());
+      ASSERT_EQ(all->GetSize(), packed * rows);
+      std::vector<uint8_t> actual(all->GetSize());
+      ASSERT_TRUE(all->CopyTo(actual.data(), actual.size()));
+      for (uint32_t row = 0; row < rows; ++row)
+        EXPECT_EQ(std::memcmp(actual.data() + row * packed, data.data() + row * pitch, packed), 0);
+      const auto edge_bytes = ImageRowBytes(format, width - x);
+      ASSERT_EQ(edge->GetSize(), edge_bytes * ImageRowCount(format, height - y));
+      ASSERT_TRUE(edge->CopyTo(actual.data(), actual.size()));
+      for (uint32_t row = 0; row < ImageRowCount(format, height - y); ++row)
+        EXPECT_EQ(
+            std::memcmp(actual.data() + row * edge_bytes,
+                        data.data() + (row + ImageRowCount(format, y)) * pitch + ImageRowBytes(format, x), edge_bytes),
+            0);
+    }
+  }
+}
+
+TEST_P(RhiFormats, NativeSamplingDecodesBCAndSRGBButLeavesAlphaLinear) {
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
+    RHI_TEXTURE2D(0,0,float4,image);
+    RHI_SAMPLER(0,1,sampling);
+    RHI_RW_STRUCTURED_BUFFER(0,2,float4,output);
+    [numthreads(1,1,1)] void Main() {output[0]=image.SampleLevel(sampling,float2(.5,.5),0);}
+  )",
+                                                          "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader && queue);
+  BindingLayoutDesc layout{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE},
+                            {1, BINDING_SAMPLER, 1, SHADER_VISIBILITY_COMPUTE},
+                            {2, BINDING_RW_STRUCTURED_BUFFER, 1, SHADER_VISIBILITY_COMPUTE, 16}}};
+  ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
+  ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
+  ObjPtr<IBuffer> output = device->CreateBuffer({16});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ASSERT_TRUE(program && sampler && output && group);
+  ASSERT_TRUE(group->BindResource(1, sampler.Get()) && group->BindResource(2, output.Get()));
+
+  // All indices select endpoint zero. BC6H uses one-subset mode 11, BC7 mode 6.
+  struct Sample {
+    ImageFormat format;
+    std::array<uint8_t, 16> block;
+    std::array<float, 4> expected;
+  };
+
+  const Sample samples[] = {
+      {IMAGE_FORMAT_R8G8B8A8_SRGB, {128, 64, 192, 128}, {.216f, .051f, .527f, .502f}},
+      {IMAGE_FORMAT_B8G8R8A8_SRGB, {192, 64, 128, 128}, {.216f, .051f, .527f, .502f}},
+      {IMAGE_FORMAT_BC1_UNORM, {0x10, 0x84}, {.518f, .51f, .518f, 1}},
+      {IMAGE_FORMAT_BC1_SRGB, {0x10, 0x84}, {.231f, .223f, .231f, 1}},
+      {IMAGE_FORMAT_BC2_UNORM,
+       {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x10, 0x84},
+       {.518f, .51f, .518f, .533f}},
+      {IMAGE_FORMAT_BC2_SRGB,
+       {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x10, 0x84},
+       {.231f, .223f, .231f, .533f}},
+      {IMAGE_FORMAT_BC3_UNORM, {128, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x84}, {.518f, .51f, .518f, .502f}},
+      {IMAGE_FORMAT_BC3_SRGB, {128, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x84}, {.231f, .223f, .231f, .502f}},
+      {IMAGE_FORMAT_BC4_UNORM, {128}, {.502f, 0, 0, 1}},
+      {IMAGE_FORMAT_BC4_SNORM, {192}, {-.504f, 0, 0, 1}},
+      {IMAGE_FORMAT_BC5_UNORM, {128, 0, 0, 0, 0, 0, 0, 0, 64}, {.502f, .251f, 0, 1}},
+      {IMAGE_FORMAT_BC5_SNORM, {192, 0, 0, 0, 0, 0, 0, 0, 64}, {-.504f, .504f, 0, 1}},
+      // Mode 11 endpoints 495 (unsigned) and -248 (signed) unquantize
+      // to half-float bit patterns 0x3bff and 0xbc2f respectively.
+      {IMAGE_FORMAT_BC6H_UFLOAT, {0xe3, 0x3d}, {.99951171875f, 0, 0, 1}},
+      {IMAGE_FORMAT_BC6H_SFLOAT, {0x03, 0x61}, {-1.0458984375f, 0, 0, 1}},
+      {IMAGE_FORMAT_BC7_UNORM, {0x40, 0x20, 0, 0x08, 0, 2, 0x80, 0}, {.502f, .502f, .502f, .502f}},
+      {IMAGE_FORMAT_BC7_SRGB, {0x40, 0x20, 0, 0x08, 0, 2, 0x80, 0}, {.216f, .216f, .216f, .502f}},
+  };
+  for (const auto &sample : samples) {
+    SCOPED_TRACE(ImageFormatName(sample.format));
+    if (!device->GetPhysicalDevice().format_features[sample.format].sampled) {
+      EXPECT_TRUE(IsBlockCompressed(sample.format));
+      continue;
+    }
+    const uint32_t side = IsBlockCompressed(sample.format) ? 4 : 1;
+    ObjPtr<IImage> image = device->CreateImage({side, side, sample.format});
+    ASSERT_TRUE(image && group->BindResource(0, image.Get()));
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands &&
+                commands->CmdUploadImage(image.Get(), sample.block.data(), ImageRowBytes(sample.format, side)));
+    ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()) && commands->CmdBindGroup(0, group.Get()));
+    ASSERT_TRUE(commands->CmdDispatch(1));
+    ObjPtr<IDownloadToken> download = commands->CmdDownloadBuffer(output.Get(), 0, 16);
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(download && done && done->WaitHost());
+    float actual[4]{};
+    ASSERT_TRUE(download->CopyTo(actual, sizeof(actual)));
+    for (int c = 0; c < 4; ++c)
+      EXPECT_NEAR(actual[c], sample.expected[c], .006f) << c;
+  }
+}
+
+TEST_P(RhiFormats, SRGBTargetsEncodeLinearRGBAndPreserveAlpha) {
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  for (auto format : {IMAGE_FORMAT_R8G8B8A8_SRGB, IMAGE_FORMAT_B8G8R8A8_SRGB}) {
+    SCOPED_TRACE(ImageFormatName(format));
+    ObjPtr<IImage> image = device->CreateImage({4, 4, format});
+    ASSERT_TRUE(image);
+    const ClearValue color{.216f, .051f, .527f, .502f};
+    for (bool pass : {false, true}) {
+      ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+      ASSERT_TRUE(commands);
+      if (pass) {
+        ASSERT_TRUE(commands->CmdBeginRendering(
+            {{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, color.color}}}));
+        ASSERT_TRUE(commands->CmdEndRendering());
+      } else {
+        ASSERT_TRUE(commands->CmdClearImage(image.Get(), color));
+      }
+      ObjPtr<IDownloadToken> token = commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1});
+      ObjPtr<ISubmissionToken> done = commands->Submit();
+      ASSERT_TRUE(done && token && done->WaitHost());
+      uint8_t pixel[4]{};
+      ASSERT_TRUE(token->CopyTo(pixel, sizeof(pixel)));
+      EXPECT_NEAR(pixel[0], format == IMAGE_FORMAT_R8G8B8A8_SRGB ? 128 : 192, 1);
+      EXPECT_NEAR(pixel[1], 64, 1);
+      EXPECT_NEAR(pixel[2], format == IMAGE_FORMAT_R8G8B8A8_SRGB ? 192 : 128, 1);
+      EXPECT_NEAR(pixel[3], 128, 1);
+    }
+  }
+}
+
+TEST_P(RhiFormats, PresentSRGBTextureEncodesExactlyOnce) {
+  if (!std::getenv("LONGMARCH_RHI_WINDOW_TESTS"))
+    GTEST_SKIP() << "Requires a desktop.";
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IWindow> window = device->CreateGLFWWindow({160, 120, "sRGB texture presentation"});
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> source = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_SRGB});
+  ASSERT_TRUE(window && queue && source);
+  ObjPtr<IImage> frame = window->GetNextImage();
+  ASSERT_TRUE(frame);
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  const uint8_t pixel[]{128, 128, 128, 255};
+  ASSERT_TRUE(commands && commands->CmdUploadImage(source.Get(), pixel, sizeof(pixel)));
+  ASSERT_TRUE(commands->CmdPresentImage(window.Get(), source.Get(), COLOR_SPACE_SRGB_NONLINEAR));
+  ObjPtr<IDownloadToken> token = commands->CmdDownloadImage(frame.Get(), {10, 10, 1, 1});
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(token && done && done->WaitHost());
+  uint8_t actual[4]{};
+  ASSERT_TRUE(token->CopyTo(actual, sizeof(actual)));
+  for (int i = 0; i < 3; ++i)
+    EXPECT_NEAR(actual[i], 128, 1);
 }
 
 const BackendAPI format_backends[] = {

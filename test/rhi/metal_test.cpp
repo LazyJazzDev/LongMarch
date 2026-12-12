@@ -245,7 +245,7 @@ TEST(RhiMetal, EveryAdvertisedColorFormatTransfersMipsAndGeneratesWhenSupported)
       SCOPED_TRACE(testing::Message() << "adapter " << adapter << " format " << index);
       ObjPtr<IImage> image = device->CreateImage({8, 8, format, 4});
       ASSERT_TRUE(image);
-      const size_t pixel_size = ImageFormatSize(format);
+      const size_t pixel_size = ImageFormatBlock(format).bytes;
       std::vector<uint8_t> pixel(pixel_size, 64);
       if (format == IMAGE_FORMAT_R32_SFLOAT || format == IMAGE_FORMAT_R32G32_SFLOAT ||
           format == IMAGE_FORMAT_R32G32B32A32_SFLOAT) {
@@ -257,7 +257,7 @@ TEST(RhiMetal, EveryAdvertisedColorFormatTransfersMipsAndGeneratesWhenSupported)
         for (size_t offset = 0; offset < pixel_size; offset += sizeof(value))
           std::memcpy(pixel.data() + offset, &value, sizeof(value));
       }
-      std::vector<uint8_t> input(64 * pixel_size);
+      std::vector<uint8_t> input(ImageRowBytes(format, 8) * ImageRowCount(format, 8));
       for (size_t offset = 0; offset < input.size(); offset += pixel_size)
         std::copy(pixel.begin(), pixel.end(), input.begin() + offset);
       ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
@@ -266,7 +266,7 @@ TEST(RhiMetal, EveryAdvertisedColorFormatTransfersMipsAndGeneratesWhenSupported)
       const std::vector<uint8_t> zeros(input.size(), 0);
       for (uint32_t mip = 0; mip < 4; ++mip) {
         const auto &upload = feature.mip_compute_generation && mip ? zeros : input;
-        ASSERT_TRUE(commands->CmdUploadImage(image.Get(), upload.data(), (8u >> mip) * pixel_size, mip));
+        ASSERT_TRUE(commands->CmdUploadImage(image.Get(), upload.data(), ImageRowBytes(format, 8u >> mip), mip));
       }
       if (feature.mip_compute_generation)
         ASSERT_TRUE(commands->CmdGenerateMipmaps(image.Get()));

@@ -164,6 +164,10 @@ bool D3D12CommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue
     return false;
   }
 #endif
+  if (IsBlockCompressed(image->GetDesc().format)) {
+    recording_failed_ = true;
+    return false;
+  }
   if (!RetainResource(native))
     return false;
   const auto format = image->GetDesc().format;
@@ -997,11 +1001,14 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image,
     return false;
   }
   auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
+  ImageTransferLayout layout;
+  if (!ImageUploadLayout(level, row_pitch, layout)) {
+    recording_failed_ = true;
+    return false;
+  }
 #if !defined(NDEBUG)
   if (!native || (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !image->IsValid() ||
-      !data || sealed_ || rendering_active_ || IsDepthFormat(level.format) ||
-      row_pitch < uint64_t(level.width) * ImageFormatSize(level.format) ||
-      (level.height - 1) > (SIZE_MAX - uint64_t(level.width) * ImageFormatSize(level.format)) / row_pitch) {
+      !data || sealed_ || rendering_active_ || IsDepthFormat(level.format)) {
     recording_failed_ = true;
     return false;
   }
@@ -1152,17 +1159,18 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
   }
   const uint32_t width = region.width ? region.width : desc.width - region.x;
   const uint32_t height = region.height ? region.height : desc.height - region.y;
-  const uint64_t packed = uint64_t(width) * ImageFormatSize(desc.format);
-  if (width > desc.width - region.x || height > desc.height - region.y || !packed || height > SIZE_MAX / packed) {
+  ImageTransferLayout transfer;
+  if (!ImageDownloadLayout(desc, region.x, region.y, width, height, transfer)) {
     recording_failed_ = true;
     return nullptr;
   }
-  if (IsDepthFormat(desc.format)) {
+  const uint64_t packed = transfer.row_bytes;
+  if (IsDepthFormat(desc.format) || IsBlockCompressed(desc.format)) {
     auto native_desc = native->NativeImage()->GetDesc();
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT depth{};
+    const uint32_t index = region.mip_level + region.slice * native_desc.MipLevels;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 total{};
-    device_->NativeDevice()->GetCopyableFootprints(&native_desc, region.mip_level, 1, 0, &depth, nullptr, nullptr,
-                                                   &total);
+    device_->NativeDevice()->GetCopyableFootprints(&native_desc, index, 1, 0, &footprint, nullptr, nullptr, &total);
     auto lease = device_->DownloadPool().Acquire(total);
     if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
       recording_failed_ = true;
@@ -1174,17 +1182,20 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.pResource = native->NativeImage();
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    src.SubresourceIndex = region.mip_level;
+    src.SubresourceIndex = index;
     dst.pResource = lease->NativeBuffer();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    dst.PlacedFootprint = depth;
+    dst.PlacedFootprint = footprint;
     list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    // Copy a whole native subresource, including padded BC mip tails.
+    // Expose only the requested block rows through the readback token.
+    const auto block = ImageFormatBlock(desc.format);
     DownloadLayout layout;
-    layout.offset = depth.Offset + uint64_t(region.y) * depth.Footprint.RowPitch +
-                    uint64_t(region.x) * ImageFormatSize(desc.format);
-    layout.row_pitch = depth.Footprint.RowPitch;
+    layout.offset = footprint.Offset + uint64_t(region.y / block.height) * footprint.Footprint.RowPitch +
+                    uint64_t(region.x / block.width) * block.bytes;
+    layout.row_pitch = footprint.Footprint.RowPitch;
     layout.row_bytes = packed;
-    layout.rows = height;
+    layout.rows = transfer.rows;
     return RegisterDownload(ObjectPtr<ID3D12DownloadToken>::Adopt(CreateD3D12DownloadToken(std::move(lease), layout)));
   }
   const uint64_t pitch =
@@ -1236,7 +1247,8 @@ bool D3D12CommandContextImpl::CmdDrawImGui(IWindow *window, IImage *target) {
   }
 #endif
   const auto format = target->GetDesc().format;
-  if (!IsColorFormat(format) || IsSignedIntegerFormat(format) || IsUnsignedIntegerFormat(format)) {
+  if (!IsColorFormat(format) || IsBlockCompressed(format) || IsSignedIntegerFormat(format) ||
+      IsUnsignedIntegerFormat(format)) {
     recording_failed_ = true;
     ReportError(-1, "CmdDrawImGui requires a non-integer color target.");
     return false;
@@ -1285,8 +1297,9 @@ bool D3D12CommandContextImpl::PrepareRendering(const RenderingInfo &info) {
     auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
     if (!native || !image->IsValid() ||
         (native->DeviceIdentity() != DeviceIdentity() || !native->SupportsQueue(OwnerQueue())) ||
-        IsDepthFormat(image->GetDesc().format) != depth || load < ATTACHMENT_LOAD_OP_LOAD ||
-        load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE || store > ATTACHMENT_STORE_OP_DISCARD)
+        IsBlockCompressed(image->GetDesc().format) || IsDepthFormat(image->GetDesc().format) != depth ||
+        load < ATTACHMENT_LOAD_OP_LOAD || load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE ||
+        store > ATTACHMENT_STORE_OP_DISCARD)
       return false;
     for (auto previous : images)
       if (previous == image || previous->GetDesc().width != image->GetDesc().width ||

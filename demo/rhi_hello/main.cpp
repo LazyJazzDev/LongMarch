@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
       {{"mip", "Mipmap and anisotropic filtering on nine rotating cubes"}, RunMip},
       {{"pcf", "Hard shadows versus PCF on two parallel pillars"}, RunPCF},
       {{"texture", "Sampled XOR texture triangle"}, RunTexture},
+      {{"bc_srgb", "BC1-BC7 textures and sRGB sampling"}, RunBCSRGB},
       {{"blend", "Source-alpha blended triangles"}, RunBlend},
       {{"nbody", "Compute simulation and particle rendering"}, RunNBody},
       {{"raytracing", "Ray tracing pipeline (requires device support)"}, RunRayTracing},

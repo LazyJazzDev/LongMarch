@@ -88,6 +88,10 @@ bool MetalCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue
     return false;
   }
 #endif
+  if (IsBlockCompressed(image->GetDesc().format)) {
+    recording_failed_ = true;
+    return false;
+  }
   if (!RetainResource(native))
     return false;
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
@@ -327,18 +331,22 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image,
     return false;
   }
   auto native = rhi::QueryInterfacePtr<IMetalImage>(image).Get();
-  const uint64_t pitch = native ? uint64_t(level.width) * ImageFormatSize(level.format) : 0;
+  ImageTransferLayout layout;
+  if (!ImageUploadLayout(level, row_pitch, layout)) {
+    recording_failed_ = true;
+    return false;
+  }
 #if !defined(NDEBUG)
   if (sealed_ || encoder_ || !native || !image->IsValid() ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
-      !IsColorFormat(level.format) || !pitch || row_pitch < pitch ||
-      (level.height - 1) > (SIZE_MAX - pitch) / row_pitch) {
+      !IsColorFormat(level.format)) {
     recording_failed_ = true;
     return false;
   }
 #endif
   const auto desc = level;
-  const uint64_t size = pitch * desc.height;
+  const uint64_t pitch = layout.row_bytes;
+  const uint64_t size = pitch * layout.rows;
   auto upload = device_->UploadPool().Acquire(size);
   if (!upload || !RetainResource(upload.Get()) || !RetainResource(native)) {
     recording_failed_ = true;
@@ -346,7 +354,7 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image,
   }
   // The lease is shared staging memory; snapshot rows directly into it.
   auto destination = static_cast<uint8_t *>(upload->NativeBuffer()->contents());
-  for (uint32_t y = 0; y < desc.height; ++y)
+  for (uint32_t y = 0; y < layout.rows; ++y)
     std::memcpy(destination + y * pitch, static_cast<const uint8_t *>(data) + y * row_pitch, pitch);
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto blit = commands_->blitCommandEncoder();
@@ -559,7 +567,8 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   for (size_t i = 0; i < info.color_attachments.size(); ++i) {
     auto &a = info.color_attachments[i];
     auto image = validate(a.color_attachment, a.load_op, a.store_op);
-    if (!image || IsDepthFormat(a.color_attachment->GetDesc().format)) {
+    if (!image || IsBlockCompressed(a.color_attachment->GetDesc().format) ||
+        IsDepthFormat(a.color_attachment->GetDesc().format)) {
       recording_failed_ = true;
       return false;
     }
@@ -847,14 +856,15 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
   }
   const uint32_t width = region.width ? region.width : desc.width - region.x;
   const uint32_t height = region.height ? region.height : desc.height - region.y;
-  const uint64_t packed = uint64_t(width) * ImageFormatSize(desc.format);
-  if (width > desc.width - region.x || height > desc.height - region.y || !packed || height > SIZE_MAX / packed) {
+  ImageTransferLayout transfer;
+  if (!ImageDownloadLayout(desc, region.x, region.y, width, height, transfer)) {
     recording_failed_ = true;
     return nullptr;
   }
+  const uint64_t packed = transfer.row_bytes;
   const uint64_t pitch = packed;
   const bool stencil = HasStencil(desc.format);
-  auto lease = device_->DownloadPool().Acquire(pitch * height + (stencil ? uint64_t(width) * height : 0));
+  auto lease = device_->DownloadPool().Acquire(pitch * transfer.rows + (stencil ? uint64_t(width) * height : 0));
   if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
     recording_failed_ = true;
     return nullptr;
@@ -867,20 +877,21 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
   }
   if (stencil) {
     blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
-                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), 0, pitch, pitch * height,
+                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), 0, pitch, pitch * transfer.rows,
                           MTL::BlitOptionDepthFromDepthStencil);
     blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
-                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), pitch * height, width,
+                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), pitch * transfer.rows, width,
                           uint64_t(width) * height, MTL::BlitOptionStencilFromDepthStencil);
   } else {
     const bool volume = desc.type == IMAGE_TYPE_3D;
     blit->copyFromTexture(native->NativeImage(), volume ? 0 : region.slice, region.mip_level,
                           MTL::Origin::Make(region.x, region.y, volume ? region.slice : 0),
-                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), 0, pitch, pitch * height);
+                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), 0, pitch, pitch * transfer.rows);
   }
   blit->endEncoding();
   return RegisterDownload(ObjectPtr<IMetalDownloadToken>::Adopt(CreateMetalDownloadToken(
-      std::move(lease), DownloadLayout{0, pitch, packed, height, stencil ? pitch * height : 0, stencil ? width : 0})));
+      std::move(lease),
+      DownloadLayout{0, pitch, packed, transfer.rows, stencil ? pitch * transfer.rows : 0, stencil ? width : 0})));
 }
 
 ICommandContext *CreateMetalCommandContext(IMetalQueue *queue) {
@@ -903,7 +914,8 @@ bool MetalCommandContextImpl::CmdDrawImGui(IWindow *window, IImage *target) {
   }
 #endif
   const auto format = target->GetDesc().format;
-  if (!IsColorFormat(format) || IsSignedIntegerFormat(format) || IsUnsignedIntegerFormat(format)) {
+  if (!IsColorFormat(format) || IsBlockCompressed(format) || IsSignedIntegerFormat(format) ||
+      IsUnsignedIntegerFormat(format)) {
     recording_failed_ = true;
     ReportError(-1, "CmdDrawImGui requires a non-integer color target.");
     return false;

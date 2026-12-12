@@ -168,6 +168,10 @@ bool VulkanCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValu
     return false;
   }
 #endif
+  if (IsBlockCompressed(image->GetDesc().format)) {
+    recording_failed_ = true;
+    return false;
+  }
   if (!RetainResource(native))
     return false;
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -912,19 +916,23 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image,
     return false;
   }
   auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
+  ImageTransferLayout layout;
+  if (!ImageUploadLayout(level, row_pitch, layout)) {
+    recording_failed_ = true;
+    return false;
+  }
 #if !defined(NDEBUG)
   if (sealed_ || render_target_ || !native || !image->IsValid() ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
-      IsDepthFormat(level.format) || row_pitch < uint64_t(level.width) * ImageFormatSize(level.format) ||
-      (level.height - 1) > (SIZE_MAX - uint64_t(level.width) * ImageFormatSize(level.format)) / row_pitch) {
+      IsDepthFormat(level.format)) {
     recording_failed_ = true;
     return false;
   }
 #endif
   const auto desc = level;
-  const uint64_t packed = uint64_t(desc.width) * ImageFormatSize(desc.format);
-  std::vector<uint8_t> pixels(packed * desc.height);
-  for (uint32_t y = 0; y < desc.height; ++y)
+  const uint64_t packed = layout.row_bytes;
+  std::vector<uint8_t> pixels(packed * layout.rows);
+  for (uint32_t y = 0; y < layout.rows; ++y)
     std::memcpy(pixels.data() + y * packed, static_cast<const uint8_t *>(data) + y * row_pitch, packed);
   auto upload = device_->UploadPool().Acquire(pixels.size());
   if (!upload || !upload->Write(pixels.data(), pixels.size()) || !RetainResource(upload.Get()) ||
@@ -1173,14 +1181,15 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   }
   const uint32_t width = region.width ? region.width : desc.width - region.x;
   const uint32_t height = region.height ? region.height : desc.height - region.y;
-  const uint64_t packed = uint64_t(width) * ImageFormatSize(desc.format);
-  if (width > desc.width - region.x || height > desc.height - region.y || !packed || height > SIZE_MAX / packed) {
+  ImageTransferLayout transfer;
+  if (!ImageDownloadLayout(desc, region.x, region.y, width, height, transfer)) {
     recording_failed_ = true;
     return nullptr;
   }
+  const uint64_t packed = transfer.row_bytes;
   const uint64_t pitch = packed;
   const bool stencil = HasStencil(desc.format);
-  auto lease = device_->DownloadPool().Acquire(pitch * height + (stencil ? uint64_t(width) * height : 0));
+  auto lease = device_->DownloadPool().Acquire(pitch * transfer.rows + (stencil ? uint64_t(width) * height : 0));
   if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
     recording_failed_ = true;
     return nullptr;
@@ -1200,7 +1209,7 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   vkCmdCopyImageToBuffer(command_, native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lease->NativeBuffer(),
                          1, &copy);
   if (stencil) {
-    copy.bufferOffset = pitch * height;
+    copy.bufferOffset = pitch * transfer.rows;
     copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
     vkCmdCopyImageToBuffer(command_, native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lease->NativeBuffer(),
                            1, &copy);
@@ -1208,7 +1217,8 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   if (!TransitionBuffer(lease.Get(), VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT))
     return nullptr;
   return RegisterDownload(ObjectPtr<IVulkanDownloadToken>::Adopt(CreateVulkanDownloadToken(
-      std::move(lease), DownloadLayout{0, pitch, packed, height, stencil ? pitch * height : 0, stencil ? width : 0})));
+      std::move(lease),
+      DownloadLayout{0, pitch, packed, transfer.rows, stencil ? pitch * transfer.rows : 0, stencil ? width : 0})));
 }
 
 ICommandContext *CreateVulkanCommandContext(IVulkanQueue *queue) {
@@ -1231,7 +1241,8 @@ bool VulkanCommandContextImpl::CmdDrawImGui(IWindow *window, IImage *target) {
   }
 #endif
   const auto format = target->GetDesc().format;
-  if (!IsColorFormat(format) || IsSignedIntegerFormat(format) || IsUnsignedIntegerFormat(format)) {
+  if (!IsColorFormat(format) || IsBlockCompressed(format) || IsSignedIntegerFormat(format) ||
+      IsUnsignedIntegerFormat(format)) {
     recording_failed_ = true;
     ReportError(-1, "CmdDrawImGui requires a non-integer color target.");
     return false;
@@ -1280,8 +1291,9 @@ bool VulkanCommandContextImpl::PrepareRendering(const RenderingInfo &info) {
     auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
     if (!native || !image->IsValid() ||
         (native->DeviceIdentity() != DeviceIdentity() || !native->SupportsQueue(OwnerQueue())) ||
-        IsDepthFormat(image->GetDesc().format) != depth || load < ATTACHMENT_LOAD_OP_LOAD ||
-        load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE || store > ATTACHMENT_STORE_OP_DISCARD)
+        IsBlockCompressed(image->GetDesc().format) || IsDepthFormat(image->GetDesc().format) != depth ||
+        load < ATTACHMENT_LOAD_OP_LOAD || load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE ||
+        store > ATTACHMENT_STORE_OP_DISCARD)
       return false;
     for (auto previous : images)
       if (previous == image || previous->GetDesc().width != image->GetDesc().width ||

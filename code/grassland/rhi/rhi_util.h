@@ -170,6 +170,22 @@ typedef enum {
   IMAGE_FORMAT_D16_UNORM,
   IMAGE_FORMAT_D32_SFLOAT,
   IMAGE_FORMAT_D24_UNORM_S8_UINT,
+  IMAGE_FORMAT_R8G8B8A8_SRGB,
+  IMAGE_FORMAT_B8G8R8A8_SRGB,
+  IMAGE_FORMAT_BC1_UNORM,
+  IMAGE_FORMAT_BC1_SRGB,
+  IMAGE_FORMAT_BC2_UNORM,
+  IMAGE_FORMAT_BC2_SRGB,
+  IMAGE_FORMAT_BC3_UNORM,
+  IMAGE_FORMAT_BC3_SRGB,
+  IMAGE_FORMAT_BC4_UNORM,
+  IMAGE_FORMAT_BC4_SNORM,
+  IMAGE_FORMAT_BC5_UNORM,
+  IMAGE_FORMAT_BC5_SNORM,
+  IMAGE_FORMAT_BC6H_UFLOAT,
+  IMAGE_FORMAT_BC6H_SFLOAT,
+  IMAGE_FORMAT_BC7_UNORM,
+  IMAGE_FORMAT_BC7_SRGB,
   IMAGE_FORMAT_COUNT,
 } ImageFormat;
 
@@ -212,7 +228,19 @@ std::string to_string(ImageFormat value);
 std::string ImageFormatName(ImageFormat value);
 bool IsDepthFormat(ImageFormat format);
 bool HasStencil(ImageFormat format);
+// Bytes per texel. BC has no integral texel size and returns zero.
 uint32_t ImageFormatSize(ImageFormat format);
+bool IsBlockCompressed(ImageFormat format);
+bool IsSRGBFormat(ImageFormat format);
+
+struct ImageFormatBlockInfo {
+  uint32_t width, height, bytes;
+};
+
+ImageFormatBlockInfo ImageFormatBlock(ImageFormat format);
+// Tight transfer layout for one mip, given its logical dimensions in texels.
+uint64_t ImageRowBytes(ImageFormat format, uint32_t width);
+uint32_t ImageRowCount(ImageFormat format, uint32_t height);
 bool IsColorFormat(ImageFormat format);
 bool IsSignedIntegerFormat(ImageFormat format);
 bool IsUnsignedIntegerFormat(ImageFormat format);
@@ -335,6 +363,8 @@ struct WindowDesc {
 
 typedef enum { IMAGE_TYPE_2D, IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D } ImageType;
 
+// BC supports 2D, array and cube textures only. Require a 4-aligned base extent. Supply precompressed blocks
+// for every sampled mip, including partial blocks at smaller levels.
 struct ImageDesc {
   uint32_t width{};
   uint32_t height{};

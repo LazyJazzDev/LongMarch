@@ -46,7 +46,7 @@ rhi::ICore *MetalCoreImpl::CreateMetalCore(const CoreDesc &desc) {
     for (int index = IMAGE_FORMAT_UNKNOWN + 1; index < IMAGE_FORMAT_COUNT; ++index) {
       const auto format = static_cast<ImageFormat>(index);
       const auto native = NativeImageFormat(format);
-      if (native == MTL::PixelFormatInvalid)
+      if (native == MTL::PixelFormatInvalid || (IsBlockCompressed(format) && !device->supportsBCTextureCompression()))
         continue;
       auto descriptor = MTL::TextureDescriptor::texture2DDescriptor(native, 4, 4, true);
       descriptor->setStorageMode(MTL::StorageModePrivate);

@@ -172,12 +172,16 @@ rhi::ICore *VulkanCoreImpl::CreateVulkanCore(const CoreDesc &desc) {
     for (int index = IMAGE_FORMAT_UNKNOWN + 1; index < IMAGE_FORMAT_COUNT; ++index) {
       const auto format = static_cast<ImageFormat>(index);
       const auto native = NativeImageFormat(format);
-      if (native == VK_FORMAT_UNDEFINED)
+      if (native == VK_FORMAT_UNDEFINED ||
+          (IsBlockCompressed(format) && !features.Features().features.textureCompressionBC))
         continue;
       VkFormatProperties format_properties{};
       vkGetPhysicalDeviceFormatProperties(device, native, &format_properties);
       const auto flags = format_properties.optimalTilingFeatures;
       const bool sampled = (flags & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+      if (IsBlockCompressed(format) &&
+          (!sampled || !(flags & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) || !(flags & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)))
+        continue;
       VkImageFormatProperties image_properties{};
       if (vkGetPhysicalDeviceImageFormatProperties(
               device, native, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -188,7 +192,8 @@ rhi::ICore *VulkanCoreImpl::CreateVulkanCore(const CoreDesc &desc) {
       entry.max_mip_levels = image_properties.maxMipLevels;
       entry.sampled = sampled;
       entry.linear_filter = sampled && (flags & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-      entry.storage = (flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+      entry.storage =
+          !IsBlockCompressed(format) && !IsSRGBFormat(format) && (flags & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
       entry.linear_blit = entry.linear_filter && (flags & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                           (flags & VK_FORMAT_FEATURE_BLIT_DST_BIT) && IsColorFormat(format);
       entry.mip_compute_generation =

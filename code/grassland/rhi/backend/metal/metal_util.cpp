@@ -35,9 +35,9 @@ MTL::BlendOperation NativeBlendOp(BlendOp op) {
 }
 
 bool SupportsImageStorage(ImageFormat format) {
-  return IsColorFormat(format) && NativeImageFormat(format) != MTL::PixelFormatInvalid &&
-         format != IMAGE_FORMAT_B8G8R8A8_UNORM && format != IMAGE_FORMAT_R10G10B10A2_UNORM &&
-         format != IMAGE_FORMAT_B10G10R10A2_UNORM;
+  return IsColorFormat(format) && !IsBlockCompressed(format) && !IsSRGBFormat(format) &&
+         NativeImageFormat(format) != MTL::PixelFormatInvalid && format != IMAGE_FORMAT_B8G8R8A8_UNORM &&
+         format != IMAGE_FORMAT_R10G10B10A2_UNORM && format != IMAGE_FORMAT_B10G10R10A2_UNORM;
 }
 
 MTL::PixelFormat NativeImageFormat(ImageFormat format) {
@@ -86,6 +86,38 @@ MTL::PixelFormat NativeImageFormat(ImageFormat format) {
       return MTL::PixelFormatRGB10A2Unorm;
     case IMAGE_FORMAT_B10G10R10A2_UNORM:
       return MTL::PixelFormatBGR10A2Unorm;
+    case IMAGE_FORMAT_R8G8B8A8_SRGB:
+      return MTL::PixelFormatRGBA8Unorm_sRGB;
+    case IMAGE_FORMAT_B8G8R8A8_SRGB:
+      return MTL::PixelFormatBGRA8Unorm_sRGB;
+    case IMAGE_FORMAT_BC1_UNORM:
+      return MTL::PixelFormatBC1_RGBA;
+    case IMAGE_FORMAT_BC1_SRGB:
+      return MTL::PixelFormatBC1_RGBA_sRGB;
+    case IMAGE_FORMAT_BC2_UNORM:
+      return MTL::PixelFormatBC2_RGBA;
+    case IMAGE_FORMAT_BC2_SRGB:
+      return MTL::PixelFormatBC2_RGBA_sRGB;
+    case IMAGE_FORMAT_BC3_UNORM:
+      return MTL::PixelFormatBC3_RGBA;
+    case IMAGE_FORMAT_BC3_SRGB:
+      return MTL::PixelFormatBC3_RGBA_sRGB;
+    case IMAGE_FORMAT_BC4_UNORM:
+      return MTL::PixelFormatBC4_RUnorm;
+    case IMAGE_FORMAT_BC4_SNORM:
+      return MTL::PixelFormatBC4_RSnorm;
+    case IMAGE_FORMAT_BC5_UNORM:
+      return MTL::PixelFormatBC5_RGUnorm;
+    case IMAGE_FORMAT_BC5_SNORM:
+      return MTL::PixelFormatBC5_RGSnorm;
+    case IMAGE_FORMAT_BC6H_UFLOAT:
+      return MTL::PixelFormatBC6H_RGBUfloat;
+    case IMAGE_FORMAT_BC6H_SFLOAT:
+      return MTL::PixelFormatBC6H_RGBFloat;
+    case IMAGE_FORMAT_BC7_UNORM:
+      return MTL::PixelFormatBC7_RGBAUnorm;
+    case IMAGE_FORMAT_BC7_SRGB:
+      return MTL::PixelFormatBC7_RGBAUnorm_sRGB;
     case IMAGE_FORMAT_D16_UNORM:
       return MTL::PixelFormatDepth16Unorm;
     case IMAGE_FORMAT_D32_SFLOAT:

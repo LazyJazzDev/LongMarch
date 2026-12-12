@@ -40,7 +40,7 @@ IImage *MetalAllocatedImageImpl::Create(IMetalDevice *device, const ImageDesc &r
   descriptor->setMipmapLevelCount(desc.mip_levels);
   descriptor->setStorageMode(MTL::StorageModePrivate);
   auto usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
-  if (desc.type != IMAGE_TYPE_2D)
+  if (desc.type != IMAGE_TYPE_2D || IsBlockCompressed(desc.format))
     usage = MTL::TextureUsageShaderRead;
   else if (feature.storage)
     usage |= MTL::TextureUsageShaderWrite;

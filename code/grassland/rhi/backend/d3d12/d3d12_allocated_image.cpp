@@ -38,13 +38,16 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
   if (FAILED(device->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
     return nullptr;
-  const auto attachment_support =
-      IsDepthFormat(desc.format) ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+  const bool compressed = IsBlockCompressed(desc.format);
+  const auto required = compressed                   ? D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
+                        : IsDepthFormat(desc.format) ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL
+                                                     : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
   const bool volume = desc.type == IMAGE_TYPE_3D;
   const auto dimension = volume                         ? D3D12_FORMAT_SUPPORT1_TEXTURE3D
                          : desc.type == IMAGE_TYPE_CUBE ? D3D12_FORMAT_SUPPORT1_TEXTURECUBE
                                                         : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
-  if (!(support.Support1 & dimension) || (desc.type == IMAGE_TYPE_2D && !(support.Support1 & attachment_support)) ||
+  if (!(support.Support1 & dimension) ||
+      ((compressed || desc.type == IMAGE_TYPE_2D) && !(support.Support1 & required)) ||
       (volume &&
        (desc.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || desc.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
         desc.depth_or_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)) ||
@@ -59,7 +62,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   // D32 shadow maps need both a DSV (D32_FLOAT) and an SRV (R32_FLOAT).
   info.Format = desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_TYPELESS : format;
   info.SampleDesc.Count = 1;
-  if (desc.type == IMAGE_TYPE_2D) {
+  if (!compressed && desc.type == IMAGE_TYPE_2D) {
     info.Flags =
         IsDepthFormat(desc.format) ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (SupportsImageStorage(device->NativeDevice(), desc.format))
@@ -73,7 +76,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
                                                  IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
-  if (desc.type != IMAGE_TYPE_2D)
+  if (compressed || desc.type != IMAGE_TYPE_2D)
     return new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), {});
   auto attachment = CreateAttachmentView(device, image.Get());
   if (!attachment)

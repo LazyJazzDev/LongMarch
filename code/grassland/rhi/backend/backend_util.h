@@ -46,6 +46,19 @@ class IBackendCUDATimeline;
 }  // namespace grassland::rhi::backend
 
 namespace grassland::rhi::backend {
+struct ImageTransferLayout {
+  uint64_t row_bytes{};
+  uint32_t rows{};
+};
+
+bool ImageUploadLayout(const ImageDesc &level, uint64_t row_pitch, ImageTransferLayout &layout);
+bool ImageDownloadLayout(const ImageDesc &level,
+                         uint32_t x,
+                         uint32_t y,
+                         uint32_t width,
+                         uint32_t height,
+                         ImageTransferLayout &layout);
+
 void ReportError(int32_t error_code, const std::string &error_message);
 
 // Search each registered chain ancestor-first. IObject identity is handled by Object.

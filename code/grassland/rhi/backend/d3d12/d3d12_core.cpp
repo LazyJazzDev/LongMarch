@@ -64,7 +64,8 @@ bool DescribeDevice(IDXGIAdapter1 *adapter, ::ID3D12Device *device, PhysicalDevi
     entry.sampled = (support.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD)) != 0;
     entry.linear_filter = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0 &&
                           !IsSignedIntegerFormat(format) && !IsUnsignedIntegerFormat(format);
-    entry.storage = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+    entry.storage = !IsBlockCompressed(format) && !IsSRGBFormat(format) &&
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
                     (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
     entry.mip_compute_generation =
         entry.max_mip_levels > 1 && entry.linear_filter && entry.storage && IsColorFormat(format);
