@@ -8,6 +8,8 @@ namespace grassland::rhi {
 struct ImageDownloadRegion {
   uint32_t x{}, y{}, width{}, height{};
   uint32_t mip_level{};
+  // One array layer, cube face or mip-local volume Z index.
+  uint32_t slice{};
 };
 
 // Like other resource handles, tokens must be released before their Device.

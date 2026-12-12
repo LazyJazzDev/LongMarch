@@ -77,8 +77,11 @@ MetalBindingVersionImpl *MetalBindingVersionImpl::Create(IMetalDevice *device, c
                    : b.type == BINDING_SAMPLER              ? MTL::DataTypeSampler
                    : b.type >= BINDING_TEXTURE2D            ? MTL::DataTypeTexture
                                                             : MTL::DataTypePointer);
-    if (b.type == BINDING_TEXTURE2D || b.type == BINDING_RW_TEXTURE2D)
-      d->setTextureType(MTL::TextureType2D);
+    if (IsImageBinding(b.type))
+      d->setTextureType(b.type == BINDING_TEXTURECUBE      ? MTL::TextureTypeCube
+                        : b.type == BINDING_TEXTURE2DARRAY ? MTL::TextureType2DArray
+                        : b.type == BINDING_TEXTURE3D      ? MTL::TextureType3D
+                                                           : MTL::TextureType2D);
     d->setAccess(b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
                          b.type == BINDING_RW_TEXTURE2D
                      ? MTL::ArgumentAccessReadWrite
@@ -146,11 +149,12 @@ bool MetalBindingVersionImpl::WriteDescriptors(size_t b, uint32_t first, const s
   std::vector<NS::SharedPtr<MTL::Texture>> views;
   for (const auto &view : values) {
     auto image = rhi::QueryInterfacePtr<IMetalImage>(view.image)->NativeImage();
-    auto texture = !view.base_mip && view.mip_count == image->mipmapLevelCount()
-                       ? NS::RetainPtr(image)
-                       : NS::TransferPtr(image->newTextureView(image->pixelFormat(), MTL::TextureType2D,
-                                                               NS::Range::Make(view.base_mip, view.mip_count),
-                                                               NS::Range::Make(0, 1)));
+    auto texture =
+        !view.base_mip && view.mip_count == image->mipmapLevelCount()
+            ? NS::RetainPtr(image)
+            : NS::TransferPtr(image->newTextureView(
+                  image->pixelFormat(), image->textureType(), NS::Range::Make(view.base_mip, view.mip_count),
+                  NS::Range::Make(0, image->textureType() == MTL::TextureTypeCube ? 6 : image->arrayLength())));
     if (!texture)
       return false;
     views.push_back(std::move(texture));
@@ -304,7 +308,7 @@ void MetalBindingVersionImpl::InitializeBindingVersion(const BindingLayoutDesc &
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   native_views_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i)
-    if (layout_.bindings[i].type == BINDING_TEXTURE2D || layout_.bindings[i].type == BINDING_RW_TEXTURE2D)
+    if (IsImageBinding(layout_.bindings[i].type))
       native_views_[i].resize(layout_.bindings[i].count);
   references_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i)
@@ -464,7 +468,7 @@ bool MetalBindingGroupImpl::BindResource(uint32_t binding,
 #if !defined(NDEBUG)
   if (!desc)
     return false;
-  if (desc->type != BINDING_TEXTURE2D && desc->type != BINDING_RW_TEXTURE2D)
+  if (!IsImageBinding(desc->type))
     return false;
 #endif
   auto values = images;

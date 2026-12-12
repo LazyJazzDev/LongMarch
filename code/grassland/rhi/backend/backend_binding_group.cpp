@@ -14,22 +14,27 @@
 #include "grassland/rhi/rhi_image.h"
 
 namespace grassland::rhi::backend {
+bool IsImageBinding(BindingType type) {
+  return type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D || type == BINDING_TEXTURECUBE ||
+         type == BINDING_TEXTURE2DARRAY || type == BINDING_TEXTURE3D;
+}
+
 bool NormalizeImageView(ImageView &view, BindingType type) {
-#if !defined(NDEBUG)
-  if (!view.image || !view.image->IsValid() || (type != BINDING_TEXTURE2D && type != BINDING_RW_TEXTURE2D))
+  if (!view.image || !view.image->IsValid() || !IsImageBinding(type))
     return false;
-#endif
+  const auto expected = type == BINDING_TEXTURECUBE      ? IMAGE_TYPE_CUBE
+                        : type == BINDING_TEXTURE2DARRAY ? IMAGE_TYPE_2D_ARRAY
+                        : type == BINDING_TEXTURE3D      ? IMAGE_TYPE_3D
+                                                         : IMAGE_TYPE_2D;
+  if (view.image->GetDesc().type != expected)
+    return false;
   const auto levels = view.image->GetDesc().mip_levels;
-#if !defined(NDEBUG)
   if (view.base_mip >= levels)
     return false;
-#endif
   if (!view.mip_count)
     view.mip_count = type == BINDING_RW_TEXTURE2D ? 1 : levels - view.base_mip;
-#if !defined(NDEBUG)
   if (view.mip_count > levels - view.base_mip || (type == BINDING_RW_TEXTURE2D && view.mip_count != 1))
     return false;
-#endif
   return true;
 }
 
@@ -61,7 +66,7 @@ std::vector<MappedBinding> MapBindings(const PipelineLayoutDesc &layout, Backend
 bool ValidateBindingLayout(const BindingLayoutDesc &layout) {
   std::set<uint32_t> bindings;
   for (auto b : layout.bindings) {
-    if (b.type < BINDING_UNIFORM_BUFFER || b.type > BINDING_ACCELERATION_STRUCTURE || !b.count || !b.visibility ||
+    if (b.type < BINDING_UNIFORM_BUFFER || b.type > BINDING_TEXTURE3D || !b.count || !b.visibility ||
         (b.visibility & ~SHADER_VISIBILITY_ALL) || !bindings.insert(b.binding).second)
       return false;
     if ((b.type == BINDING_STRUCTURED_BUFFER || b.type == BINDING_RW_STRUCTURED_BUFFER) && !b.stride)

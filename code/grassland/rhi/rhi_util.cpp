@@ -3,10 +3,12 @@
 #include "grassland/rhi/backend/backend_util.h"
 
 namespace grassland::rhi {
-uint32_t ImageMipLevelCount(uint32_t width, uint32_t height) {
-  if (!width || !height)
+uint32_t ImageMipLevelCount(uint32_t width, uint32_t height, uint32_t depth) {
+  if (!width || !height || !depth)
     return 0;
   uint32_t size = width > height ? width : height;
+  if (depth > size)
+    size = depth;
   uint32_t count = 0;
   do {
     ++count;
@@ -16,12 +18,14 @@ uint32_t ImageMipLevelCount(uint32_t width, uint32_t height) {
 }
 
 bool NormalizeImageDesc(const ImageDesc &requested, ImageDesc &resolved) {
-  const uint32_t maximum = ImageMipLevelCount(requested.width, requested.height);
-#if !defined(NDEBUG)
+  const uint32_t maximum = ImageMipLevelCount(requested.width, requested.height,
+                                              requested.type == IMAGE_TYPE_3D ? requested.depth_or_layers : 1);
   if (!maximum || requested.mip_levels > maximum || requested.format <= IMAGE_FORMAT_UNKNOWN ||
-      requested.format >= IMAGE_FORMAT_COUNT)
+      requested.format >= IMAGE_FORMAT_COUNT || !requested.depth_or_layers || requested.type < IMAGE_TYPE_2D ||
+      requested.type > IMAGE_TYPE_3D || (requested.type == IMAGE_TYPE_2D && requested.depth_or_layers != 1) ||
+      (requested.type == IMAGE_TYPE_CUBE && (requested.depth_or_layers != 6 || requested.width != requested.height)) ||
+      (requested.type != IMAGE_TYPE_2D && !IsColorFormat(requested.format)))
     return false;
-#endif
   resolved = requested;
   if (!resolved.mip_levels)
     resolved.mip_levels = maximum;
@@ -29,10 +33,9 @@ bool NormalizeImageDesc(const ImageDesc &requested, ImageDesc &resolved) {
 }
 
 bool ImageMipDesc(const ImageDesc &image, uint32_t mip_level, ImageDesc &level) {
-#if !defined(NDEBUG)
   if (!image.width || !image.height || mip_level >= image.mip_levels || mip_level >= 32)
     return false;
-#endif
+  const uint32_t depth = image.depth_or_layers >> mip_level;
   level = image;
   level.width = image.width >> mip_level;
   level.height = image.height >> mip_level;
@@ -40,6 +43,8 @@ bool ImageMipDesc(const ImageDesc &image, uint32_t mip_level, ImageDesc &level) 
     level.width = 1;
   if (!level.height)
     level.height = 1;
+  if (image.type == IMAGE_TYPE_3D)
+    level.depth_or_layers = depth ? depth : 1;
   level.mip_levels = 1;
   return true;
 }

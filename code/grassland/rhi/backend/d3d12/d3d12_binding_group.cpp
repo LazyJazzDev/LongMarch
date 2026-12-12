@@ -180,15 +180,30 @@ bool D3D12BindingVersionImpl::WriteDescriptors(size_t binding_index,
     const auto &view = images[i];
     auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
     auto target = resources_->CPU(offsets_[binding_index] + first_element + uint32_t(i));
-    if (binding.type == BINDING_TEXTURE2D) {
+    if (binding.type != BINDING_RW_TEXTURE2D) {
       D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
       desc.Format = view.image->GetDesc().format == IMAGE_FORMAT_D32_SFLOAT
                         ? DXGI_FORMAT_R32_FLOAT
                         : NativeImageFormat(view.image->GetDesc().format);
-      desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
       desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      desc.Texture2D.MostDetailedMip = view.base_mip;
-      desc.Texture2D.MipLevels = view.mip_count;
+      switch (view.image->GetDesc().type) {
+        case IMAGE_TYPE_2D:
+          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+          desc.Texture2D = {view.base_mip, view.mip_count};
+          break;
+        case IMAGE_TYPE_CUBE:
+          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+          desc.TextureCube = {view.base_mip, view.mip_count};
+          break;
+        case IMAGE_TYPE_2D_ARRAY:
+          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+          desc.Texture2DArray = {view.base_mip, view.mip_count, 0, view.image->GetDesc().depth_or_layers};
+          break;
+        case IMAGE_TYPE_3D:
+          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+          desc.Texture3D = {view.base_mip, view.mip_count};
+          break;
+      }
       native->CreateShaderResourceView(image->NativeImage(), &desc, target);
     } else {
       D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
@@ -271,7 +286,7 @@ void D3D12BindingVersionImpl::InitializeBindingVersion(const BindingLayoutDesc &
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   image_views_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i)
-    if (layout_.bindings[i].type == BINDING_TEXTURE2D || layout_.bindings[i].type == BINDING_RW_TEXTURE2D)
+    if (IsImageBinding(layout_.bindings[i].type))
       image_views_[i].resize(layout_.bindings[i].count);
   references_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i)
@@ -437,7 +452,7 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
 #if !defined(NDEBUG)
   if (!desc)
     return false;
-  if (desc->type != BINDING_TEXTURE2D && desc->type != BINDING_RW_TEXTURE2D)
+  if (!IsImageBinding(desc->type))
     return false;
 #endif
   auto values = images;

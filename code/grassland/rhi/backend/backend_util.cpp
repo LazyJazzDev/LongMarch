@@ -1,11 +1,20 @@
 ﻿#include "grassland/rhi/backend/backend_util.h"
 
+#include "grassland/rhi/rhi_command_context.h"
+#include "grassland/rhi/rhi_image.h"
 #include "grassland/util/log.h"
 #if defined(LONGMARCH_CUDA_RUNTIME)
 #include <cstring>
 #endif
 
 namespace grassland::rhi::backend {
+bool Has2DAttachments(const RenderingInfo &info) {
+  for (const auto &color : info.color_attachments)
+    if (color.color_attachment && color.color_attachment->GetDesc().type != IMAGE_TYPE_2D)
+      return false;
+  return !info.depth_stencil.image || info.depth_stencil.image->GetDesc().type == IMAGE_TYPE_2D;
+}
+
 #if defined(LONGMARCH_CUDA_RUNTIME)
 CUDADeviceScope::CUDADeviceScope(int device) {
   int current;

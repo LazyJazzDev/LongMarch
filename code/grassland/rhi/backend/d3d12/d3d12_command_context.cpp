@@ -94,6 +94,8 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
   }
   const auto desc = resource->GetDesc();
   const uint32_t levels = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : desc.MipLevels;
+  // One mip transition covers all array layers and format planes. Volume Z is part of a mip.
+  const uint32_t layers = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? desc.DepthOrArraySize : 1;
   const uint32_t planes =
       desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc.Format == DXGI_FORMAT_R24G8_TYPELESS ? 2 : 1;
 #if !defined(NDEBUG)
@@ -106,13 +108,13 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
     mip_count = levels - first_mip;
   auto [entry, inserted] = resource_states_.try_emplace(resource);
   if (inserted) {
-    entry->second.current.assign(levels * planes, default_state);
+    entry->second.current.assign(levels * planes * layers, default_state);
     entry->second.default_state = default_state;
   }
   auto &states = entry->second.current;
-  for (uint32_t plane = 0; plane < planes; ++plane) {
+  for (uint32_t group = 0; group < planes * layers; ++group) {
     for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
-      const uint32_t index = plane * levels + mip;
+      const uint32_t index = group * levels + mip;
       auto &current = states[index];
       if (current != state) {
         // Read-only buffer uses promote from COMMON without a GPU synchronization.
@@ -145,6 +147,10 @@ bool D3D12CommandContextImpl::RequireGraphicsQueue() {
 }
 
 bool D3D12CommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue &value) {
+  if (image && image->GetDesc().type != IMAGE_TYPE_2D) {
+    recording_failed_ = true;
+    return false;
+  }
   const auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
 #if !defined(NDEBUG)
   if (rendering_active_) {
@@ -545,6 +551,10 @@ bool D3D12CommandContextImpl::CmdBindProgram(IProgram *program) {
 }
 
 bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
+  if (!Has2DAttachments(info)) {
+    recording_failed_ = true;
+    return false;
+  }
   if (!RequireGraphicsQueue())
     return false;
   if (sealed_ || rendering_active_ || !PrepareRendering(info)) {
@@ -855,7 +865,7 @@ bool D3D12CommandContextImpl::PrepareGroups() {
                                    : D3D12_RESOURCE_STATE_GENERIC_READ,
                   buffer->DefaultState()))
             return false;
-        } else if (type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D) {
+        } else if (IsImageBinding(type)) {
           auto image = rhi::QueryInterfacePtr<ID3D12Image>(version->GetReferences()[binding_index][j].Get()).Get();
           const auto &view = version->GetImageView(binding_index, j);
 #if !defined(NDEBUG)
@@ -873,7 +883,7 @@ bool D3D12CommandContextImpl::PrepareGroups() {
             }
 #endif
           if (!TransitionResource(resource,
-                                  type == BINDING_TEXTURE2D
+                                  type != BINDING_RW_TEXTURE2D
                                       ? (compute_queue_ ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                                         : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
@@ -970,7 +980,11 @@ bool D3D12CommandContextImpl::PrepareGroups() {
   return true;
 }
 
-bool D3D12CommandContextImpl::CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level) {
+bool D3D12CommandContextImpl::CmdUploadImage(IImage *image,
+                                             const void *data,
+                                             uint64_t row_pitch,
+                                             uint32_t mip_level,
+                                             uint32_t slice) {
 #if !defined(NDEBUG)
   if (!image) {
     recording_failed_ = true;
@@ -978,7 +992,7 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   }
 #endif
   ImageDesc level;
-  if (!ImageMipDesc(image->GetDesc(), mip_level, level)) {
+  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || slice >= level.depth_or_layers) {
     recording_failed_ = true;
     return false;
   }
@@ -996,7 +1010,13 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
   UINT rows{};
   UINT64 bytes{}, total{};
-  device_->NativeDevice()->GetCopyableFootprints(&desc, mip_level, 1, 0, &footprint, &rows, &bytes, &total);
+  const bool volume = level.type == IMAGE_TYPE_3D;
+  const uint32_t index = mip_level + (volume ? 0 : slice * desc.MipLevels);
+  device_->NativeDevice()->GetCopyableFootprints(&desc, index, 1, 0, &footprint, &rows, &bytes, &total);
+  if (volume) {
+    footprint.Footprint.Depth = 1;
+    total = uint64_t(rows) * footprint.Footprint.RowPitch;
+  }
   auto upload = device_->UploadPool().Acquire(total);
   if (!upload || !RetainResource(upload.Get()) || !RetainResource(native)) {
     recording_failed_ = true;
@@ -1017,8 +1037,8 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   src.PlacedFootprint = footprint;
   dst.pResource = native->NativeImage();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  dst.SubresourceIndex = mip_level;
-  list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  dst.SubresourceIndex = index;
+  list_->CopyTextureRegion(&dst, 0, 0, volume ? slice : 0, &src, nullptr);
   return true;
 }
 
@@ -1122,7 +1142,7 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     return nullptr;
   }
   ImageDesc desc;
-  if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc)) {
+  if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc) || region.slice >= desc.depth_or_layers) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -1184,11 +1204,13 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
   D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
   src.pResource = native->NativeImage();
   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  src.SubresourceIndex = region.mip_level;
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  src.SubresourceIndex = region.mip_level + (volume ? 0 : region.slice * image->GetDesc().mip_levels);
   dst.pResource = lease->NativeBuffer();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   dst.PlacedFootprint.Footprint = {native->NativeImage()->GetDesc().Format, width, height, 1, static_cast<UINT>(pitch)};
-  D3D12_BOX box{region.x, region.y, 0, region.x + width, region.y + height, 1};
+  const uint32_t z = volume ? region.slice : 0;
+  D3D12_BOX box{region.x, region.y, z, region.x + width, region.y + height, z + 1};
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
   return RegisterDownload(ObjectPtr<ID3D12DownloadToken>::Adopt(
       CreateD3D12DownloadToken(std::move(lease), DownloadLayout{0, pitch, packed, height})));

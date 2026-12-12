@@ -40,21 +40,31 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
     return nullptr;
   const auto attachment_support =
       IsDepthFormat(desc.format) ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
-  if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & attachment_support))
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  const auto dimension = volume                         ? D3D12_FORMAT_SUPPORT1_TEXTURE3D
+                         : desc.type == IMAGE_TYPE_CUBE ? D3D12_FORMAT_SUPPORT1_TEXTURECUBE
+                                                        : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+  if (!(support.Support1 & dimension) || (desc.type == IMAGE_TYPE_2D && !(support.Support1 & attachment_support)) ||
+      (volume &&
+       (desc.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || desc.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        desc.depth_or_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)) ||
+      (!volume && desc.depth_or_layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION))
     return nullptr;
   D3D12_RESOURCE_DESC info{};
-  info.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  info.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   info.Width = desc.width;
   info.Height = desc.height;
-  info.DepthOrArraySize = 1;
+  info.DepthOrArraySize = static_cast<UINT16>(desc.depth_or_layers);
   info.MipLevels = static_cast<UINT16>(desc.mip_levels);
   // D32 shadow maps need both a DSV (D32_FLOAT) and an SRV (R32_FLOAT).
   info.Format = desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_TYPELESS : format;
   info.SampleDesc.Count = 1;
-  info.Flags =
-      IsDepthFormat(desc.format) ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  if (SupportsImageStorage(device->NativeDevice(), desc.format))
-    info.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  if (desc.type == IMAGE_TYPE_2D) {
+    info.Flags =
+        IsDepthFormat(desc.format) ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if (SupportsImageStorage(device->NativeDevice(), desc.format))
+      info.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  }
   D3D12MA::ALLOCATION_DESC memory{};
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
   ComPtr<ID3D12Resource> image;
@@ -63,6 +73,8 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
                                                  IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
+  if (desc.type != IMAGE_TYPE_2D)
+    return new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), {});
   auto attachment = CreateAttachmentView(device, image.Get());
   if (!attachment)
     return nullptr;
@@ -109,7 +121,7 @@ void D3D12AllocatedImageImpl::InitializeD3D12Image(ImageDesc desc,
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
-  return attachment_->CPU();
+  return attachment_ ? attachment_->CPU() : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
 bool D3D12AllocatedImageImpl::SupportsStorage() const {

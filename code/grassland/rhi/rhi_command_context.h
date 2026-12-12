@@ -103,7 +103,12 @@ class ICommandContext : public IObject {
                              uint64_t destination_offset,
                              uint64_t size) = 0;
   virtual bool CmdBindGroup(uint32_t index, IBindingGroup *group) = 0;
-  virtual bool CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level = 0) = 0;
+  // Upload one complete XY slice at the selected mip (array layer, cube face or volume Z).
+  virtual bool CmdUploadImage(IImage *image,
+                              const void *data,
+                              uint64_t row_pitch,
+                              uint32_t mip_level = 0,
+                              uint32_t slice = 0) = 0;
   // Generate levels after base_mip by linear downsampling on the GPU. mip_count
   // includes the source level; zero selects the remainder. The source must be
   // initialized. Requires mip_compute_generation for the format and no rendering scope.
