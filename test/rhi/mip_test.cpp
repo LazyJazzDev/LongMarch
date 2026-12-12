@@ -752,6 +752,69 @@ TEST_P(RhiMip, DimensionsSliceTransfersAndViewValidation) {
   }
 }
 
+TEST_P(RhiMip, DimensionsComputeSamplesEveryFaceAndLayerAtMipOne) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ASSERT_TRUE(queue);
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
+    RHI_TEXTURECUBE(0,0,float4,env);
+    RHI_TEXTURE2DARRAY(0,1,float4,plates);
+    RHI_TEXTURE3D(0,2,float4,volume);
+    RHI_SAMPLER(0,3,sampling);
+    RHI_RW_STRUCTURED_BUFFER(0,4,float4,output);
+    [numthreads(1,1,1)] void Main(uint3 id:SV_DispatchThreadID) {
+      float3 axis[6] = {float3(1,0,0), float3(-1,0,0), float3(0,1,0),
+                        float3(0,-1,0), float3(0,0,1), float3(0,0,-1)};
+      uint i = id.x;
+      output[i] = float4(env.SampleLevel(sampling, axis[i], 0).r,
+                         plates.SampleLevel(sampling, float3(.5,.5,i), 0).r,
+                         volume.SampleLevel(sampling, float3(.5,.5,(i+.5)/6.0), 0).r, 1);
+    }
+  )",
+                                                          "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader);
+  BindingLayoutDesc layout{{{0, BINDING_TEXTURECUBE, 1, SHADER_VISIBILITY_COMPUTE},
+                            {1, BINDING_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE},
+                            {2, BINDING_TEXTURE3D, 1, SHADER_VISIBILITY_COMPUTE},
+                            {3, BINDING_SAMPLER, 1, SHADER_VISIBILITY_COMPUTE},
+                            {4, BINDING_RW_STRUCTURED_BUFFER, 1, SHADER_VISIBILITY_COMPUTE, 16}}};
+  ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
+  float samples[6][4]{};
+  ObjPtr<IBuffer> output = device->CreateBuffer({sizeof(samples)});
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(program && group && sampler && output && commands);
+  ASSERT_TRUE(group->BindResource(3, sampler.Get()));
+  ASSERT_TRUE(group->BindResource(4, output.Get()));
+  const ImageType types[] = {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D};
+  for (uint32_t binding = 0; binding < 3; ++binding) {
+    ObjPtr<IImage> image =
+        device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, types[binding], binding == 2 ? 12u : 6u});
+    ASSERT_TRUE(image);
+    for (uint32_t i = 0; i < 6; ++i) {
+      const uint32_t pixel = 10 + binding * 60 + i * 10;
+      ASSERT_TRUE(commands->CmdUploadImage(image.Get(), &pixel, 4, 1, i));
+    }
+    ASSERT_TRUE(group->BindResource(binding, ImageView{image.Get(), 1, 1}));
+  }
+  ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdDispatch(6));
+  ObjPtr<IDownloadToken> read = commands->CmdDownloadBuffer(output.Get(), 0, sizeof(samples));
+  ASSERT_TRUE(read);
+  ObjPtr<ISubmissionToken> submitted = commands->Submit();
+  ASSERT_TRUE(submitted && submitted->WaitHost());
+  ASSERT_TRUE(read->CopyTo(samples, sizeof(samples)));
+  for (int i = 0; i < 6; ++i)
+    for (int binding = 0; binding < 3; ++binding)
+      EXPECT_NEAR(samples[i][binding] * 255, 10 + binding * 60 + i * 10, 0.01f);
+}
+
 TEST_P(RhiMip, DimensionsDemoSamplesCubeDiscreteArrayAndContinuousVolume) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);

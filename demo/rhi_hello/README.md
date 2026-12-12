@@ -16,6 +16,7 @@ demo_rhi_hello --backend vulkan --module cube --device 1
 | window | 创建窗口、获取帧图像、清屏、提交和呈现 |
 | triangle | 顶点/索引缓冲、shader、图形 Program、绘制 |
 | cube | Uniform、旋转变换、深度附件及窗口缩放 |
+| [dimensions](modules/dimensions/README.md) | TextureCube, Texture2DArray, Texture3D |
 | texture | 上传图片、纹理和采样器绑定 |
 | mip | GPU MIP 链、三线性和各向异性过滤、九个旋转纹理立方体 |
 | pcf | 同一场景左半屏硬阴影、右半屏 PCF；深度纹理和比较采样 |
