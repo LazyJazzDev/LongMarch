@@ -12,6 +12,7 @@
 #include <system_error>
 #include <unordered_map>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_glfw_helper.h"
 #include "grassland/rhi/backend/backend_submission_token.h"
@@ -122,7 +123,7 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
       barrier.dstAccessMask = access;
       barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       barrier.image = image->NativeImage();
-      barrier.subresourceRange = {image->Aspect(), mip, 1, 0, 1};
+      barrier.subresourceRange = {image->Aspect(), mip, 1, 0, VK_REMAINING_ARRAY_LAYERS};
       source_stages |= current.stages;
       if (!barriers.empty() && barriers.back().oldLayout == barrier.oldLayout &&
           barriers.back().srcAccessMask == barrier.srcAccessMask &&
@@ -152,6 +153,10 @@ bool VulkanCommandContextImpl::RequireGraphicsQueue() {
 }
 
 bool VulkanCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue &value) {
+  if (image && image->GetDesc().type != IMAGE_TYPE_2D) {
+    recording_failed_ = true;
+    return false;
+  }
   const auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
 #if !defined(NDEBUG)
   if (render_target_) {
@@ -571,6 +576,10 @@ bool VulkanCommandContextImpl::CmdBindProgram(IProgram *program) {
 }
 
 bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
+  if (!Has2DAttachments(info)) {
+    recording_failed_ = true;
+    return false;
+  }
   if (!RequireGraphicsQueue())
     return false;
   if (sealed_ || render_target_ || !PrepareRendering(info)) {
@@ -894,7 +903,11 @@ bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
   return true;
 }
 
-bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level) {
+bool VulkanCommandContextImpl::CmdUploadImage(IImage *image,
+                                              const void *data,
+                                              uint64_t row_pitch,
+                                              uint32_t mip_level,
+                                              uint32_t slice) {
 #if !defined(NDEBUG)
   if (!image) {
     recording_failed_ = true;
@@ -902,7 +915,7 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, u
   }
 #endif
   ImageDesc level;
-  if (!ImageMipDesc(image->GetDesc(), mip_level, level)) {
+  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || slice >= level.depth_or_layers) {
     recording_failed_ = true;
     return false;
   }
@@ -935,7 +948,9 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, u
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_TRANSFER_WRITE_BIT, mip_level, 1))
     return false;
-  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip_level, 0, 1};
+  const bool volume = level.type == IMAGE_TYPE_3D;
+  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip_level, volume ? 0 : slice, 1};
+  region.imageOffset.z = volume ? static_cast<int32_t>(slice) : 0;
   region.imageExtent = {level.width, level.height, 1};
   vkCmdCopyBufferToImage(command_, upload->NativeBuffer(), native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          1, &region);
@@ -987,7 +1002,7 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
         if (!TransitionBuffer(buffer, stages, b.type == BINDING_UNIFORM_BUFFER ? VK_ACCESS_UNIFORM_READ_BIT : access))
           return false;
       }
-      if (b.type == BINDING_TEXTURE2D || b.type == BINDING_RW_TEXTURE2D) {
+      if (IsImageBinding(b.type)) {
         auto image = rhi::QueryInterfacePtr<IVulkanImage>(native->GetReferences()[binding_index][i].Get()).Get();
         const auto &view = native->GetImageView(binding_index, i);
         if (render_target_) {
@@ -1033,7 +1048,7 @@ bool VulkanCommandContextImpl::ValidateGroups() {
       const auto &layout = groups_[i]->GetLayout();
       for (size_t binding_index = 0; binding_index < layout.bindings.size(); ++binding_index) {
         const auto type = layout.bindings[binding_index].type;
-        if (type != BINDING_TEXTURE2D && type != BINDING_RW_TEXTURE2D)
+        if (!IsImageBinding(type))
           continue;
         for (uint32_t element = 0; element < layout.bindings[binding_index].count; ++element) {
           const auto &view = groups_[i]->GetImageView(binding_index, element);
@@ -1153,7 +1168,7 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
     return nullptr;
   }
   ImageDesc desc;
-  if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc)) {
+  if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc) || region.slice >= desc.depth_or_layers) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -1184,10 +1199,12 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1))
     return nullptr;
+  const bool volume = desc.type == IMAGE_TYPE_3D;
   copy.imageSubresource = {static_cast<VkImageAspectFlags>(IsDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                                       : VK_IMAGE_ASPECT_COLOR_BIT),
-                           region.mip_level, 0, 1};
-  copy.imageOffset = {static_cast<int32_t>(region.x), static_cast<int32_t>(region.y), 0};
+                           region.mip_level, volume ? 0 : region.slice, 1};
+  copy.imageOffset = {static_cast<int32_t>(region.x), static_cast<int32_t>(region.y),
+                      volume ? static_cast<int32_t>(region.slice) : 0};
   copy.imageExtent = {width, height, 1};
   vkCmdCopyImageToBuffer(command_, native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lease->NativeBuffer(),
                          1, &copy);

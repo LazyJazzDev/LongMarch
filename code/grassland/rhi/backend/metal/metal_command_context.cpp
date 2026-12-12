@@ -8,6 +8,7 @@
 #include <system_error>
 #include <unordered_map>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/backend_submission_token.h"
@@ -70,6 +71,10 @@ bool MetalCommandContextImpl::RequireGraphicsQueue() {
 }
 
 bool MetalCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue &value) {
+  if (image && image->GetDesc().type != IMAGE_TYPE_2D) {
+    recording_failed_ = true;
+    return false;
+  }
   const auto native = rhi::QueryInterfacePtr<IMetalImage>(image).Get();
 #if !defined(NDEBUG)
   if (render_target_) {
@@ -305,7 +310,11 @@ bool MetalCommandContextImpl::CopyBuffer(IMetalBuffer *src,
   return true;
 }
 
-bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level) {
+bool MetalCommandContextImpl::CmdUploadImage(IImage *image,
+                                             const void *data,
+                                             uint64_t row_pitch,
+                                             uint32_t mip_level,
+                                             uint32_t slice) {
 #if !defined(NDEBUG)
   if (!image) {
     recording_failed_ = true;
@@ -313,7 +322,7 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   }
 #endif
   ImageDesc level;
-  if (!ImageMipDesc(image->GetDesc(), mip_level, level)) {
+  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || slice >= level.depth_or_layers) {
     recording_failed_ = true;
     return false;
   }
@@ -354,8 +363,9 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
     recording_failed_ = true;
     return false;
   }
-  blit->copyFromBuffer(upload->NativeBuffer(), offset, pitch, size, extent, native->NativeImage(), 0, mip_level,
-                       MTL::Origin::Make(0, 0, 0));
+  const bool volume = level.type == IMAGE_TYPE_3D;
+  blit->copyFromBuffer(upload->NativeBuffer(), offset, pitch, size, extent, native->NativeImage(), volume ? 0 : slice,
+                       mip_level, MTL::Origin::Make(0, 0, volume ? slice : 0));
   blit->endEncoding();
   return true;
 }
@@ -372,7 +382,7 @@ bool MetalCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group)
 #if !defined(NDEBUG)
   for (size_t binding = 0; binding < version->GetLayout().bindings.size(); ++binding) {
     const auto type = version->GetLayout().bindings[binding].type;
-    if (type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D) {
+    if (IsImageBinding(type)) {
       for (const auto &image : version->GetReferences()[binding]) {
         if (!rhi::QueryInterfacePtr<IMetalImage>(image.Get()).Get()->SupportsQueue(OwnerQueue())) {
           recording_failed_ = true;
@@ -519,6 +529,10 @@ void MetalCommandContextImpl::ApplyScissor() {
 }
 
 bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
+  if (!Has2DAttachments(info)) {
+    recording_failed_ = true;
+    return false;
+  }
   if (!RequireGraphicsQueue())
     return false;
   if (sealed_ || encoder_ || info.color_attachments.size() > 8 ||
@@ -722,7 +736,7 @@ bool MetalCommandContextImpl::ValidateGroups() {
     const auto &layout = groups_[i]->GetLayout();
     for (size_t b = 0; b < layout.bindings.size(); ++b) {
       const auto type = layout.bindings[b].type;
-      if (type != BINDING_TEXTURE2D && type != BINDING_RW_TEXTURE2D)
+      if (!IsImageBinding(type))
         continue;
       for (const auto &reference : groups_[i]->GetReferences()[b]) {
         if (reference.Get() == render_target_) {
@@ -826,7 +840,7 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
     return nullptr;
   }
   ImageDesc desc;
-  if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc)) {
+  if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc) || region.slice >= desc.depth_or_layers) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -860,7 +874,9 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
-  blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  blit->copyFromTexture(native->NativeImage(), volume ? 0 : region.slice, region.mip_level,
+                        MTL::Origin::Make(region.x, region.y, volume ? region.slice : 0),
                         MTL::Size::Make(width, height, 1), lease->NativeBuffer(), offset, pitch, size);
   blit->endEncoding();
   return RegisterDownload(

@@ -333,15 +333,21 @@ struct WindowDesc {
   ColorSpace color_space{COLOR_SPACE_SRGB_NONLINEAR};
 };
 
+typedef enum { IMAGE_TYPE_2D, IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D } ImageType;
+
 struct ImageDesc {
   uint32_t width{};
   uint32_t height{};
   ImageFormat format{IMAGE_FORMAT_UNKNOWN};
   // 0 requests the complete chain; GetDesc() always returns the resolved count.
   uint32_t mip_levels{1};
+  // Non-2D images support color sampling and per-slice transfers only.
+  ImageType type{IMAGE_TYPE_2D};
+  // 1 for 2D, 6 for cube (+X,-X,+Y,-Y,+Z,-Z), array length, or base volume depth.
+  uint32_t depth_or_layers{1};
 };
 
-uint32_t ImageMipLevelCount(uint32_t width, uint32_t height);
+uint32_t ImageMipLevelCount(uint32_t width, uint32_t height, uint32_t depth = 1);
 bool NormalizeImageDesc(const ImageDesc &requested, ImageDesc &resolved);
 bool ImageMipDesc(const ImageDesc &image, uint32_t mip_level, ImageDesc &level);
 

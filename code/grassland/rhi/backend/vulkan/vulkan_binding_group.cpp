@@ -196,7 +196,7 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   write.dstArrayElement = first_element;
   write.descriptorCount = uint32_t(infos.size());
   write.descriptorType =
-      binding.type == BINDING_TEXTURE2D ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+      binding.type != BINDING_RW_TEXTURE2D ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
   write.pImageInfo = infos.data();
   vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
   for (size_t i = 0; i < images.size(); ++i)
@@ -316,7 +316,7 @@ void VulkanBindingVersionImpl::InitializeBindingVersion(const BindingLayoutDesc 
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   image_views_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i)
-    if (layout_.bindings[i].type == BINDING_TEXTURE2D || layout_.bindings[i].type == BINDING_RW_TEXTURE2D)
+    if (IsImageBinding(layout_.bindings[i].type))
       image_views_[i].resize(layout_.bindings[i].count);
   references_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i)
@@ -482,7 +482,7 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
 #if !defined(NDEBUG)
   if (!desc)
     return false;
-  if (desc->type != BINDING_TEXTURE2D && desc->type != BINDING_RW_TEXTURE2D)
+  if (!IsImageBinding(desc->type))
     return false;
 #endif
   auto values = images;

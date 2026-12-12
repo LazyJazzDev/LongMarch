@@ -58,24 +58,37 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   VkFormatProperties properties{};
   if (IsColorFormat(desc.format)) {
     vkGetPhysicalDeviceFormatProperties(device->NativePhysicalDevice(), format, &properties);
-    const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    const VkFormatFeatureFlags required = (desc.type == IMAGE_TYPE_2D ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0) |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if ((properties.optimalTilingFeatures & required) != required)
       return nullptr;
   }
   auto image = std::unique_ptr<VulkanAllocatedImageImpl>(new VulkanAllocatedImageImpl(device, desc));
   VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-  info.imageType = VK_IMAGE_TYPE_2D;
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  info.imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+  if (desc.type == IMAGE_TYPE_CUBE)
+    info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
   info.format = format;
-  info.extent = {desc.width, desc.height, 1};
+  info.extent = {desc.width, desc.height, volume ? desc.depth_or_layers : 1};
   info.mipLevels = desc.mip_levels;
-  info.arrayLayers = 1;
+  info.arrayLayers = volume ? 1 : desc.depth_or_layers;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
   info.usage =
       (IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+  if (desc.type != IMAGE_TYPE_2D) {
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImageFormatProperties limits{};
+    if (vkGetPhysicalDeviceImageFormatProperties(device->NativePhysicalDevice(), info.format, info.imageType,
+                                                 info.tiling, info.usage, info.flags, &limits) != VK_SUCCESS ||
+        info.extent.width > limits.maxExtent.width || info.extent.height > limits.maxExtent.height ||
+        info.extent.depth > limits.maxExtent.depth || info.arrayLayers > limits.maxArrayLayers ||
+        info.mipLevels > limits.maxMipLevels)
+      return nullptr;
+  } else if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
     info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   image->storage_ = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
   device->ConfigureSharing(info);
@@ -84,7 +97,12 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   if (!Check(vmaCreateImage(device->Allocator(), &info, &memory, &image->image_, &image->allocation_, nullptr),
              "Allocate image"))
     return nullptr;
-  if (!image->views_.Initialize(device->NativeDevice(), image->image_, desc.format, true, desc.mip_levels))
+  const auto view_type = volume                             ? VK_IMAGE_VIEW_TYPE_3D
+                         : desc.type == IMAGE_TYPE_CUBE     ? VK_IMAGE_VIEW_TYPE_CUBE
+                         : desc.type == IMAGE_TYPE_2D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                                            : VK_IMAGE_VIEW_TYPE_2D;
+  if (!image->views_.Initialize(device->NativeDevice(), image->image_, desc.format, true, desc.mip_levels, view_type,
+                                info.arrayLayers))
     return nullptr;
   // Establish the fixed default layout once, before exposing the resource.
   // Temporary initialization commands are outside the rendering loop.
@@ -117,7 +135,7 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
     barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = image->image_;
-    barrier.subresourceRange = {ImageAspect(desc.format), 0, desc.mip_levels, 0, 1};
+    barrier.subresourceRange = {ImageAspect(desc.format), 0, desc.mip_levels, 0, info.arrayLayers};
     vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                          0, nullptr, 1, &barrier);
     status = vkEndCommandBuffer(commands);

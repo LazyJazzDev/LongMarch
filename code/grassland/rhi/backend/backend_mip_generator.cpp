@@ -37,6 +37,8 @@ bool GenerateMipChain(ICommandContext *commands,
                       ObjectPtr<IComputeProgram> &program,
                       ObjectPtr<ISampler> &sampler) {
   const auto &desc = image->GetDesc();
+  if (desc.type != IMAGE_TYPE_2D)
+    return false;
 #if !defined(NDEBUG)
   if (base_mip >= desc.mip_levels)
     return false;

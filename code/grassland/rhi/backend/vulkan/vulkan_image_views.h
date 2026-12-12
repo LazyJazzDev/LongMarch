@@ -10,7 +10,13 @@ class VulkanImageViews final {
   VulkanImageViews() = default;
   VulkanImageViews(VulkanImageViews &&other) noexcept;
   VulkanImageViews &operator=(VulkanImageViews &&other) noexcept;
-  bool Initialize(VkDevice device, VkImage image, ImageFormat format, bool sampled, uint32_t mip_levels = 1);
+  bool Initialize(VkDevice device,
+                  VkImage image,
+                  ImageFormat format,
+                  bool sampled,
+                  uint32_t mip_levels = 1,
+                  VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D,
+                  uint32_t layers = 1);
   ~VulkanImageViews();
   VulkanImageViews(const VulkanImageViews &) = delete;
   VulkanImageViews &operator=(const VulkanImageViews &) = delete;
@@ -25,6 +31,8 @@ class VulkanImageViews final {
   VkImage image_{};
   ImageFormat format_{};
   uint32_t mip_levels_{};
+  VkImageViewType type_{};
+  uint32_t layers_{};
   // Shared by binding groups; entries live until the owning image is destroyed.
   std::map<std::pair<uint32_t, uint32_t>, VkImageView> binding_views_;
   std::vector<VkImageView> mip_views_;

@@ -18,6 +18,8 @@ VulkanImageViews &VulkanImageViews::operator=(VulkanImageViews &&other) noexcept
     image_ = other.image_;
     format_ = other.format_;
     mip_levels_ = other.mip_levels_;
+    type_ = other.type_;
+    layers_ = other.layers_;
     attachment_ = std::exchange(other.attachment_, VK_NULL_HANDLE);
     sampled_ = std::exchange(other.sampled_, false);
     binding_views_.swap(other.binding_views_);
@@ -91,11 +93,11 @@ VkImageView VulkanImageViews::Binding(uint32_t base_mip, uint32_t mip_count) {
 VkImageView VulkanImageViews::CreateBindingView(uint32_t base_mip, uint32_t mip_count) {
   VkImageViewCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   create.image = image_;
-  create.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  create.viewType = type_;
   create.format = NativeImageFormat(format_);
   create.subresourceRange = {
       VkImageAspectFlags(IsDepthFormat(format_) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), base_mip,
-      mip_count, 0, 1};
+      mip_count, 0, layers_};
   VkImageView view{};
   if (!Check(vkCreateImageView(device_, &create, nullptr, &view), "Create cached mip binding view"))
     return VK_NULL_HANDLE;
@@ -106,17 +108,21 @@ bool VulkanImageViews::Initialize(VkDevice device,
                                   VkImage image,
                                   ImageFormat format,
                                   bool sampled,
-                                  uint32_t mip_levels) {
+                                  uint32_t mip_levels,
+                                  VkImageViewType type,
+                                  uint32_t layers) {
   Reset();
   device_ = device;
   image_ = image;
   format_ = format;
   mip_levels_ = mip_levels;
+  type_ = type;
+  layers_ = layers;
   VkImageViewCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   create.image = image;
-  create.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  create.viewType = type_;
   create.format = NativeImageFormat(format);
-  create.subresourceRange = {ImageAspect(format), 0, 1, 0, 1};
+  create.subresourceRange = {ImageAspect(format), 0, 1, 0, layers_};
   if (!Check(vkCreateImageView(device, &create, nullptr, &attachment_), "Create attachment view"))
     return false;
   sampled_ = sampled;

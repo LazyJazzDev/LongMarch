@@ -367,6 +367,9 @@ std::string ShaderMacroHeader(const PipelineLayoutDesc &layout,
       {BINDING_RW_STRUCTURED_BUFFER, "RW_STRUCTURED_BUFFER", "RWStructuredBuffer<T>", true},
       {BINDING_BYTE_ADDRESS_BUFFER, "BYTE_ADDRESS_BUFFER", "ByteAddressBuffer", false},
       {BINDING_RW_BYTE_ADDRESS_BUFFER, "RW_BYTE_ADDRESS_BUFFER", "RWByteAddressBuffer", false},
+      {BINDING_TEXTURECUBE, "TEXTURECUBE", "TextureCube<T>", true},
+      {BINDING_TEXTURE2DARRAY, "TEXTURE2DARRAY", "Texture2DArray<T>", true},
+      {BINDING_TEXTURE3D, "TEXTURE3D", "Texture3D<T>", true},
       {BINDING_TEXTURE2D, "TEXTURE2D", "Texture2D<T>", true},
       {BINDING_RW_TEXTURE2D, "RW_TEXTURE2D", "RWTexture2D<T>", true},
       {BINDING_SAMPLER, "SAMPLER", "SamplerState", false},
@@ -571,6 +574,12 @@ bool CompileSlang(const IShader *shader_object,
         resource = rw ? BINDING_RW_BYTE_ADDRESS_BUFFER : BINDING_BYTE_ADDRESS_BUFFER;
       else if (type->getResourceShape() == SLANG_TEXTURE_2D)
         resource = rw ? BINDING_RW_TEXTURE2D : BINDING_TEXTURE2D;
+      else if (!rw && type->getResourceShape() == SLANG_TEXTURE_CUBE)
+        resource = BINDING_TEXTURECUBE;
+      else if (!rw && type->getResourceShape() == SLANG_TEXTURE_2D_ARRAY)
+        resource = BINDING_TEXTURE2DARRAY;
+      else if (!rw && type->getResourceShape() == SLANG_TEXTURE_3D)
+        resource = BINDING_TEXTURE3D;
     }
     const auto reg = parameter->getBindingIndex(), space = parameter->getBindingSpace();
     const auto category = parameter->getCategory();
