@@ -67,11 +67,11 @@ IVulkanAllocatedBuffer *VulkanAllocatedBufferImpl::Create(IVulkanDevice *device,
   return object.release();
 }
 
-bool VulkanAllocatedBufferImpl::Write(const void *data, uint64_t size) {
-  if (!mapped_ || size > desc_.size)
+bool VulkanAllocatedBufferImpl::Write(const void *data, uint64_t size, uint64_t offset) {
+  if (!mapped_ || offset > desc_.size || size > desc_.size - offset)
     return false;
-  std::memcpy(mapped_, data, static_cast<size_t>(size));
-  return Check(vmaFlushAllocation(device_->Allocator(), allocation_, 0, size), "Flush upload buffer");
+  std::memcpy(static_cast<uint8_t *>(mapped_) + offset, data, static_cast<size_t>(size));
+  return Check(vmaFlushAllocation(device_->Allocator(), allocation_, offset, size), "Flush upload buffer");
 }
 
 bool VulkanAllocatedBufferImpl::Read(void *data, uint64_t size, uint64_t offset) {

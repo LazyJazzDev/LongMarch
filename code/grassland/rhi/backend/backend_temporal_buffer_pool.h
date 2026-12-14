@@ -24,6 +24,18 @@ class TemporalBufferPool final {
   TemporalBufferPool(DeviceType *device, TemporalBufferUsage usage);
   ~TemporalBufferPool();
   ObjectPtr<Lease> Acquire(uint64_t size);
+
+  // One cursor per command context and transfer direction. A range is never
+  // recycled until the entire lease (including any download tokens) expires.
+  class ImagePage {
+   public:
+    ObjectPtr<Lease> Acquire(TemporalBufferPool &pool, uint64_t size, uint64_t alignment, uint64_t &offset);
+
+   private:
+    ObjectPtr<Lease> lease_;
+    uint64_t used_{};
+  };
+
   std::pair<size_t, size_t> GetBufferCounts(uint64_t size) const;
   void Clear();
 

@@ -74,6 +74,26 @@ ObjectPtr<LeaseType> TemporalBufferPool<DeviceType, BufferType, LeaseType>::Acqu
 }
 
 template <typename DeviceType, typename BufferType, typename LeaseType>
+ObjectPtr<LeaseType> TemporalBufferPool<DeviceType, BufferType, LeaseType>::ImagePage::Acquire(TemporalBufferPool &pool,
+                                                                                               uint64_t size,
+                                                                                               uint64_t alignment,
+                                                                                               uint64_t &offset) {
+  constexpr auto capacity = CapacityForLevel(0);
+  offset = 0;
+  if (size >= capacity)
+    return pool.Acquire(size);
+  // Three-channel Vulkan formats can require non-power-of-two alignment.
+  const auto start = (used_ + alignment - 1) / alignment * alignment;
+  if (lease_ && start + size <= capacity) {
+    offset = start;
+  } else {
+    lease_ = pool.Acquire(size);
+  }
+  used_ = offset + size;
+  return lease_;
+}
+
+template <typename DeviceType, typename BufferType, typename LeaseType>
 void TemporalBufferPool<DeviceType, BufferType, LeaseType>::ReleaseBuffer(BufferType *buffer, size_t level) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto &bucket = buckets_[level];

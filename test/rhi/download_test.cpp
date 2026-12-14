@@ -98,8 +98,11 @@ TEST_P(RhiDownload, AbandonedAndInvalidDownloads) {
   }
 }
 
-#if !defined(NDEBUG)
 TEST_P(RhiDownload, D24S8ReadbackIsRejectedBeforeSubmission) {
+#if defined(NDEBUG)
+  if (GetParam() == BACKEND_API_METAL)
+    GTEST_SKIP() << "Metal diagnoses D24S8 readback only in Debug.";
+#endif
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -117,7 +120,6 @@ TEST_P(RhiDownload, D24S8ReadbackIsRejectedBeforeSubmission) {
     EXPECT_FALSE(done);
   }
 }
-#endif
 
 TEST_P(RhiDownload, ImageSubrectangleIsTightlyPackedAndUnconverted) {
   ObjPtr<ICore> core = CreateCore(GetParam());
@@ -157,6 +159,111 @@ TEST_P(RhiDownload, ImageSubrectangleIsTightlyPackedAndUnconverted) {
     ASSERT_TRUE(edge->CopyTo(actual.data(), actual.size()));
     for (int y = 0; y < 2; ++y)
       EXPECT_EQ(std::memcmp(actual.data() + y * 2 * pixel, source.data() + (y + 5) * pitch + 9 * pixel, 2 * pixel), 0);
+  }
+}
+
+TEST_P(RhiDownload, SmallImageTransfersSharePagesAndKeepIndependentSnapshots) {
+  if (GetParam() == BACKEND_API_METAL)
+    GTEST_SKIP() << "This staging path is specific to D3D12 and Vulkan.";
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> image = device->CreateImage({17, 19, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> depth = device->CreateImage({9, 7, IMAGE_FORMAT_D32_SFLOAT});
+  ASSERT_TRUE(queue && image && depth);
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands);
+  std::array<ObjPtr<IDownloadToken>, 72> reads;
+  uint32_t pixels[19][20];
+  for (uint32_t i = 0; i < reads.size(); ++i) {
+    for (uint32_t y = 0; y < 19; ++y)
+      for (uint32_t x = 0; x < 20; ++x)
+        pixels[y][x] = i * 1000 + y * 20 + x;
+    ASSERT_TRUE(commands->CmdUploadImage(image.Get(), pixels, sizeof(pixels[0])));
+    reads[i] = commands->CmdDownloadImage(image.Get(), {1, 1, 15, 17});
+    ASSERT_TRUE(reads[i]);
+  }
+  // The depth footprint starts inside a page and also has an XY crop.
+  ASSERT_TRUE(commands->CmdClearImage(depth.Get(), ClearDepthStencilValue{0.25f, 0}));
+  ObjPtr<IDownloadToken> cropped = commands->CmdDownloadImage(depth.Get(), {2, 1, 3, 3});
+  ASSERT_TRUE(cropped);
+  auto check = [](auto *owner) {
+    for (auto *pool : {&owner->UploadPool(), &owner->DownloadPool()}) {
+      const auto pages = pool->GetBufferCounts(1).second;
+      EXPECT_GT(pages, 1u);
+      EXPECT_LE(pages, 7u);
+    }
+  };
+#if defined(LONGMARCH_D3D12_ENABLED)
+  if (GetParam() == BACKEND_API_D3D12)
+    check(QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get()).Get());
+#endif
+#if defined(LONGMARCH_VULKAN_ENABLED)
+  if (GetParam() == BACKEND_API_VULKAN)
+    check(QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get()).Get());
+#endif
+  reads.front().Release();
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  commands.Release();
+  ASSERT_TRUE(done && done->WaitHost());
+  done.Release();
+  std::array<float, 9> depths{};
+  ASSERT_TRUE(cropped->CopyTo(depths.data(), sizeof(depths)));
+  for (auto value : depths)
+    EXPECT_FLOAT_EQ(value, 0.25f);
+  for (uint32_t i = 1; i < reads.size(); ++i) {
+    uint32_t actual[17][15]{};
+    ASSERT_EQ(reads[i]->GetSize(), sizeof(actual));
+    ASSERT_TRUE(reads[i]->CopyTo(actual, sizeof(actual)));
+    for (uint32_t y = 0; y < 17; ++y)
+      for (uint32_t x = 0; x < 15; ++x)
+        ASSERT_EQ(actual[y][x], i * 1000 + (y + 1) * 20 + x + 1) << i;
+  }
+}
+
+TEST_P(RhiDownload, InterleavedImagePagesSurviveAbandonmentAndLargeTransfers) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  std::array<ObjPtr<ICommandContext>, 3> commands;
+  std::array<ObjPtr<IImage>, 3> images;
+  ObjPtr<IDownloadToken> reads[3][3];
+  for (int i = 0; i < 3; ++i) {
+    commands[i] = queue->CreateCommandContext();
+    images[i] = device->CreateImage({257, 129, IMAGE_FORMAT_R8G8B8A8_UNORM, 3});
+    ASSERT_TRUE(commands[i] && images[i]);
+  }
+  // Insert a dedicated transfer between two ranges on the same small page.
+  for (int pass = 0; pass < 3; ++pass) {
+    const uint32_t mip = pass == 1 ? 0 : 2;
+    for (int i = 0; i < 3; ++i) {
+      std::vector<uint32_t> source((257 >> mip) * (129 >> mip), 10 * i + pass);
+      ASSERT_TRUE(commands[i]->CmdUploadImage(images[i].Get(), source.data(), (257 >> mip) * 4, mip));
+      reads[i][pass] = commands[i]->CmdDownloadImage(images[i].Get(), {0, 0, 0, 0, mip});
+      ASSERT_TRUE(reads[i][pass]);
+    }
+  }
+  commands[0].Release();
+  for (int i : {2, 1}) {
+    ObjPtr<ISubmissionToken> done = commands[i]->Submit();
+    ASSERT_TRUE(done);
+    commands[i].Release();
+  }
+  for (int pass = 0; pass < 3; ++pass) {
+    EXPECT_FALSE(reads[0][pass]->WaitHost());
+    for (int i : {1, 2}) {
+      auto &token = reads[i][pass];
+      ASSERT_TRUE(token->WaitHost());
+      std::vector<uint32_t> actual(pass == 1 ? 257 * 129 : 64 * 32);
+      ASSERT_EQ(token->GetSize(), actual.size() * 4);
+      ASSERT_TRUE(token->CopyTo(actual.data(), token->GetSize()));
+      EXPECT_EQ(actual, std::vector<uint32_t>(actual.size(), 10 * i + pass));
+    }
   }
 }
 

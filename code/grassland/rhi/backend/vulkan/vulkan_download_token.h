@@ -9,9 +9,9 @@ class IVulkanDownloadToken : public IObject {
   virtual void BindSubmission(rhi::ISubmissionToken *submission) = 0;
 };
 
-IVulkanDownloadToken *CreateVulkanDownloadToken(ObjectPtr<IVulkanTemporalBufferLease> lease, uint64_t size);
 IVulkanDownloadToken *CreateVulkanDownloadToken(ObjectPtr<IVulkanTemporalBufferLease> lease,
-                                                const DownloadLayout &layout);
+                                                uint64_t size,
+                                                uint64_t offset = 0);
 
 }  // namespace grassland::rhi::backend::vulkan
 
@@ -22,9 +22,7 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::vulkan::IVulkanDownloadToken,
 namespace grassland::rhi::backend::vulkan {
 class VulkanDownloadTokenImpl final : public Object<rhi::IDownloadToken, IVulkanDownloadToken> {
  public:
-  VulkanDownloadTokenImpl(ObjectPtr<IVulkanTemporalBufferLease> lease, uint64_t size);
-
-  VulkanDownloadTokenImpl(ObjectPtr<IVulkanTemporalBufferLease> lease, const DownloadLayout &layout);
+  VulkanDownloadTokenImpl(ObjectPtr<IVulkanTemporalBufferLease> lease, uint64_t size, uint64_t offset);
 
   ~VulkanDownloadTokenImpl() override;
 
@@ -40,28 +38,15 @@ class VulkanDownloadTokenImpl final : public Object<rhi::IDownloadToken, IVulkan
     return size_;
   }
 
-  bool CopyTo(void *destination, uint64_t size) const override {
-    if (!destination || size < size_)
-      return false;
-    return CopyData(destination);
-  }
+  bool CopyTo(void *destination, uint64_t size) const override;
 
   void BindSubmission(rhi::ISubmissionToken *submission) override {
     submission_ = ObjectPtr<ISubmissionToken>::Retain(submission);
   }
 
  private:
-  bool CopyData(void *destination) const;
-
   ObjectPtr<IVulkanTemporalBufferLease> lease_;
-
-  DownloadLayout layout_;
-
-  void InitializeDownloadToken(uint64_t size) {
-    size_ = size;
-  }
-
-  uint64_t size_{};
+  uint64_t size_, offset_;
 
   ObjectPtr<ISubmissionToken> submission_{};
 };

@@ -102,8 +102,11 @@ perform copies on a single thread. DownloadToken does not lock, duplicate comple
 state, or recheck readiness in `CopyTo()`. Destination/capacity validation remains.
 Release all tokens before their Device, like other RHI resource handles.
 
-Each token holds an intrusive lease from a Device-owned `TemporalBufferPool`, grouped
-into power-of-two size classes starting at 64 KiB. Upload and download share the same
+Each token holds a reference to an intrusive lease from a Device-owned `TemporalBufferPool`,
+grouped into power-of-two size classes starting at 64 KiB. D3D12 and Vulkan pack
+small image transfers into disjoint ranges on 64 KiB pages, separately for each
+command context and transfer direction. Transfers of 64 KiB or more use dedicated
+leases. A retained token keeps its whole page alive. Upload and download share the same
 pool implementation and the existing UploadPool lease/reclamation semantics. D3D12
 and Vulkan use separate instances for their upload/readback allocation policies;
 Metal uses one Shared-storage pool for both directions. The command context retains
@@ -135,9 +138,9 @@ includes its ImGui overlay. Vulkan swapchains always enable transfer-source usag
 swapchain readback support is assumed. Independent images support readback on all
 three backends.
 
-Concrete backend DownloadToken implementations store the lease and native copy
-layout as members. CPU copy, row compaction and stencil packing live in their `.cpp`
-files, without `std::function` copy callbacks or `shared_ptr` lease control blocks.
+Concrete backend DownloadToken implementations store the lease and copy range
+as members. D3D12 also tracks the row pitch for compaction. Vulkan publishes
+all readbacks to the host in the dependency at the end of command recording.
 Tokens query and wait on the existing SubmissionToken completion state; the collector
 does not publish a second completion state to each DownloadToken.
 
@@ -213,11 +216,9 @@ render-pass integer clears, D16 cropped readback, all 12 input types through rea
 vertex fetch and rasterization, and integer storage writes/render-target output
 including full-width uint32 values. Stencil-bearing images are not downloaded.
 
-D24S8 must not be passed to `CmdDownloadImage`. All three backends reject it in
-Debug before encoding a copy, report the error, return no download token, and mark
-the context invalid for submission. Release retains the caller-contract policy;
-callers must not rely on a runtime check. The Debug rejection test never submits
-a native D24S8 readback.
+D24S8 must not be passed to `CmdDownloadImage`. D3D12 and Vulkan reject it in
+all builds before encoding a copy, report the error, return no download token,
+and mark the context invalid for submission. Metal performs this check in Debug.
 
 ## Fixed topology and rasterizer state
 
