@@ -88,7 +88,7 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
                                                VkAccessFlags access,
                                                uint32_t first_mip,
                                                uint32_t mip_count,
-                                               uint32_t upload_slice) {
+                                               uint32_t transfer_slice) {
   const auto default_access = image->DefaultLayout() == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                                   ? VkAccessFlags{0}
                                   : VkAccessFlags{VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
@@ -111,12 +111,15 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
   VkPipelineStageFlags source_stages = 0;
   for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
     auto &current = states[mip];
-    // A strictly increasing run of full XY copies cannot overlap. Changing
-    // direction or rewriting a slice starts a new run with a write barrier.
-    if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && current.layout == layout &&
-        upload_slice > current.last_upload_slice) {
-      current.last_upload_slice = upload_slice;
-      continue;
+    if (transfer_slice != UINT32_MAX && desc.type != IMAGE_TYPE_2D) {
+      if (!compute_queue_ && current.last_transfer_slice == UINT32_MAX)
+        pending_transfers_.emplace_back(image, mip);
+      // A strictly increasing run of full XY uploads cannot overlap.
+      const bool disjoint = layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && current.layout == layout &&
+                            transfer_slice > current.last_transfer_slice;
+      current.last_transfer_slice = transfer_slice;
+      if (disjoint)
+        continue;
     }
     constexpr VkAccessFlags writes = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
@@ -141,10 +144,9 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
       } else {
         barriers.push_back(barrier);
       }
-      if (!compute_queue_ && desc.type != IMAGE_TYPE_2D && current.layout == VK_IMAGE_LAYOUT_GENERAL &&
-          (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))
-        pending_transfers_.emplace_back(image, mip);
-      current = {layout, stages, access, upload_slice};
+      current.layout = layout;
+      current.stages = stages;
+      current.access = access;
     } else {
       current.stages |= stages;
       current.access |= access;
@@ -598,11 +600,14 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     if (program_ && groups_[i] && !BindGroupVersion(i, groups_[i]))
       return false;
   // A group may first be bound after rendering starts, too late to change layouts.
-  for (const auto &[image, mip] : pending_transfers_)
-    if (image_states_.at(image)[mip].layout != VK_IMAGE_LAYOUT_GENERAL &&
+  for (const auto &[image, mip] : pending_transfers_) {
+    auto &state = image_states_.at(image)[mip];
+    state.last_transfer_slice = UINT32_MAX;
+    if (state.layout != VK_IMAGE_LAYOUT_GENERAL &&
         !TransitionImage(image, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_READ_BIT,
                          mip, 1))
       return false;
+  }
   pending_transfers_.clear();
   std::vector<IVulkanImage *> images;
   std::vector<ImageFormat> formats;
@@ -1213,7 +1218,7 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
     return nullptr;
   }
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1))
+                       VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1, region.slice))
     return nullptr;
   const bool volume = desc.type == IMAGE_TYPE_3D;
   copy.imageSubresource = {static_cast<VkImageAspectFlags>(IsDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT

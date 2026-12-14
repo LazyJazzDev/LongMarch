@@ -140,13 +140,15 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        VkAccessFlags access,
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 0,
-                       uint32_t upload_slice = 0);
+                       uint32_t transfer_slice = UINT32_MAX);
 
   struct ImageState {
     VkImageLayout layout;
     VkPipelineStageFlags stages;
     VkAccessFlags access;
-    uint32_t last_upload_slice{};
+    // Keep the last slice across intervening shader reads. On graphics queues
+    // a valid slice also means this mip is already in pending_transfers_.
+    uint32_t last_transfer_slice{UINT32_MAX};
   };
 
   std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;

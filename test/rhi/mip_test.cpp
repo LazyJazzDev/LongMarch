@@ -875,13 +875,21 @@ TEST_P(RhiMip, DimensionsInterleaveSliceTransfersAndLateGraphicsBinding) {
   ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
   ASSERT_TRUE(commands->CmdSetViewport({0, 0, layers, 1, 0, 1}));
   ASSERT_TRUE(commands->CmdSetScissor({0, 0, layers, 1}));
-  for (uint32_t pass = 0; pass < 2; ++pass) {
-    if (pass) {
+  for (uint32_t pass = 0; pass < 3; ++pass) {
+    if (pass == 1) {
       for (uint32_t value : {101u, 102u, 201u, 202u})
         ASSERT_TRUE(commands->CmdUploadImage(image.Get(), &value, 4, 1, value % 100));
+    } else if (pass == 2) {
+      // Repeatedly return to the sampled layout before the next render pass.
+      // Drop the binding so the last upload must be ready for a late bind.
+      for (uint32_t value = 211; value <= 220; ++value) {
+        ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+        ASSERT_TRUE(commands->CmdUploadImage(image.Get(), &value, 4, 1, 1));
+      }
+      ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
     }
     ASSERT_TRUE(commands->CmdBeginRendering({{{frame.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
-    if (!pass)
+    if (pass != 1)
       ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
     ASSERT_TRUE(commands->CmdDraw(3));
     ASSERT_TRUE(commands->CmdDraw(3));
@@ -896,11 +904,13 @@ TEST_P(RhiMip, DimensionsInterleaveSliceTransfersAndLateGraphicsBinding) {
     ASSERT_TRUE(reads[i]->CopyTo(&saved, sizeof(saved)));
     EXPECT_EQ(saved, i);
   }
-  for (uint32_t pass = 0; pass < 2; ++pass) {
+  for (uint32_t pass = 0; pass < 3; ++pass) {
     uint32_t pixels[layers]{};
     ASSERT_TRUE(reads[layers + pass]->CopyTo(pixels, sizeof(pixels)));
-    for (uint32_t i = 0; i < layers; ++i)
-      EXPECT_EQ(pixels[i], pass && (i == 1 || i == 2) ? 200 + i : i);
+    for (uint32_t i = 0; i < layers; ++i) {
+      const uint32_t expected = pass && (i == 1 || i == 2) ? 200 + i : i;
+      EXPECT_EQ(pixels[i], pass == 2 && i == 1 ? 220u : expected);
+    }
   }
   commands = queue->CreateCommandContext();
   ASSERT_TRUE(commands);
