@@ -725,7 +725,9 @@ TEST_P(RhiImage, ImGuiHDRPreservesSolidColorsAndBlendsInOutputSpace) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   Track(device.Get());
-  ObjPtr<IWindow> window = device->CreateGLFWWindow({160, 120, "HDR UI color verification"});
+  constexpr uint32_t width = 160, height = 120;
+  // Exercise a viewport larger than the offscreen target even without an OS minimum window size.
+  ObjPtr<IWindow> window = device->CreateGLFWWindow({320, 240, "HDR UI color verification"});
   ASSERT_TRUE(window);
   auto ui = backend::WindowImGui::Create(device.Get(), window->GLFWWindow(), nullptr, 13);
   ASSERT_TRUE(ui);
@@ -762,31 +764,35 @@ TEST_P(RhiImage, ImGuiHDRPreservesSolidColorsAndBlendsInOutputSpace) {
   };
   auto draw = [&] {
     auto *list = ImGui::GetForegroundDrawList();
-    list->AddRectFilled({0, 0}, {30, 30}, IM_COL32(128, 128, 128, 255));
-    list->AddRectFilled({90, 0}, {120, 30}, IM_COL32(180, 50, 100, 255));
-    list->AddRectFilled({30, 0}, {60, 30}, IM_COL32(220, 40, 80, 128));
-    list->AddRectFilled({30, 0}, {60, 30}, IM_COL32(40, 180, 200, 96));
-    list->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(texture.Get())), {60, 0}, {90, 30}, {0, 0},
-                   {1, 1}, IM_COL32(180, 220, 255, 192));
+    // Map offscreen pixel coordinates into the actual ImGui viewport.
+    const auto *viewport = ImGui::GetMainViewport();
+    auto point = [&](float x, float y) {
+      return ImVec2{viewport->Pos.x + x * viewport->Size.x / width, viewport->Pos.y + y * viewport->Size.y / height};
+    };
+    list->AddRectFilled(point(0, 0), point(30, 30), IM_COL32(128, 128, 128, 255));
+    list->AddRectFilled(point(90, 0), point(120, 30), IM_COL32(180, 50, 100, 255));
+    list->AddRectFilled(point(30, 0), point(60, 30), IM_COL32(220, 40, 80, 128));
+    list->AddRectFilled(point(30, 0), point(60, 30), IM_COL32(40, 180, 200, 96));
+    list->AddImage(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(texture.Get())), point(60, 0), point(90, 30),
+                   {0, 0}, {1, 1}, IM_COL32(180, 220, 255, 192));
   };
   // All output encodings are exercised even on an SDR-only desktop.
-  std::array<std::array<uint8_t, 4>, 5> baseline{};
-  ObjPtr<IImage> sdr = device->CreateImage({160, 120, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> sdr = device->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
   ASSERT_TRUE(sdr && ui->Update(draw));
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   ASSERT_TRUE(commands && commands->CmdClearImage(sdr.Get(), {0.2f, 0.3f, 0.4f, 1.0f}));
   ASSERT_TRUE(ui->Record(commands.Get(), sdr.Get()));
   ObjPtr<ISubmissionToken> done = commands->Submit();
   ASSERT_TRUE(done && done->WaitHost());
-  for (size_t i = 0; i < baseline.size(); ++i)
-    ReadPixel(device.Get(), sdr.Get(), GetParam(), uint32_t(i * 30 + 10), 10, baseline[i]);
-  EXPECT_EQ(baseline[0], (std::array<uint8_t, 4>{128, 128, 128, 255}));
+  std::array<uint8_t, 4> baseline{};
+  ReadPixel(device.Get(), sdr.Get(), GetParam(), 10, 10, baseline);
+  EXPECT_EQ(baseline, (std::array<uint8_t, 4>{128, 128, 128, 255}));
   for (auto space : {COLOR_SPACE_EXTENDED_SRGB_LINEAR, COLOR_SPACE_HDR10_ST2084, COLOR_SPACE_BT709_LINEAR,
                      COLOR_SPACE_EXTENDED_SRGB_LINEAR}) {
     for (float white : {1.0f, 2.5f}) {
       SCOPED_TRACE(int(space));
       SCOPED_TRACE(white);
-      ObjPtr<IImage> target = device->CreateImage({160, 120, IMAGE_FORMAT_R16G16B16A16_SFLOAT});
+      ObjPtr<IImage> target = device->CreateImage({width, height, IMAGE_FORMAT_R16G16B16A16_SFLOAT});
       ASSERT_TRUE(target && ui->Update(draw));
       const auto bg = encode({linear(0.2), linear(0.3), linear(0.4)}, space, white);
       std::array<std::array<double, 3>, 5> expected{bg, bg, bg, bg, bg};
@@ -807,7 +813,7 @@ TEST_P(RhiImage, ImGuiHDRPreservesSolidColorsAndBlendsInOutputSpace) {
       ASSERT_TRUE(ui->Record(commands.Get(), target.Get(), space, white));
       done = commands->Submit();
       ASSERT_TRUE(done && done->WaitHost());
-      for (size_t i = 0; i < baseline.size(); ++i) {
+      for (size_t i = 0; i < expected.size(); ++i) {
         std::array<uint8_t, 8> bytes{};
         ReadPixel(device.Get(), target.Get(), GetParam(), uint32_t(i * 30 + 10), 10, bytes);
         uint16_t halves[4];
