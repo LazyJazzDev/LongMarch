@@ -49,7 +49,6 @@ bool Scene::Initialize(IDevice *device, ImageFormat format) {
   group_ = device->CreateBindingGroup(desc.pipeline_layout.groups[0]);
   animation_ = device->CreateBuffer({256});
   SamplerDesc sampling{SAMPLER_FILTER_LINEAR, SAMPLER_ADDRESS_CLAMP_TO_EDGE, SAMPLER_ADDRESS_CLAMP_TO_EDGE};
-  sampling.address_w = SAMPLER_ADDRESS_CLAMP_TO_EDGE;
   ObjPtr<ISampler> sampler = device->CreateSampler(sampling);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   if (!program_ || !group_ || !animation_ || !sampler || !queue || !group_->BindResource(3, sampler.Get()) ||

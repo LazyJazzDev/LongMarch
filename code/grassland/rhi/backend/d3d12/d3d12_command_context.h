@@ -146,11 +146,15 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                           D3D12_RESOURCE_STATES state,
                           D3D12_RESOURCE_STATES default_state,
                           uint32_t first_mip = 0,
-                          uint32_t mip_count = 0);
+                          uint32_t mip_count = 0,
+                          uint32_t first_layer = 0,
+                          uint32_t layer_count = 0);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
     D3D12_RESOURCE_STATES default_state;
+    // A partial transition may leave different states across layers of the same mip.
+    uint32_t split_mips{};
   };
 
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;

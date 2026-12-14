@@ -12,6 +12,6 @@ std::vector<MappedBinding> MapBindings(const PipelineLayoutDesc &layout, Backend
 bool ValidateBindingLayout(const BindingLayoutDesc &layout);
 
 bool IsImageBinding(BindingType type);
-bool NormalizeImageView(ImageView &view, BindingType type);
+bool NormalizeImageViews(std::vector<ImageView> &views, BindingType type);
 bool SameBindingLayout(const BindingLayoutDesc &a, const BindingLayoutDesc &b);
 }  // namespace grassland::rhi::backend

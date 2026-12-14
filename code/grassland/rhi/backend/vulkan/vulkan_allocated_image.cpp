@@ -76,11 +76,8 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   info.arrayLayers = volume ? 1 : desc.depth_or_layers;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  info.usage =
-      (IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
-      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
   if (desc.type != IMAGE_TYPE_2D) {
-    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     VkImageFormatProperties limits{};
     if (vkGetPhysicalDeviceImageFormatProperties(device->NativePhysicalDevice(), info.format, info.imageType,
                                                  info.tiling, info.usage, info.flags, &limits) != VK_SUCCESS ||
@@ -88,8 +85,12 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
         info.extent.depth > limits.maxExtent.depth || info.arrayLayers > limits.maxArrayLayers ||
         info.mipLevels > limits.maxMipLevels)
       return nullptr;
-  } else if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
-    info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  } else {
+    info.usage |=
+        IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+      info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
   image->storage_ = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
   device->ConfigureSharing(info);
   VmaAllocationCreateInfo memory{};

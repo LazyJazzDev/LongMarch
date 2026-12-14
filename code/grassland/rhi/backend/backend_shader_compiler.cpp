@@ -566,19 +566,20 @@ bool CompileSlang(const IShader *shader_object,
       resource = BINDING_SAMPLER;
     else if (type->getKind() == slang::TypeReflection::Kind::Resource) {
       const bool rw = type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ_WRITE;
-      if (type->getResourceShape() == SLANG_ACCELERATION_STRUCTURE)
+      const auto shape = type->getResourceShape();
+      if (shape == SLANG_ACCELERATION_STRUCTURE)
         resource = BINDING_ACCELERATION_STRUCTURE;
-      else if (type->getResourceShape() == SLANG_STRUCTURED_BUFFER)
+      else if (shape == SLANG_STRUCTURED_BUFFER)
         resource = rw ? BINDING_RW_STRUCTURED_BUFFER : BINDING_STRUCTURED_BUFFER;
-      else if (type->getResourceShape() == SLANG_BYTE_ADDRESS_BUFFER)
+      else if (shape == SLANG_BYTE_ADDRESS_BUFFER)
         resource = rw ? BINDING_RW_BYTE_ADDRESS_BUFFER : BINDING_BYTE_ADDRESS_BUFFER;
-      else if (type->getResourceShape() == SLANG_TEXTURE_2D)
+      else if (shape == SLANG_TEXTURE_2D)
         resource = rw ? BINDING_RW_TEXTURE2D : BINDING_TEXTURE2D;
-      else if (!rw && type->getResourceShape() == SLANG_TEXTURE_CUBE)
+      else if (!rw && shape == SLANG_TEXTURE_CUBE)
         resource = BINDING_TEXTURECUBE;
-      else if (!rw && type->getResourceShape() == SLANG_TEXTURE_2D_ARRAY)
+      else if (!rw && shape == SLANG_TEXTURE_2D_ARRAY)
         resource = BINDING_TEXTURE2DARRAY;
-      else if (!rw && type->getResourceShape() == SLANG_TEXTURE_3D)
+      else if (!rw && shape == SLANG_TEXTURE_3D)
         resource = BINDING_TEXTURE3D;
     }
     const auto reg = parameter->getBindingIndex(), space = parameter->getBindingSpace();

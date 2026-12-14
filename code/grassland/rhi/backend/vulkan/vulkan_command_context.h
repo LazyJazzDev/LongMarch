@@ -139,15 +139,19 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        VkPipelineStageFlags stages,
                        VkAccessFlags access,
                        uint32_t first_mip = 0,
-                       uint32_t mip_count = 0);
+                       uint32_t mip_count = 0,
+                       uint32_t upload_slice = 0);
 
   struct ImageState {
     VkImageLayout layout;
     VkPipelineStageFlags stages;
     VkAccessFlags access;
+    uint32_t last_upload_slice{};
   };
 
   std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;
+  // Late bindings inside a render pass require sampled textures to be in GENERAL.
+  std::vector<std::pair<IVulkanImage *, uint32_t>> pending_transfers_;
   std::vector<IVulkanWindow *> presents_;
   IVulkanDevice *device_;
   VkCommandPool pool_{};

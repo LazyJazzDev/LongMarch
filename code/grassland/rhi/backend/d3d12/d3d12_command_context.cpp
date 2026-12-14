@@ -80,7 +80,9 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
                                                  D3D12_RESOURCE_STATES state,
                                                  D3D12_RESOURCE_STATES default_state,
                                                  uint32_t first_mip,
-                                                 uint32_t mip_count) {
+                                                 uint32_t mip_count,
+                                                 uint32_t first_layer,
+                                                 uint32_t layer_count) {
   // Upload heaps stay in GENERIC_READ; compatible reads need no transition.
   if (default_state == D3D12_RESOURCE_STATE_GENERIC_READ) {
 #if !defined(NDEBUG)
@@ -94,44 +96,78 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
   }
   const auto desc = resource->GetDesc();
   const uint32_t levels = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : desc.MipLevels;
-  // One mip transition covers all array layers and format planes. Volume Z is part of a mip.
+  // Volume Z is part of a mip, not a separate array layer.
   const uint32_t layers = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? desc.DepthOrArraySize : 1;
   const uint32_t planes =
       desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc.Format == DXGI_FORMAT_R24G8_TYPELESS ? 2 : 1;
 #if !defined(NDEBUG)
-  if (first_mip >= levels || mip_count > levels - first_mip) {
+  if (first_mip >= levels || mip_count > levels - first_mip || first_layer >= layers ||
+      layer_count > layers - first_layer) {
     recording_failed_ = true;
     return false;
   }
 #endif
   if (!mip_count)
     mip_count = levels - first_mip;
+  if (!layer_count)
+    layer_count = layers - first_layer;
   auto [entry, inserted] = resource_states_.try_emplace(resource);
   if (inserted) {
     entry->second.current.assign(levels * planes * layers, default_state);
     entry->second.default_state = default_state;
   }
   auto &states = entry->second.current;
-  for (uint32_t group = 0; group < planes * layers; ++group) {
-    for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
-      const uint32_t index = group * levels + mip;
-      auto &current = states[index];
-      if (current != state) {
-        // Read-only buffer uses promote from COMMON without a GPU synchronization.
-        // Keep tracking the promoted state so a later write still gets a barrier.
-        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && current == D3D12_RESOURCE_STATE_COMMON &&
-            (state & D3D12_RESOURCE_STATE_GENERIC_READ) == state) {
-          current = state;
-          continue;
+  if (layers > 1) {
+    static_assert(D3D12_REQ_MIP_LEVELS < 32);
+    const auto mask = ((1u << mip_count) - 1) << first_mip;
+    auto &split = entry->second.split_mips;
+    if (layer_count < layers) {
+      split |= mask;
+    } else {
+      // A sampled array has a single plane. Unless a slice changed, layer zero
+      // represents all layers, even on repeated draws with different mip views.
+      const auto begin = states.begin() + first_mip;
+      if (!(split & mask) && std::all_of(begin, begin + mip_count, [state](auto s) { return s == state; }))
+        return true;
+      split &= ~mask;
+      // Only an all-mip, all-layer request with one source state can be
+      // expressed as a single barrier. Partial transfers never take this path.
+      if (mip_count == levels &&
+          std::all_of(states.begin(), states.end(), [&](auto s) { return s == states.front(); })) {
+        if (states.front() != state) {
+          D3D12_RESOURCE_BARRIER barrier{};
+          barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, states.front(), state};
+          list_->ResourceBarrier(1, &barrier);
+          std::fill(states.begin(), states.end(), state);
         }
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = resource;
-        barrier.Transition.Subresource = index;
-        barrier.Transition.StateBefore = current;
-        barrier.Transition.StateAfter = state;
-        list_->ResourceBarrier(1, &barrier);
-        current = state;
+        return true;
+      }
+    }
+  }
+  for (uint32_t plane = 0; plane < planes; ++plane) {
+    for (uint32_t layer = first_layer; layer < first_layer + layer_count; ++layer) {
+      for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
+        const uint32_t index = (plane * layers + layer) * levels + mip;
+        auto &current = states[index];
+        if (current != state) {
+          // Array uploads immediately copy into this color subresource. Let COMMON
+          // promote on the copy and track COPY_DEST for the next explicit transition.
+          if (current == D3D12_RESOURCE_STATE_COMMON && ((desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                                          (state & D3D12_RESOURCE_STATE_GENERIC_READ) == state) ||
+                                                         (layers > 1 && state == D3D12_RESOURCE_STATE_COPY_DEST))) {
+            current = state;
+            continue;
+          }
+          D3D12_RESOURCE_BARRIER barrier{};
+          barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          barrier.Transition.pResource = resource;
+          barrier.Transition.Subresource = index;
+          barrier.Transition.StateBefore = current;
+          barrier.Transition.StateAfter = state;
+          list_->ResourceBarrier(1, &barrier);
+          current = state;
+        }
       }
     }
   }
@@ -551,10 +587,6 @@ bool D3D12CommandContextImpl::CmdBindProgram(IProgram *program) {
 }
 
 bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
-  if (!Has2DAttachments(info)) {
-    recording_failed_ = true;
-    return false;
-  }
   if (!RequireGraphicsQueue())
     return false;
   if (sealed_ || rendering_active_ || !PrepareRendering(info)) {
@@ -841,8 +873,9 @@ bool D3D12CommandContextImpl::PrepareGroups() {
     }
     for (size_t binding_index = 0; binding_index < version->GetLayout().bindings.size(); ++binding_index) {
       const auto &binding = version->GetLayout().bindings[binding_index];
+      const auto type = binding.type;
+      const bool image_binding = type > BINDING_RW_BYTE_ADDRESS_BUFFER && IsImageBinding(type);
       for (uint32_t j = 0; j < binding.count; ++j) {
-        auto type = binding.type;
         ID3D12Resource *resource = nullptr;
         if (type == BINDING_ACCELERATION_STRUCTURE) {
           auto top = rhi::QueryInterfacePtr<ID3D12TopLevelAccelerationStructure>(
@@ -865,7 +898,7 @@ bool D3D12CommandContextImpl::PrepareGroups() {
                                    : D3D12_RESOURCE_STATE_GENERIC_READ,
                   buffer->DefaultState()))
             return false;
-        } else if (IsImageBinding(type)) {
+        } else if (image_binding) {
           auto image = rhi::QueryInterfacePtr<ID3D12Image>(version->GetReferences()[binding_index][j].Get()).Get();
           const auto &view = version->GetImageView(binding_index, j);
 #if !defined(NDEBUG)
@@ -1011,7 +1044,8 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image,
   UINT rows{};
   UINT64 bytes{}, total{};
   const bool volume = level.type == IMAGE_TYPE_3D;
-  const uint32_t index = mip_level + (volume ? 0 : slice * desc.MipLevels);
+  const uint32_t layer = volume ? 0 : slice;
+  const uint32_t index = mip_level + layer * desc.MipLevels;
   device_->NativeDevice()->GetCopyableFootprints(&desc, index, 1, 0, &footprint, &rows, &bytes, &total);
   if (volume) {
     footprint.Footprint.Depth = 1;
@@ -1030,7 +1064,8 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image,
       return false;
     }
   }
-  if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_COPY_DEST, native->DefaultState(), mip_level, 1))
+  if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_COPY_DEST, native->DefaultState(), mip_level, 1,
+                          layer, 1))
     return false;
   D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
   src.pResource = upload->NativeBuffer();
@@ -1202,14 +1237,15 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  const uint32_t layer = volume ? 0 : region.slice;
   if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_COPY_SOURCE, native->DefaultState(),
-                          region.mip_level, 1))
+                          region.mip_level, 1, layer, 1))
     return nullptr;
   D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
   src.pResource = native->NativeImage();
   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  const bool volume = desc.type == IMAGE_TYPE_3D;
-  src.SubresourceIndex = region.mip_level + (volume ? 0 : region.slice * image->GetDesc().mip_levels);
+  src.SubresourceIndex = region.mip_level + layer * image->GetDesc().mip_levels;
   dst.pResource = lease->NativeBuffer();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   dst.PlacedFootprint.Offset = offset;
@@ -1285,19 +1321,25 @@ bool D3D12CommandContextImpl::PrepareRendering(const RenderingInfo &info) {
     recording_failed_ = true;
     return false;
   }
-  std::vector<IImage *> images;
+  std::array<IImage *, 9> images;
+  size_t count = 0;
+  uint32_t width = 0, height = 0;
   auto validate = [&](IImage *image, bool depth, AttachmentLoadOp load, AttachmentStoreOp store) {
-    auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
-    if (!native || !image->IsValid() ||
-        (native->DeviceIdentity() != DeviceIdentity() || !native->SupportsQueue(OwnerQueue())) ||
-        IsDepthFormat(image->GetDesc().format) != depth || load < ATTACHMENT_LOAD_OP_LOAD ||
-        load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE || store > ATTACHMENT_STORE_OP_DISCARD)
+    auto native = rhi::QueryInterfacePtr<ID3D12Image>(image);
+    if (!native || !image->IsValid() || native->DeviceIdentity() != DeviceIdentity() ||
+        !native->SupportsQueue(OwnerQueue()) || load < ATTACHMENT_LOAD_OP_LOAD || load > ATTACHMENT_LOAD_OP_DISCARD ||
+        store < ATTACHMENT_STORE_OP_STORE || store > ATTACHMENT_STORE_OP_DISCARD)
       return false;
-    for (auto previous : images)
-      if (previous == image || previous->GetDesc().width != image->GetDesc().width ||
-          previous->GetDesc().height != image->GetDesc().height)
+    const auto &desc = image->GetDesc();
+    if (desc.type != IMAGE_TYPE_2D || IsDepthFormat(desc.format) != depth ||
+        (count && (width != desc.width || height != desc.height)))
+      return false;
+    for (size_t i = 0; i < count; ++i)
+      if (images[i] == image)
         return false;
-    images.push_back(image);
+    width = desc.width;
+    height = desc.height;
+    images[count++] = image;
     return RetainResource(image);
   };
   for (auto color : next.color_attachments)

@@ -35,7 +35,6 @@ bool NormalizeImageDesc(const ImageDesc &requested, ImageDesc &resolved) {
 bool ImageMipDesc(const ImageDesc &image, uint32_t mip_level, ImageDesc &level) {
   if (!image.width || !image.height || mip_level >= image.mip_levels || mip_level >= 32)
     return false;
-  const uint32_t depth = image.depth_or_layers >> mip_level;
   level = image;
   level.width = image.width >> mip_level;
   level.height = image.height >> mip_level;
@@ -43,8 +42,10 @@ bool ImageMipDesc(const ImageDesc &image, uint32_t mip_level, ImageDesc &level) 
     level.width = 1;
   if (!level.height)
     level.height = 1;
-  if (image.type == IMAGE_TYPE_3D)
+  if (image.type == IMAGE_TYPE_3D) {
+    const uint32_t depth = image.depth_or_layers >> mip_level;
     level.depth_or_layers = depth ? depth : 1;
+  }
   level.mip_levels = 1;
   return true;
 }

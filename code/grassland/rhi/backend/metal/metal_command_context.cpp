@@ -529,10 +529,6 @@ void MetalCommandContextImpl::ApplyScissor() {
 }
 
 bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
-  if (!Has2DAttachments(info)) {
-    recording_failed_ = true;
-    return false;
-  }
   if (!RequireGraphicsQueue())
     return false;
   if (sealed_ || encoder_ || info.color_attachments.size() > 8 ||
@@ -550,8 +546,8 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
         load < ATTACHMENT_LOAD_OP_LOAD || load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE ||
         store > ATTACHMENT_STORE_OP_DISCARD)
       return nullptr;
-    auto desc = image->GetDesc();
-    if (width && (width != desc.width || height != desc.height))
+    const auto &desc = image->GetDesc();
+    if (desc.type != IMAGE_TYPE_2D || (width && (width != desc.width || height != desc.height)))
       return nullptr;
     width = desc.width;
     height = desc.height;

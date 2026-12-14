@@ -465,27 +465,23 @@ bool MetalBindingGroupImpl::BindResource(uint32_t binding,
                                          uint32_t first_element) {
   size_t binding_index;
   const auto *desc = FindBinding(binding, first_element, images.size(), binding_index);
-#if !defined(NDEBUG)
   if (!desc)
     return false;
-  if (!IsImageBinding(desc->type))
-    return false;
-#endif
   auto values = images;
-  for (auto &view : values) {
-    if (!NormalizeImageView(view, desc->type))
-      return false;
-    auto value = view.image;
-    auto image = rhi::QueryInterfacePtr<IMetalImage>(value).Get();
-#if !defined(NDEBUG)
-    if (!image || image->DeviceIdentity() != device_)
-      return false;
+  if (!NormalizeImageViews(values, desc->type))
+    return false;
+#if defined(NDEBUG)
+  if (desc->type == BINDING_RW_TEXTURE2D)
 #endif
-    if (IsDepthFormat(value->GetDesc().format) && value->GetDesc().format != IMAGE_FORMAT_D32_SFLOAT)
-      return false;
-    if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
-      return false;
-  }
+    for (const auto &view : values) {
+      auto image = rhi::QueryInterfacePtr<IMetalImage>(view.image);
+#if !defined(NDEBUG)
+      if (!image || image->DeviceIdentity() != device_)
+        return false;
+#endif
+      if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
+        return false;
+    }
   auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
   if (!next)
     return false;

@@ -183,6 +183,7 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   const auto &binding = layout_.bindings[binding_index];
   auto device = device_->NativeDevice();
   std::vector<VkDescriptorImageInfo> infos;
+  infos.reserve(images.size());
   for (const auto &view : images) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
     auto handle = image->BindingView(view.base_mip, view.mip_count);
@@ -195,8 +196,7 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   write.dstBinding = binding.binding;
   write.dstArrayElement = first_element;
   write.descriptorCount = uint32_t(infos.size());
-  write.descriptorType =
-      binding.type != BINDING_RW_TEXTURE2D ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  write.descriptorType = NativeDescriptorType(binding.type);
   write.pImageInfo = infos.data();
   vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
   for (size_t i = 0; i < images.size(); ++i)
@@ -479,27 +479,23 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
                                           uint32_t first_element) {
   size_t binding_index;
   const auto *desc = FindBinding(binding, first_element, images.size(), binding_index);
-#if !defined(NDEBUG)
   if (!desc)
     return false;
-  if (!IsImageBinding(desc->type))
-    return false;
-#endif
   auto values = images;
-  for (auto &view : values) {
-    if (!NormalizeImageView(view, desc->type))
-      return false;
-    auto value = view.image;
-    auto image = rhi::QueryInterfacePtr<IVulkanImage>(value).Get();
-#if !defined(NDEBUG)
-    if (!image || image->DeviceIdentity() != device_)
-      return false;
+  if (!NormalizeImageViews(values, desc->type))
+    return false;
+#if defined(NDEBUG)
+  if (desc->type == BINDING_RW_TEXTURE2D)
 #endif
-    if (IsDepthFormat(value->GetDesc().format) && value->GetDesc().format != IMAGE_FORMAT_D32_SFLOAT)
-      return false;
-    if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
-      return false;
-  }
+    for (const auto &view : values) {
+      auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
+#if !defined(NDEBUG)
+      if (!image || image->DeviceIdentity() != device_)
+        return false;
+#endif
+      if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
+        return false;
+    }
   auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
   if (!next)
     return false;

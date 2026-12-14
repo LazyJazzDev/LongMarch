@@ -9,13 +9,7 @@
 #include <cuda_runtime_api.h>
 #endif
 
-namespace grassland::rhi {
-struct RenderingInfo;
-}
-
 namespace grassland::rhi::backend {
-bool Has2DAttachments(const RenderingInfo &info);
-
 #if defined(LONGMARCH_CUDA_RUNTIME)
 bool CheckCUDA(cudaError_t error, const char *operation);
 

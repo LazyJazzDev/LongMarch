@@ -179,14 +179,14 @@ bool D3D12BindingVersionImpl::WriteDescriptors(size_t binding_index,
   for (size_t i = 0; i < images.size(); ++i) {
     const auto &view = images[i];
     auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
+    const auto &image_desc = view.image->GetDesc();
     auto target = resources_->CPU(offsets_[binding_index] + first_element + uint32_t(i));
     if (binding.type != BINDING_RW_TEXTURE2D) {
       D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-      desc.Format = view.image->GetDesc().format == IMAGE_FORMAT_D32_SFLOAT
-                        ? DXGI_FORMAT_R32_FLOAT
-                        : NativeImageFormat(view.image->GetDesc().format);
+      desc.Format =
+          image_desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_FLOAT : NativeImageFormat(image_desc.format);
       desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      switch (view.image->GetDesc().type) {
+      switch (image_desc.type) {
         case IMAGE_TYPE_2D:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
           desc.Texture2D = {view.base_mip, view.mip_count};
@@ -197,7 +197,7 @@ bool D3D12BindingVersionImpl::WriteDescriptors(size_t binding_index,
           break;
         case IMAGE_TYPE_2D_ARRAY:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-          desc.Texture2DArray = {view.base_mip, view.mip_count, 0, view.image->GetDesc().depth_or_layers};
+          desc.Texture2DArray = {view.base_mip, view.mip_count, 0, image_desc.depth_or_layers};
           break;
         case IMAGE_TYPE_3D:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
@@ -207,7 +207,7 @@ bool D3D12BindingVersionImpl::WriteDescriptors(size_t binding_index,
       native->CreateShaderResourceView(image->NativeImage(), &desc, target);
     } else {
       D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
-      desc.Format = NativeImageFormat(view.image->GetDesc().format);
+      desc.Format = NativeImageFormat(image_desc.format);
       desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
       desc.Texture2D.MipSlice = view.base_mip;
       native->CreateUnorderedAccessView(image->NativeImage(), nullptr, &desc, target);
@@ -449,27 +449,23 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
                                          uint32_t first_element) {
   size_t binding_index;
   const auto *desc = FindBinding(binding, first_element, images.size(), binding_index);
-#if !defined(NDEBUG)
   if (!desc)
     return false;
-  if (!IsImageBinding(desc->type))
-    return false;
-#endif
   auto values = images;
-  for (auto &view : values) {
-    if (!NormalizeImageView(view, desc->type))
-      return false;
-    auto value = view.image;
-    auto image = rhi::QueryInterfacePtr<ID3D12Image>(value).Get();
-#if !defined(NDEBUG)
-    if (!image || image->DeviceIdentity() != device_)
-      return false;
+  if (!NormalizeImageViews(values, desc->type))
+    return false;
+#if defined(NDEBUG)
+  if (desc->type == BINDING_RW_TEXTURE2D)
 #endif
-    if (IsDepthFormat(value->GetDesc().format) && value->GetDesc().format != IMAGE_FORMAT_D32_SFLOAT)
-      return false;
-    if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
-      return false;
-  }
+    for (const auto &view : values) {
+      auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
+#if !defined(NDEBUG)
+      if (!image || image->DeviceIdentity() != device_)
+        return false;
+#endif
+      if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
+        return false;
+    }
   auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
   if (!next)
     return false;

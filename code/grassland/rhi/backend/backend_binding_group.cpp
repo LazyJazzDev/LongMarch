@@ -19,22 +19,27 @@ bool IsImageBinding(BindingType type) {
          type == BINDING_TEXTURE2DARRAY || type == BINDING_TEXTURE3D;
 }
 
-bool NormalizeImageView(ImageView &view, BindingType type) {
-  if (!view.image || !view.image->IsValid() || !IsImageBinding(type))
+bool NormalizeImageViews(std::vector<ImageView> &views, BindingType type) {
+  if (!IsImageBinding(type))
     return false;
   const auto expected = type == BINDING_TEXTURECUBE      ? IMAGE_TYPE_CUBE
                         : type == BINDING_TEXTURE2DARRAY ? IMAGE_TYPE_2D_ARRAY
                         : type == BINDING_TEXTURE3D      ? IMAGE_TYPE_3D
                                                          : IMAGE_TYPE_2D;
-  if (view.image->GetDesc().type != expected)
-    return false;
-  const auto levels = view.image->GetDesc().mip_levels;
-  if (view.base_mip >= levels)
-    return false;
-  if (!view.mip_count)
-    view.mip_count = type == BINDING_RW_TEXTURE2D ? 1 : levels - view.base_mip;
-  if (view.mip_count > levels - view.base_mip || (type == BINDING_RW_TEXTURE2D && view.mip_count != 1))
-    return false;
+  const bool storage = type == BINDING_RW_TEXTURE2D;
+  for (auto &view : views) {
+    if (!view.image || !view.image->IsValid())
+      return false;
+    const auto &desc = view.image->GetDesc();
+    if (desc.type != expected || view.base_mip >= desc.mip_levels ||
+        (IsDepthFormat(desc.format) && desc.format != IMAGE_FORMAT_D32_SFLOAT))
+      return false;
+    const auto remaining = desc.mip_levels - view.base_mip;
+    if (!view.mip_count)
+      view.mip_count = storage ? 1 : remaining;
+    if (view.mip_count > remaining || (storage && view.mip_count != 1))
+      return false;
+  }
   return true;
 }
 
