@@ -38,8 +38,8 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
   if (FAILED(device->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
     return nullptr;
-  const auto attachment_support =
-      IsDepthFormat(desc.format) ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+  const bool depth = IsDepthFormat(desc.format);
+  const auto attachment_support = depth ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
   if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & attachment_support))
     return nullptr;
   D3D12_RESOURCE_DESC info{};
@@ -51,9 +51,8 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   // D32 shadow maps need both a DSV (D32_FLOAT) and an SRV (R32_FLOAT).
   info.Format = desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_TYPELESS : format;
   info.SampleDesc.Count = 1;
-  info.Flags =
-      IsDepthFormat(desc.format) ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  if (SupportsImageStorage(device->NativeDevice(), desc.format))
+  info.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  if (!depth && (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
     info.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   D3D12MA::ALLOCATION_DESC memory{};
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
