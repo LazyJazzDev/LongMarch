@@ -23,31 +23,21 @@ namespace grassland::rhi::backend::vulkan {
 class VulkanDownloadTokenImpl final : public Object<rhi::IDownloadToken, IVulkanDownloadToken> {
  public:
   VulkanDownloadTokenImpl(ObjectPtr<IVulkanTemporalBufferLease> lease, uint64_t size, uint64_t offset);
-
   ~VulkanDownloadTokenImpl() override;
 
-  SubmissionStatus GetStatus() const override {
-    return submission_ ? submission_->GetStatus() : SUBMISSION_STATUS_PENDING;
-  }
-
-  bool WaitHost() const override {
-    return submission_ && submission_->WaitHost();
-  }
+  SubmissionStatus GetStatus() const override;
+  bool WaitHost() const override;
 
   uint64_t GetSize() const override {
     return size_;
   }
 
   bool CopyTo(void *destination, uint64_t size) const override;
-
-  void BindSubmission(rhi::ISubmissionToken *submission) override {
-    submission_ = ObjectPtr<ISubmissionToken>::Retain(submission);
-  }
+  void BindSubmission(rhi::ISubmissionToken *submission) override;
 
  private:
   ObjectPtr<IVulkanTemporalBufferLease> lease_;
   uint64_t size_, offset_;
-
   ObjectPtr<ISubmissionToken> submission_{};
 };
 }  // namespace grassland::rhi::backend::vulkan

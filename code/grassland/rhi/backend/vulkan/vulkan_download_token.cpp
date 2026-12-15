@@ -11,8 +11,20 @@ VulkanDownloadTokenImpl::VulkanDownloadTokenImpl(ObjectPtr<IVulkanTemporalBuffer
 
 VulkanDownloadTokenImpl::~VulkanDownloadTokenImpl() = default;
 
+SubmissionStatus VulkanDownloadTokenImpl::GetStatus() const {
+  return submission_ ? submission_->GetStatus() : SUBMISSION_STATUS_PENDING;
+}
+
+bool VulkanDownloadTokenImpl::WaitHost() const {
+  return submission_ && submission_->WaitHost();
+}
+
 bool VulkanDownloadTokenImpl::CopyTo(void *destination, uint64_t size) const {
   return destination && size >= size_ && lease_->Read(destination, size_, offset_);
+}
+
+void VulkanDownloadTokenImpl::BindSubmission(rhi::ISubmissionToken *submission) {
+  submission_ = ObjectPtr<ISubmissionToken>::Retain(submission);
 }
 
 IVulkanDownloadToken *CreateVulkanDownloadToken(ObjectPtr<IVulkanTemporalBufferLease> lease,

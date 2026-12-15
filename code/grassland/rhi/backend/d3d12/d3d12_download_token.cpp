@@ -8,22 +8,39 @@ D3D12DownloadTokenImpl::D3D12DownloadTokenImpl(ObjectPtr<ID3D12TemporalBufferLea
 D3D12DownloadTokenImpl::D3D12DownloadTokenImpl(ObjectPtr<ID3D12TemporalBufferLease> lease, const DownloadLayout &layout)
     : lease_(std::move(lease)),
       layout_(layout) {
-  InitializeDownloadToken(layout.row_bytes * layout.rows);
 }
 
-D3D12DownloadTokenImpl::~D3D12DownloadTokenImpl() {
+D3D12DownloadTokenImpl::~D3D12DownloadTokenImpl() = default;
+
+SubmissionStatus D3D12DownloadTokenImpl::GetStatus() const {
+  return submission_ ? submission_->GetStatus() : SUBMISSION_STATUS_PENDING;
 }
 
-bool D3D12DownloadTokenImpl::CopyData(void *destination) const {
-  auto output = static_cast<uint8_t *>(destination);
+bool D3D12DownloadTokenImpl::WaitHost() const {
+  return submission_ && submission_->WaitHost();
+}
+
+uint64_t D3D12DownloadTokenImpl::GetSize() const {
+  return layout_.row_bytes * layout_.rows;
+}
+
+bool D3D12DownloadTokenImpl::CopyTo(void *destination, uint64_t size) const {
+  const auto bytes = GetSize();
+  if (!destination || size < bytes)
+    return false;
   if (layout_.row_pitch == layout_.row_bytes)
-    return lease_->Read(output, GetSize(), layout_.offset);
+    return lease_->Read(destination, bytes, layout_.offset);
+  auto output = static_cast<uint8_t *>(destination);
   for (uint32_t y = 0; y < layout_.rows; ++y) {
     auto row = output + y * layout_.row_bytes;
     if (!lease_->Read(row, layout_.row_bytes, layout_.offset + y * layout_.row_pitch))
       return false;
   }
   return true;
+}
+
+void D3D12DownloadTokenImpl::BindSubmission(rhi::ISubmissionToken *submission) {
+  submission_ = ObjectPtr<ISubmissionToken>::Retain(submission);
 }
 
 ID3D12DownloadToken *CreateD3D12DownloadToken(ObjectPtr<ID3D12TemporalBufferLease> lease, uint64_t size) {

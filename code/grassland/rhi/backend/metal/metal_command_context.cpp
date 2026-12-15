@@ -821,11 +821,6 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
     return nullptr;
   }
 #endif
-  if (image->GetDesc().format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
-    recording_failed_ = true;
-    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
-    return nullptr;
-  }
   if (recording_failed_ || !image->IsValid()) {
     recording_failed_ = true;
     return nullptr;
@@ -833,6 +828,11 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
   ImageDesc desc;
   if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc)) {
     recording_failed_ = true;
+    return nullptr;
+  }
+  if (desc.format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
+    recording_failed_ = true;
+    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
     return nullptr;
   }
   if (region.x >= desc.width || region.y >= desc.height) {
