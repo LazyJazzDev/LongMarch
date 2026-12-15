@@ -387,8 +387,13 @@ TEST_P(RhiImage, StorageUsageFollowsNativeFormatSupport) {
 #endif
 #if defined(LONGMARCH_METAL_ENABLED)
     if (GetParam() == BACKEND_API_METAL) {
-      supported = backend::metal::SupportsImageStorage(format);
-      EXPECT_FALSE(backend::metal::SupportsImageStorage(IMAGE_FORMAT_UNKNOWN));
+      // Compare the enumerated capability with the actual texture and the RW binding.
+      const auto &features = device->GetPhysicalDevice().format_features;
+      supported = features[format].storage;
+      auto native = rhi::QueryInterfacePtr<backend::metal::IMetalImage>(image.Get());
+      ASSERT_TRUE(native && native->NativeImage());
+      EXPECT_EQ((native->NativeImage()->usage() & MTL::TextureUsageShaderWrite) != 0, supported);
+      EXPECT_FALSE(features[IMAGE_FORMAT_UNKNOWN].storage);
     }
 #endif
     EXPECT_EQ(NativeImageSupportsStorage(image.Get()), supported);
