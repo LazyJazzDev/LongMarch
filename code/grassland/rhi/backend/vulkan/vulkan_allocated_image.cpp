@@ -55,8 +55,8 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
     return nullptr;
   // Color images must support the usage RHI exposes; do not let drivers silently
   // substitute unsupported three-channel formats.
+  VkFormatProperties properties{};
   if (IsColorFormat(desc.format)) {
-    VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(device->NativePhysicalDevice(), format, &properties);
     const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                                           VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -75,7 +75,7 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   info.usage =
       (IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-  if (SupportsImageStorage(device->NativePhysicalDevice(), desc.format))
+  if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
     info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   image->storage_ = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
   device->ConfigureSharing(info);
