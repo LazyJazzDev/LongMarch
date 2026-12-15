@@ -167,6 +167,7 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
   bool recording_failed_{};
   bool sealed_{};
   IMetalQueue *queue_{};
+  MetalTemporalBufferPool::ImagePage image_uploads_, image_downloads_;
   std::unordered_map<rhi::IObject *, ObjectPtr<rhi::IObject>> resources_{};
   bool submitted_{};
   std::vector<ObjectPtr<IMetalDownloadToken>> downloads_{};

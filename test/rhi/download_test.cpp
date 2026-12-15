@@ -99,10 +99,6 @@ TEST_P(RhiDownload, AbandonedAndInvalidDownloads) {
 }
 
 TEST_P(RhiDownload, D24S8ReadbackIsRejectedBeforeSubmission) {
-#if defined(NDEBUG)
-  if (GetParam() == BACKEND_API_METAL)
-    GTEST_SKIP() << "Metal diagnoses D24S8 readback only in Debug.";
-#endif
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -163,8 +159,6 @@ TEST_P(RhiDownload, ImageSubrectangleIsTightlyPackedAndUnconverted) {
 }
 
 TEST_P(RhiDownload, SmallImageTransfersSharePagesAndKeepIndependentSnapshots) {
-  if (GetParam() == BACKEND_API_METAL)
-    GTEST_SKIP() << "This staging path is specific to D3D12 and Vulkan.";
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -203,6 +197,14 @@ TEST_P(RhiDownload, SmallImageTransfersSharePagesAndKeepIndependentSnapshots) {
 #if defined(LONGMARCH_VULKAN_ENABLED)
   if (GetParam() == BACKEND_API_VULKAN)
     check(QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get()).Get());
+#endif
+#if defined(LONGMARCH_METAL_ENABLED)
+  if (GetParam() == BACKEND_API_METAL) {
+    auto owner = QueryInterfacePtr<backend::metal::IMetalDevice>(device.Get());
+    ASSERT_TRUE(owner);
+    // Both directions use the same pool. The 72 uploads and 73 readbacks need two pages each.
+    EXPECT_EQ(owner->DownloadPool().GetBufferCounts(1).second, 4u);
+  }
 #endif
   reads.front().Release();
   ObjPtr<ISubmissionToken> done = commands->Submit();

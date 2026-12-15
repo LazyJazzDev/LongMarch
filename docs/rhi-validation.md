@@ -103,13 +103,15 @@ state, or recheck readiness in `CopyTo()`. Destination/capacity validation remai
 Release all tokens before their Device, like other RHI resource handles.
 
 Each token holds a reference to an intrusive lease from a Device-owned `TemporalBufferPool`,
-grouped into power-of-two size classes starting at 64 KiB. D3D12 and Vulkan pack
+grouped into power-of-two size classes starting at 64 KiB. All three backends pack
 small image transfers into disjoint ranges on 64 KiB pages, separately for each
 command context and transfer direction. Transfers of 64 KiB or more use dedicated
 leases. A retained token keeps its whole page alive. Upload and download share the same
 pool implementation and the existing UploadPool lease/reclamation semantics. D3D12
 and Vulkan use separate instances for their upload/readback allocation policies;
-Metal uses one Shared-storage pool for both directions. The command context retains
+Metal uses one Shared-storage pool with separate upload and readback cursors.
+Metal blit offsets are aligned to the pixel size, including when successive images
+on one page have different formats. The command context retains
 the token until GPU completion. Dropping the caller's token early cannot recycle storage still being
 written by the GPU. Keeping a completed token preserves its snapshot through later
 submissions; its final release returns the lease for reuse. Idle capacity shrinks
@@ -216,9 +218,9 @@ render-pass integer clears, D16 cropped readback, all 12 input types through rea
 vertex fetch and rasterization, and integer storage writes/render-target output
 including full-width uint32 values. Stencil-bearing images are not downloaded.
 
-D24S8 must not be passed to `CmdDownloadImage`. D3D12 and Vulkan reject it in
+D24S8 must not be passed to `CmdDownloadImage`. All three backends reject it in
 all builds before encoding a copy, report the error, return no download token,
-and mark the context invalid for submission. Metal performs this check in Debug.
+and mark the context invalid for submission.
 
 ## Fixed topology and rasterizer state
 
