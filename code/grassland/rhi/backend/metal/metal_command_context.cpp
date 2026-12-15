@@ -337,8 +337,12 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   }
   // The lease is shared staging memory; snapshot rows directly into it.
   auto destination = static_cast<uint8_t *>(upload->NativeBuffer()->contents());
-  for (uint32_t y = 0; y < desc.height; ++y)
-    std::memcpy(destination + y * pitch, static_cast<const uint8_t *>(data) + y * row_pitch, pitch);
+  if (row_pitch == pitch || desc.height == 1) {
+    std::memcpy(destination, data, size);
+  } else {
+    for (uint32_t y = 0; y < desc.height; ++y)
+      std::memcpy(destination + y * pitch, static_cast<const uint8_t *>(data) + y * row_pitch, pitch);
+  }
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto blit = commands_->blitCommandEncoder();
   if (!blit) {
