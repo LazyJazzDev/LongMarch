@@ -336,7 +336,7 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   const uint64_t size = pitch * desc.height;
   uint64_t offset;
   auto upload = image_uploads_.Acquire(device_->UploadPool(), size, pixel_size, offset);
-  if (!upload || !RetainResource(upload.Get()) || !RetainResource(native)) {
+  if (!upload || (!offset && !RetainResource(upload.Get())) || !RetainResource(native)) {
     recording_failed_ = true;
     return false;
   }
@@ -846,7 +846,7 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
   const uint64_t size = pitch * height;
   uint64_t offset;
   auto lease = image_downloads_.Acquire(device_->DownloadPool(), size, pixel_size, offset);
-  if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
+  if (!lease || !RetainResource(native) || (!offset && !RetainResource(lease.Get()))) {
     recording_failed_ = true;
     return nullptr;
   }
