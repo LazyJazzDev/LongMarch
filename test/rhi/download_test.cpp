@@ -117,6 +117,40 @@ TEST_P(RhiDownload, D24S8ReadbackIsRejectedBeforeSubmission) {
   }
 }
 
+TEST_P(RhiDownload, ImageUploadsSnapshotTightAndPaddedRows) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  constexpr uint32_t width = 7, row = width * 4;
+  for (uint32_t height : {1u, 3u}) {
+    ObjPtr<IImage> image = device->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+    ASSERT_TRUE(image);
+    for (uint32_t pitch : {row, row + 3}) {
+      SCOPED_TRACE(testing::Message() << "height=" << height << " pitch=" << pitch);
+      // No padding is required after the last row.
+      std::vector<uint8_t> source((height - 1) * pitch + row, 0xff);
+      std::vector<uint8_t> expected(height * row);
+      for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < row; ++x)
+          source[y * pitch + x] = expected[y * row + x] = uint8_t(y * row + x + pitch);
+      ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+      ASSERT_TRUE(commands && commands->CmdUploadImage(image.Get(), source.data(), pitch));
+      std::memset(source.data(), 0, source.size());
+      ObjPtr<IDownloadToken> read = commands->CmdDownloadImage(image.Get());
+      ASSERT_TRUE(read);
+      ObjPtr<ISubmissionToken> done = commands->Submit();
+      ASSERT_TRUE(done && done->WaitHost());
+      ASSERT_EQ(read->GetSize(), expected.size());
+      std::vector<uint8_t> actual(expected.size());
+      ASSERT_TRUE(read->CopyTo(actual.data(), actual.size()));
+      EXPECT_EQ(actual, expected);
+    }
+  }
+}
+
 TEST_P(RhiDownload, ImageSubrectangleIsTightlyPackedAndUnconverted) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);

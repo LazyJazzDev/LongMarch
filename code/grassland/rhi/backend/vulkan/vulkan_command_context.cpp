@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <system_error>
@@ -906,25 +907,27 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, u
     return false;
   }
   auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
+  const auto pixel_size = ImageFormatSize(level.format);
+  const uint64_t packed = uint64_t(level.width) * pixel_size;
 #if !defined(NDEBUG)
   if (sealed_ || render_target_ || !native || !image->IsValid() ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
-      IsDepthFormat(level.format) || row_pitch < uint64_t(level.width) * ImageFormatSize(level.format) ||
-      (level.height - 1) > (SIZE_MAX - uint64_t(level.width) * ImageFormatSize(level.format)) / row_pitch) {
+      IsDepthFormat(level.format) || row_pitch < packed || (level.height - 1) > (SIZE_MAX - packed) / row_pitch) {
     recording_failed_ = true;
     return false;
   }
 #endif
-  const auto desc = level;
-  const auto pixel_size = ImageFormatSize(desc.format);
-  const uint64_t packed = uint64_t(desc.width) * pixel_size;
-  std::vector<uint8_t> pixels(packed * desc.height);
-  for (uint32_t y = 0; y < desc.height; ++y)
-    std::memcpy(pixels.data() + y * packed, static_cast<const uint8_t *>(data) + y * row_pitch, packed);
+  const uint64_t size = packed * level.height;
+  std::unique_ptr<uint8_t[]> pixels;
+  if (row_pitch != packed && level.height > 1) {
+    pixels.reset(new uint8_t[size]);
+    for (uint32_t y = 0; y < level.height; ++y)
+      std::memcpy(pixels.get() + y * packed, static_cast<const uint8_t *>(data) + y * row_pitch, packed);
+    data = pixels.get();
+  }
   VkBufferImageCopy region{};
-  auto upload =
-      image_uploads_.Acquire(device_->UploadPool(), pixels.size(), std::lcm(4u, pixel_size), region.bufferOffset);
-  if (!upload || !upload->Write(pixels.data(), pixels.size(), region.bufferOffset) ||
+  auto upload = image_uploads_.Acquire(device_->UploadPool(), size, std::lcm(4u, pixel_size), region.bufferOffset);
+  if (!upload || !upload->Write(data, size, region.bufferOffset) ||
       (!region.bufferOffset && !RetainResource(upload.Get())) || !RetainResource(native)) {
     recording_failed_ = true;
     return false;
@@ -933,7 +936,7 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, u
                        VK_ACCESS_TRANSFER_WRITE_BIT, mip_level, 1))
     return false;
   region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip_level, 0, 1};
-  region.imageExtent = {desc.width, desc.height, 1};
+  region.imageExtent = {level.width, level.height, 1};
   vkCmdCopyBufferToImage(command_, upload->NativeBuffer(), native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          1, &region);
   return TransitionImage(native, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT,

@@ -332,8 +332,8 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
     recording_failed_ = true;
     return false;
   }
-  const auto desc = level;
-  const uint64_t size = pitch * desc.height;
+  const auto extent = MTL::Size::Make(level.width, level.height, 1);
+  const uint64_t size = pitch * extent.height;
   uint64_t offset;
   auto upload = image_uploads_.Acquire(device_->UploadPool(), size, pixel_size, offset);
   if (!upload || (!offset && !RetainResource(upload.Get())) || !RetainResource(native)) {
@@ -342,16 +342,20 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   }
   // The lease is shared staging memory; snapshot rows directly into it.
   auto destination = static_cast<uint8_t *>(upload->NativeBuffer()->contents()) + offset;
-  for (uint32_t y = 0; y < desc.height; ++y)
-    std::memcpy(destination + y * pitch, static_cast<const uint8_t *>(data) + y * row_pitch, pitch);
+  if (row_pitch == pitch || extent.height == 1) {
+    std::memcpy(destination, data, size);
+  } else {
+    for (uint32_t y = 0; y < extent.height; ++y)
+      std::memcpy(destination + y * pitch, static_cast<const uint8_t *>(data) + y * row_pitch, pitch);
+  }
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto blit = commands_->blitCommandEncoder();
   if (!blit) {
     recording_failed_ = true;
     return false;
   }
-  blit->copyFromBuffer(upload->NativeBuffer(), offset, pitch, size, MTL::Size::Make(desc.width, desc.height, 1),
-                       native->NativeImage(), 0, mip_level, MTL::Origin::Make(0, 0, 0));
+  blit->copyFromBuffer(upload->NativeBuffer(), offset, pitch, size, extent, native->NativeImage(), 0, mip_level,
+                       MTL::Origin::Make(0, 0, 0));
   blit->endEncoding();
   return true;
 }
