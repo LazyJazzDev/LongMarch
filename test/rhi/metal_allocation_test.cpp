@@ -69,7 +69,8 @@ TEST(RhiMetalAllocation, FactoriesPropagateCpuAllocationFailures) {
   ASSERT_TRUE(device);
   bool propagated = false;
   {
-    FailAllocation fail(sizeof(IMetalAllocatedBuffer));
+    // Match the allocation made by the factory, including the concrete object's state.
+    FailAllocation fail(sizeof(MetalAllocatedBufferImpl));
     try {
       ObjPtr<IBuffer> buffer = device->CreateBuffer({256});
     } catch (const std::bad_alloc &) {
@@ -82,7 +83,7 @@ TEST(RhiMetalAllocation, FactoriesPropagateCpuAllocationFailures) {
   {
     // Native sampler creation precedes the wrapper allocation; RAII must release
     // that state when wrapper allocation fails.
-    FailAllocation fail(sizeof(IMetalSampler));
+    FailAllocation fail(sizeof(MetalSamplerImpl));
     try {
       ObjPtr<ISampler> sampler = device->CreateSampler();
     } catch (const std::bad_alloc &) {
@@ -92,7 +93,12 @@ TEST(RhiMetalAllocation, FactoriesPropagateCpuAllocationFailures) {
   EXPECT_TRUE(failure_triggered);
   EXPECT_TRUE(propagated);
   EXPECT_FALSE(device->CreateBuffer({0}));
+#if !defined(NDEBUG)
   EXPECT_FALSE(device->CreateSampler({static_cast<SamplerFilter>(-1)}));
+#endif
+  SamplerDesc unsupported;
+  unsupported.mip_lod_bias = device->GetPhysicalDevice().mip_feature.max_lod_bias + 1.f;
+  EXPECT_FALSE(device->CreateSampler(unsupported));
   ObjPtr<IBuffer> buffer = device->CreateBuffer({256});
   EXPECT_TRUE(buffer);
   ObjPtr<ISampler> sampler = device->CreateSampler();
@@ -111,7 +117,7 @@ TEST(RhiMetalAllocation, FailedLeaseConstructionReturnsBorrowedUploadBuffer) {
   warm.Reset();
   bool propagated = false;
   {
-    FailAllocation fail(sizeof(MetalTemporalBufferPool::Lease));
+    FailAllocation fail(sizeof(MetalTemporalBufferLeaseImpl));
     try {
       auto lease = pool.Acquire(256);
     } catch (const std::bad_alloc &) {
@@ -125,6 +131,43 @@ TEST(RhiMetalAllocation, FailedLeaseConstructionReturnsBorrowedUploadBuffer) {
   ASSERT_TRUE(lease);
   EXPECT_EQ(lease->NativeBuffer(), native);
   EXPECT_EQ(pool.GetBufferCounts(256).second, 1u);
+}
+
+TEST(RhiMetalAllocation, FailedImagePageRolloverPreservesThePreviousRange) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_METAL);
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  auto &pool = rhi::QueryInterfacePtr<IMetalDevice>(device.Get()).Get()->UploadPool();
+  constexpr auto capacity = MetalTemporalBufferPool::CapacityForLevel(0);
+  MetalTemporalBufferPool::ImagePage page;
+  uint64_t offset;
+  auto first = page.Acquire(pool, capacity - 4, 4, offset);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(offset, 0u);
+  // Warm the next page so only the lease wrapper needs to be allocated.
+  auto spare = pool.Acquire(8);
+  ASSERT_TRUE(spare);
+  spare.Reset();
+  bool propagated = false;
+  {
+    FailAllocation fail(sizeof(MetalTemporalBufferLeaseImpl));
+    try {
+      page.Acquire(pool, 8, 4, offset);
+    } catch (const std::bad_alloc &) {
+      propagated = true;
+    }
+  }
+  ASSERT_TRUE(failure_triggered && propagated);
+  EXPECT_EQ(pool.GetBufferCounts(8).second, 1u);
+  auto tail = page.Acquire(pool, 4, 4, offset);
+  EXPECT_EQ(tail.Get(), first.Get());
+  EXPECT_EQ(offset, capacity - 4);
+  auto next = page.Acquire(pool, 8, 4, offset);
+  ASSERT_TRUE(next);
+  EXPECT_NE(next->NativeBuffer(), first->NativeBuffer());
+  EXPECT_EQ(offset, 0u);
+  EXPECT_EQ(pool.GetBufferCounts(8).second, 2u);
 }
 
 TEST(RhiMetalAllocation, RecyclingAllocationFailureReleasesStorageWithoutThrowing) {
