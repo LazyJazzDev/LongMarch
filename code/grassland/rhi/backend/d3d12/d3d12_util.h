@@ -34,7 +34,6 @@ D3D12_PRIMITIVE_TOPOLOGY NativePrimitiveTopology(PrimitiveTopology topology);
 
 D3D12_BLEND NativeBlendFactor(BlendFactor factor, bool alpha = false);
 D3D12_BLEND_OP NativeBlendOp(BlendOp op);
-bool SupportsImageStorage(::ID3D12Device *device, ImageFormat format);
 DXGI_FORMAT NativeImageFormat(ImageFormat format);
 using Microsoft::WRL::ComPtr;
 bool Check(HRESULT result, const char *operation);

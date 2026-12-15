@@ -39,7 +39,6 @@ size_t DescriptorTypeIndex(BindingType type);
 VkDescriptorType DescriptorTypeFromIndex(size_t index);
 VkDescriptorType NativeDescriptorType(BindingType type);
 
-bool SupportsImageStorage(VkPhysicalDevice device, ImageFormat format);
 VkFormat NativeImageFormat(ImageFormat format);
 VkImageAspectFlags ImageAspect(ImageFormat format);
 

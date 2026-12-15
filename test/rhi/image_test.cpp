@@ -358,31 +358,42 @@ TEST_P(RhiImage, StorageUsageFollowsNativeFormatSupport) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
-  for (auto format : {IMAGE_FORMAT_R8G8B8A8_UNORM, IMAGE_FORMAT_B8G8R8A8_UNORM, IMAGE_FORMAT_D32_SFLOAT,
-                      IMAGE_FORMAT_D24_UNORM_S8_UINT}) {
+  Track(device.Get());
+  for (auto format : {IMAGE_FORMAT_R8G8B8A8_UNORM, IMAGE_FORMAT_B8G8R8A8_UNORM, IMAGE_FORMAT_R32_UINT,
+                      IMAGE_FORMAT_D16_UNORM, IMAGE_FORMAT_D32_SFLOAT, IMAGE_FORMAT_D24_UNORM_S8_UINT}) {
+    SCOPED_TRACE(ImageFormatName(format));
     if (format == IMAGE_FORMAT_D24_UNORM_S8_UINT && !SupportsD24S8(device.Get(), GetParam()))
       continue;
     ObjPtr<IImage> image = device->CreateImage({16, 16, format});
     ASSERT_TRUE(image);
     bool supported = false;
 #if defined(LONGMARCH_D3D12_ENABLED)
-    if (GetParam() == BACKEND_API_D3D12) {
+    if (GetParam() == BACKEND_API_D3D12 && !IsDepthFormat(format)) {
       auto owner = rhi::QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get()).Get();
-      supported = backend::d3d12::SupportsImageStorage(owner->NativeDevice(), format);
-      EXPECT_FALSE(backend::d3d12::SupportsImageStorage(owner->NativeDevice(), IMAGE_FORMAT_UNKNOWN));
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT support{backend::d3d12::NativeImageFormat(format)};
+      ASSERT_TRUE(SUCCEEDED(
+          owner->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))));
+      supported = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0;
     }
 #endif
 #if defined(LONGMARCH_VULKAN_ENABLED)
-    if (GetParam() == BACKEND_API_VULKAN) {
+    if (GetParam() == BACKEND_API_VULKAN && !IsDepthFormat(format)) {
       auto owner = rhi::QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get()).Get();
-      supported = backend::vulkan::SupportsImageStorage(owner->NativePhysicalDevice(), format);
-      EXPECT_FALSE(backend::vulkan::SupportsImageStorage(owner->NativePhysicalDevice(), IMAGE_FORMAT_UNKNOWN));
+      VkFormatProperties properties{};
+      vkGetPhysicalDeviceFormatProperties(owner->NativePhysicalDevice(), backend::vulkan::NativeImageFormat(format),
+                                          &properties);
+      supported = (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
     }
 #endif
 #if defined(LONGMARCH_METAL_ENABLED)
     if (GetParam() == BACKEND_API_METAL) {
-      supported = backend::metal::SupportsImageStorage(format);
-      EXPECT_FALSE(backend::metal::SupportsImageStorage(IMAGE_FORMAT_UNKNOWN));
+      // Compare the enumerated capability with the actual texture and the RW binding.
+      const auto &features = device->GetPhysicalDevice().format_features;
+      supported = features[format].storage;
+      auto native = rhi::QueryInterfacePtr<backend::metal::IMetalImage>(image.Get());
+      ASSERT_TRUE(native && native->NativeImage());
+      EXPECT_EQ((native->NativeImage()->usage() & MTL::TextureUsageShaderWrite) != 0, supported);
+      EXPECT_FALSE(features[IMAGE_FORMAT_UNKNOWN].storage);
     }
 #endif
     EXPECT_EQ(NativeImageSupportsStorage(image.Get()), supported);
