@@ -140,9 +140,9 @@ TEST(RhiMetalAllocation, FailedImagePageRolloverPreservesThePreviousRange) {
   ASSERT_TRUE(device);
   auto &pool = rhi::QueryInterfacePtr<IMetalDevice>(device.Get()).Get()->UploadPool();
   constexpr auto capacity = MetalTemporalBufferPool::CapacityForLevel(0);
-  MetalTemporalBufferPool::ImagePage page;
+  MetalTemporalBufferPool::Suballocator suballocator;
   uint64_t offset;
-  auto first = page.Acquire(pool, capacity - 4, 4, offset);
+  auto first = suballocator.Acquire(pool, capacity - 4, 4, offset);
   ASSERT_TRUE(first);
   EXPECT_EQ(offset, 0u);
   // Warm the next page so only the lease wrapper needs to be allocated.
@@ -153,17 +153,17 @@ TEST(RhiMetalAllocation, FailedImagePageRolloverPreservesThePreviousRange) {
   {
     FailAllocation fail(sizeof(MetalTemporalBufferLeaseImpl));
     try {
-      page.Acquire(pool, 8, 4, offset);
+      suballocator.Acquire(pool, 8, 4, offset);
     } catch (const std::bad_alloc &) {
       propagated = true;
     }
   }
   ASSERT_TRUE(failure_triggered && propagated);
   EXPECT_EQ(pool.GetBufferCounts(8).second, 1u);
-  auto tail = page.Acquire(pool, 4, 4, offset);
+  auto tail = suballocator.Acquire(pool, 4, 4, offset);
   EXPECT_EQ(tail.Get(), first.Get());
   EXPECT_EQ(offset, capacity - 4);
-  auto next = page.Acquire(pool, 8, 4, offset);
+  auto next = suballocator.Acquire(pool, 8, 4, offset);
   ASSERT_TRUE(next);
   EXPECT_NE(next->NativeBuffer(), first->NativeBuffer());
   EXPECT_EQ(offset, 0u);

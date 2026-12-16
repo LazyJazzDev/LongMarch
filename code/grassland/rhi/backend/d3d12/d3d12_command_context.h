@@ -206,6 +206,6 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   std::unordered_map<rhi::IObject *, ObjectPtr<rhi::IObject>> resources_{};
   bool submitted_{};
   std::vector<ObjectPtr<ID3D12DownloadToken>> downloads_{};
-  D3D12TemporalBufferPool::ImagePage image_uploads_, image_downloads_;
+  D3D12TemporalBufferPool::Suballocator image_uploads_, image_downloads_;
 };
 }  // namespace grassland::rhi::backend::d3d12

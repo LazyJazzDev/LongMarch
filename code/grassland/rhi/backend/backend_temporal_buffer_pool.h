@@ -27,7 +27,7 @@ class TemporalBufferPool final {
 
   // One cursor per command context and transfer direction. A range is never
   // recycled until the entire lease (including any download tokens) expires.
-  class ImagePage {
+  class Suballocator {
    public:
     ObjectPtr<Lease> Acquire(TemporalBufferPool &pool, uint64_t size, uint64_t alignment, uint64_t &offset);
 

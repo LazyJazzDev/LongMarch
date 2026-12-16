@@ -74,10 +74,11 @@ ObjectPtr<LeaseType> TemporalBufferPool<DeviceType, BufferType, LeaseType>::Acqu
 }
 
 template <typename DeviceType, typename BufferType, typename LeaseType>
-ObjectPtr<LeaseType> TemporalBufferPool<DeviceType, BufferType, LeaseType>::ImagePage::Acquire(TemporalBufferPool &pool,
-                                                                                               uint64_t size,
-                                                                                               uint64_t alignment,
-                                                                                               uint64_t &offset) {
+ObjectPtr<LeaseType> TemporalBufferPool<DeviceType, BufferType, LeaseType>::Suballocator::Acquire(
+    TemporalBufferPool &pool,
+    uint64_t size,
+    uint64_t alignment,
+    uint64_t &offset) {
   constexpr auto capacity = CapacityForLevel(0);
   offset = 0;
   if (size >= capacity)
