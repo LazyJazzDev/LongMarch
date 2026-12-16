@@ -8,6 +8,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <system_error>
 #include <unordered_map>
 
@@ -240,8 +241,15 @@ bool VulkanCommandContextImpl::EndRecording() {
   VkMemoryBarrier completion{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   completion.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
   completion.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
-                       &completion, 0, nullptr, 0, nullptr);
+  // Readback ranges are disjoint, and tokens are CPU-readable only after this
+  // submission completes. Publish all of them together, before the queue signal.
+  VkPipelineStageFlags destination = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  if (!downloads_.empty()) {
+    destination |= VK_PIPELINE_STAGE_HOST_BIT;
+    completion.dstAccessMask |= VK_ACCESS_HOST_READ_BIT;
+  }
+  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, destination, 0, 1, &completion, 0, nullptr, 0,
+                       nullptr);
 #if defined(LONGMARCH_CUDA_RUNTIME)
   // Acquire in a preamble so first use inside a rendering scope is also covered.
   // Release at the end of this command buffer before its queue timeline signal.
@@ -858,8 +866,7 @@ bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
   // Prior submissions establish availability/visibility through EndRecording's
   // global dependency or the submission's semaphore waits. Until graphics may
   // introduce untracked buffer accesses, first use needs no duplicate barrier.
-  // Host reads still require an explicit device-to-host dependency.
-  if (!graphics_scope_seen_ && known == buffer_states_.end() && !(stages & VK_PIPELINE_STAGE_HOST_BIT)) {
+  if (!graphics_scope_seen_ && known == buffer_states_.end()) {
     buffer_states_.emplace(buffer, BufferState{stages, access});
     return true;
   }
@@ -900,7 +907,8 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, u
     return false;
   }
   auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
-  const uint64_t packed = uint64_t(level.width) * ImageFormatSize(level.format);
+  const auto pixel_size = ImageFormatSize(level.format);
+  const uint64_t packed = uint64_t(level.width) * pixel_size;
 #if !defined(NDEBUG)
   if (sealed_ || render_target_ || !native || !image->IsValid() ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
@@ -917,15 +925,16 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image, const void *data, u
       std::memcpy(pixels.get() + y * packed, static_cast<const uint8_t *>(data) + y * row_pitch, packed);
     data = pixels.get();
   }
-  auto upload = device_->UploadPool().Acquire(size);
-  if (!upload || !upload->Write(data, size) || !RetainResource(upload.Get()) || !RetainResource(native)) {
+  VkBufferImageCopy region{};
+  auto upload = image_uploads_.Acquire(device_->UploadPool(), size, std::lcm(4u, pixel_size), region.bufferOffset);
+  if (!upload || !upload->Write(data, size, region.bufferOffset) ||
+      (!region.bufferOffset && !RetainResource(upload.Get())) || !RetainResource(native)) {
     recording_failed_ = true;
     return false;
   }
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_TRANSFER_WRITE_BIT, mip_level, 1))
     return false;
-  VkBufferImageCopy region{};
   region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip_level, 0, 1};
   region.imageExtent = {level.width, level.height, 1};
   vkCmdCopyBufferToImage(command_, upload->NativeBuffer(), native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1127,8 +1136,6 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadBuffer(IBuffer *buffer, uin
     recording_failed_ = true;
     return nullptr;
   }
-  if (!TransitionBuffer(lease.Get(), VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT))
-    return nullptr;
   return RegisterDownload(ObjectPtr<IVulkanDownloadToken>::Adopt(CreateVulkanDownloadToken(std::move(lease), size)));
 }
 
@@ -1138,11 +1145,6 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   if (sealed_ || render_target_ || !native ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))) {
     recording_failed_ = true;
-    return nullptr;
-  }
-  if (image->GetDesc().format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
-    recording_failed_ = true;
-    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
     return nullptr;
   }
 #endif
@@ -1155,29 +1157,33 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
     recording_failed_ = true;
     return nullptr;
   }
+  if (desc.format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
+    recording_failed_ = true;
+    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
+    return nullptr;
+  }
   if (region.x >= desc.width || region.y >= desc.height) {
     recording_failed_ = true;
     return nullptr;
   }
   const uint32_t width = region.width ? region.width : desc.width - region.x;
   const uint32_t height = region.height ? region.height : desc.height - region.y;
-  const uint64_t packed = uint64_t(width) * ImageFormatSize(desc.format);
+  const auto pixel_size = ImageFormatSize(desc.format);
+  const uint64_t packed = uint64_t(width) * pixel_size;
   if (width > desc.width - region.x || height > desc.height - region.y || !packed || height > SIZE_MAX / packed) {
     recording_failed_ = true;
     return nullptr;
   }
-  const uint64_t pitch = packed;
-  const bool stencil = HasStencil(desc.format);
-  auto lease = device_->DownloadPool().Acquire(pitch * height + (stencil ? uint64_t(width) * height : 0));
-  if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
+  VkBufferImageCopy copy{};
+  auto lease =
+      image_downloads_.Acquire(device_->DownloadPool(), packed * height, std::lcm(4u, pixel_size), copy.bufferOffset);
+  if (!lease || !RetainResource(native)) {
     recording_failed_ = true;
     return nullptr;
   }
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1) ||
-      !TransitionBuffer(lease.Get(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT))
+                       VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1))
     return nullptr;
-  VkBufferImageCopy copy{};
   copy.imageSubresource = {static_cast<VkImageAspectFlags>(IsDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                                       : VK_IMAGE_ASPECT_COLOR_BIT),
                            region.mip_level, 0, 1};
@@ -1185,16 +1191,8 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   copy.imageExtent = {width, height, 1};
   vkCmdCopyImageToBuffer(command_, native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lease->NativeBuffer(),
                          1, &copy);
-  if (stencil) {
-    copy.bufferOffset = pitch * height;
-    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-    vkCmdCopyImageToBuffer(command_, native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, lease->NativeBuffer(),
-                           1, &copy);
-  }
-  if (!TransitionBuffer(lease.Get(), VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT))
-    return nullptr;
-  return RegisterDownload(ObjectPtr<IVulkanDownloadToken>::Adopt(CreateVulkanDownloadToken(
-      std::move(lease), DownloadLayout{0, pitch, packed, height, stencil ? pitch * height : 0, stencil ? width : 0})));
+  return RegisterDownload(ObjectPtr<IVulkanDownloadToken>::Adopt(
+      CreateVulkanDownloadToken(std::move(lease), packed * height, copy.bufferOffset)));
 }
 
 ICommandContext *CreateVulkanCommandContext(IVulkanQueue *queue) {

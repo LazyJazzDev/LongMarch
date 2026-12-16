@@ -17,7 +17,7 @@ class IVulkanAllocatedBuffer : public IVulkanBuffer {
                                         bool download = false);
 
   virtual bool Read(void *data, uint64_t size, uint64_t offset = 0) = 0;
-  virtual bool Write(const void *data, uint64_t size) = 0;
+  virtual bool Write(const void *data, uint64_t size, uint64_t offset = 0) = 0;
 };
 
 class VulkanAllocatedBufferImpl final : public Object<rhi::IBuffer, IVulkanAllocatedBuffer> {
@@ -29,7 +29,7 @@ class VulkanAllocatedBufferImpl final : public Object<rhi::IBuffer, IVulkanAlloc
                                         bool download = false);
   VkBuffer NativeBuffer() const override;
   bool Read(void *data, uint64_t size, uint64_t offset = 0);
-  bool Write(const void *data, uint64_t size);
+  bool Write(const void *data, uint64_t size, uint64_t offset = 0) override;
 
  private:
   VulkanAllocatedBufferImpl(IVulkanDevice *device, const BufferDesc &desc);

@@ -201,5 +201,6 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   std::unordered_map<rhi::IObject *, ObjectPtr<rhi::IObject>> resources_{};
   bool submitted_{};
   std::vector<ObjectPtr<IVulkanDownloadToken>> downloads_{};
+  VulkanTemporalBufferPool::Suballocator image_uploads_, image_downloads_;
 };
 }  // namespace grassland::rhi::backend::vulkan

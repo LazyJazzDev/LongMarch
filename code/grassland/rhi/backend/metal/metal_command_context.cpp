@@ -318,25 +318,30 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
     return false;
   }
   auto native = rhi::QueryInterfacePtr<IMetalImage>(image).Get();
-  const uint64_t pitch = native ? uint64_t(level.width) * ImageFormatSize(level.format) : 0;
+  const auto pixel_size = ImageFormatSize(level.format);
+  const uint64_t pitch = uint64_t(level.width) * pixel_size;
 #if !defined(NDEBUG)
-  if (sealed_ || encoder_ || !native || !image->IsValid() ||
-      (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
-      !IsColorFormat(level.format) || !pitch || row_pitch < pitch ||
-      (level.height - 1) > (SIZE_MAX - pitch) / row_pitch) {
+  if (sealed_ || encoder_ || !native || !image->IsValid() || native->DeviceIdentity() != device_ ||
+      !native->SupportsQueue(OwnerQueue())) {
     recording_failed_ = true;
     return false;
   }
 #endif
+  if (!data || !IsColorFormat(level.format) || !pitch || row_pitch < pitch ||
+      (level.height - 1) > (SIZE_MAX - pitch) / row_pitch) {
+    recording_failed_ = true;
+    return false;
+  }
   const auto extent = MTL::Size::Make(level.width, level.height, 1);
   const uint64_t size = pitch * extent.height;
-  auto upload = device_->UploadPool().Acquire(size);
-  if (!upload || !RetainResource(upload.Get()) || !RetainResource(native)) {
+  uint64_t offset;
+  auto upload = image_uploads_.Acquire(device_->UploadPool(), size, pixel_size, offset);
+  if (!upload || (!offset && !RetainResource(upload.Get())) || !RetainResource(native)) {
     recording_failed_ = true;
     return false;
   }
   // The lease is shared staging memory; snapshot rows directly into it.
-  auto destination = static_cast<uint8_t *>(upload->NativeBuffer()->contents());
+  auto destination = static_cast<uint8_t *>(upload->NativeBuffer()->contents()) + offset;
   if (row_pitch == pitch || extent.height == 1) {
     std::memcpy(destination, data, size);
   } else {
@@ -349,7 +354,7 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
     recording_failed_ = true;
     return false;
   }
-  blit->copyFromBuffer(upload->NativeBuffer(), 0, pitch, size, extent, native->NativeImage(), 0, mip_level,
+  blit->copyFromBuffer(upload->NativeBuffer(), offset, pitch, size, extent, native->NativeImage(), 0, mip_level,
                        MTL::Origin::Make(0, 0, 0));
   blit->endEncoding();
   return true;
@@ -815,11 +820,6 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
-  if (image->GetDesc().format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
-    recording_failed_ = true;
-    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
-    return nullptr;
-  }
 #endif
   if (recording_failed_ || !image->IsValid()) {
     recording_failed_ = true;
@@ -830,21 +830,27 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
+  if (desc.format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
+    recording_failed_ = true;
+    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
+    return nullptr;
+  }
   if (region.x >= desc.width || region.y >= desc.height) {
     recording_failed_ = true;
     return nullptr;
   }
   const uint32_t width = region.width ? region.width : desc.width - region.x;
   const uint32_t height = region.height ? region.height : desc.height - region.y;
-  const uint64_t packed = uint64_t(width) * ImageFormatSize(desc.format);
-  if (width > desc.width - region.x || height > desc.height - region.y || !packed || height > SIZE_MAX / packed) {
+  const auto pixel_size = ImageFormatSize(desc.format);
+  const uint64_t pitch = uint64_t(width) * pixel_size;
+  if (width > desc.width - region.x || height > desc.height - region.y || !pitch || height > SIZE_MAX / pitch) {
     recording_failed_ = true;
     return nullptr;
   }
-  const uint64_t pitch = packed;
-  const bool stencil = HasStencil(desc.format);
-  auto lease = device_->DownloadPool().Acquire(pitch * height + (stencil ? uint64_t(width) * height : 0));
-  if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
+  const uint64_t size = pitch * height;
+  uint64_t offset;
+  auto lease = image_downloads_.Acquire(device_->DownloadPool(), size, pixel_size, offset);
+  if (!lease || !RetainResource(native) || (!offset && !RetainResource(lease.Get()))) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -854,20 +860,11 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
-  if (stencil) {
-    blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
-                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), 0, pitch, pitch * height,
-                          MTL::BlitOptionDepthFromDepthStencil);
-    blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
-                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), pitch * height, width,
-                          uint64_t(width) * height, MTL::BlitOptionStencilFromDepthStencil);
-  } else {
-    blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
-                          MTL::Size::Make(width, height, 1), lease->NativeBuffer(), 0, pitch, pitch * height);
-  }
+  blit->copyFromTexture(native->NativeImage(), 0, region.mip_level, MTL::Origin::Make(region.x, region.y, 0),
+                        MTL::Size::Make(width, height, 1), lease->NativeBuffer(), offset, pitch, size);
   blit->endEncoding();
-  return RegisterDownload(ObjectPtr<IMetalDownloadToken>::Adopt(CreateMetalDownloadToken(
-      std::move(lease), DownloadLayout{0, pitch, packed, height, stencil ? pitch * height : 0, stencil ? width : 0})));
+  return RegisterDownload(
+      ObjectPtr<IMetalDownloadToken>::Adopt(CreateMetalDownloadToken(std::move(lease), size, offset)));
 }
 
 ICommandContext *CreateMetalCommandContext(IMetalQueue *queue) {

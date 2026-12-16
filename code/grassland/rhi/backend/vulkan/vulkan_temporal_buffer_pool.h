@@ -17,7 +17,7 @@ class IVulkanTemporalBufferLease : public IVulkanBuffer {
                                             size_t level);
 
   virtual bool Read(void *data, uint64_t size, uint64_t offset = 0) = 0;
-  virtual bool Write(const void *data, uint64_t size) = 0;
+  virtual bool Write(const void *data, uint64_t size, uint64_t offset = 0) = 0;
 
  protected:
   static void ReturnBuffer(VulkanTemporalBufferPool *pool, IVulkanAllocatedBuffer *buffer, size_t level);
@@ -30,7 +30,7 @@ class VulkanTemporalBufferLeaseImpl final : public Object<rhi::IBuffer, IVulkanT
   BufferDesc GetDesc() const override;
   VkBuffer NativeBuffer() const override;
   bool Read(void *data, uint64_t size, uint64_t offset = 0);
-  bool Write(const void *data, uint64_t size);
+  bool Write(const void *data, uint64_t size, uint64_t offset = 0) override;
 
  private:
   VulkanTemporalBufferPool *pool_;

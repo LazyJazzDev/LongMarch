@@ -9,8 +9,9 @@ class IMetalDownloadToken : public IObject {
   virtual void BindSubmission(rhi::ISubmissionToken *submission) = 0;
 };
 
-IMetalDownloadToken *CreateMetalDownloadToken(ObjectPtr<IMetalTemporalBufferLease> lease, uint64_t size);
-IMetalDownloadToken *CreateMetalDownloadToken(ObjectPtr<IMetalTemporalBufferLease> lease, const DownloadLayout &layout);
+IMetalDownloadToken *CreateMetalDownloadToken(ObjectPtr<IMetalTemporalBufferLease> lease,
+                                              uint64_t size,
+                                              uint64_t offset = 0);
 
 }  // namespace grassland::rhi::backend::metal
 
@@ -21,47 +22,22 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::metal::IMetalDownloadToken,
 namespace grassland::rhi::backend::metal {
 class MetalDownloadTokenImpl final : public Object<rhi::IDownloadToken, IMetalDownloadToken> {
  public:
-  MetalDownloadTokenImpl(ObjectPtr<IMetalTemporalBufferLease> lease, uint64_t size);
-
-  MetalDownloadTokenImpl(ObjectPtr<IMetalTemporalBufferLease> lease, const DownloadLayout &layout);
-
+  MetalDownloadTokenImpl(ObjectPtr<IMetalTemporalBufferLease> lease, uint64_t size, uint64_t offset);
   ~MetalDownloadTokenImpl() override;
 
-  SubmissionStatus GetStatus() const override {
-    return submission_ ? submission_->GetStatus() : SUBMISSION_STATUS_PENDING;
-  }
-
-  bool WaitHost() const override {
-    return submission_ && submission_->WaitHost();
-  }
+  SubmissionStatus GetStatus() const override;
+  bool WaitHost() const override;
 
   uint64_t GetSize() const override {
     return size_;
   }
 
-  bool CopyTo(void *destination, uint64_t size) const override {
-    if (!destination || size < size_)
-      return false;
-    return CopyData(destination);
-  }
-
-  void BindSubmission(rhi::ISubmissionToken *submission) override {
-    submission_ = ObjectPtr<ISubmissionToken>::Retain(submission);
-  }
+  bool CopyTo(void *destination, uint64_t size) const override;
+  void BindSubmission(rhi::ISubmissionToken *submission) override;
 
  private:
-  bool CopyData(void *destination) const;
-
   ObjectPtr<IMetalTemporalBufferLease> lease_;
-
-  DownloadLayout layout_;
-
-  void InitializeDownloadToken(uint64_t size) {
-    size_ = size;
-  }
-
-  uint64_t size_{};
-
+  uint64_t size_, offset_;
   ObjectPtr<ISubmissionToken> submission_{};
 };
 }  // namespace grassland::rhi::backend::metal

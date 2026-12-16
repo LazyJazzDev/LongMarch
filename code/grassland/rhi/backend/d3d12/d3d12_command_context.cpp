@@ -997,8 +997,9 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
   UINT rows{};
   UINT64 bytes{}, total{};
   device_->NativeDevice()->GetCopyableFootprints(&desc, mip_level, 1, 0, &footprint, &rows, &bytes, &total);
-  auto upload = device_->UploadPool().Acquire(total);
-  if (!upload || !RetainResource(upload.Get()) || !RetainResource(native)) {
+  auto upload =
+      image_uploads_.Acquire(device_->UploadPool(), total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, footprint.Offset);
+  if (!upload || (!footprint.Offset && !RetainResource(upload.Get())) || !RetainResource(native)) {
     recording_failed_ = true;
     return false;
   }
@@ -1111,19 +1112,19 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
-  if (image->GetDesc().format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
-    recording_failed_ = true;
-    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
-    return nullptr;
-  }
 #endif
-  if (recording_failed_ || !image->IsValid() || image->GetDesc().format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
+  if (recording_failed_ || !image->IsValid()) {
     recording_failed_ = true;
     return nullptr;
   }
   ImageDesc desc;
   if (!ImageMipDesc(image->GetDesc(), region.mip_level, desc)) {
     recording_failed_ = true;
+    return nullptr;
+  }
+  if (desc.format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
+    recording_failed_ = true;
+    ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
     return nullptr;
   }
   if (region.x >= desc.width || region.y >= desc.height) {
@@ -1143,8 +1144,9 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     UINT64 total{};
     device_->NativeDevice()->GetCopyableFootprints(&native_desc, region.mip_level, 1, 0, &depth, nullptr, nullptr,
                                                    &total);
-    auto lease = device_->DownloadPool().Acquire(total);
-    if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
+    auto lease =
+        image_downloads_.Acquire(device_->DownloadPool(), total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, depth.Offset);
+    if (!lease || !RetainResource(native)) {
       recording_failed_ = true;
       return nullptr;
     }
@@ -1173,8 +1175,10 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
-  auto lease = device_->DownloadPool().Acquire(pitch * height);
-  if (!lease || !RetainResource(native) || !RetainResource(lease.Get())) {
+  uint64_t offset;
+  auto lease =
+      image_downloads_.Acquire(device_->DownloadPool(), pitch * height, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, offset);
+  if (!lease || !RetainResource(native)) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -1187,11 +1191,12 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
   src.SubresourceIndex = region.mip_level;
   dst.pResource = lease->NativeBuffer();
   dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint.Offset = offset;
   dst.PlacedFootprint.Footprint = {native->NativeImage()->GetDesc().Format, width, height, 1, static_cast<UINT>(pitch)};
   D3D12_BOX box{region.x, region.y, 0, region.x + width, region.y + height, 1};
   list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
   return RegisterDownload(ObjectPtr<ID3D12DownloadToken>::Adopt(
-      CreateD3D12DownloadToken(std::move(lease), DownloadLayout{0, pitch, packed, height})));
+      CreateD3D12DownloadToken(std::move(lease), DownloadLayout{offset, pitch, packed, height})));
 }
 
 ICommandContext *CreateD3D12CommandContext(ID3D12Queue *queue) {

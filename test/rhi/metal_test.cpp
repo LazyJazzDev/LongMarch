@@ -62,6 +62,47 @@ class RetentionProbeImage final : public backend::Object<IImage, backend::metal:
   bool &destroyed_;
 };
 
+TEST(RhiMetal, ImagePagesAlignMixedPixelSizesAndRetainSnapshots) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_METAL, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  auto owner = QueryInterfacePtr<backend::metal::IMetalDevice>(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(owner && queue);
+  ObjPtr<IImage> bytes = device->CreateImage({3, 1, IMAGE_FORMAT_R8_UNORM});
+  ObjPtr<IImage> wide = device->CreateImage({1, 1, IMAGE_FORMAT_R32G32B32A32_UINT});
+  ASSERT_TRUE(bytes && wide);
+  ObjPtr<IDownloadToken> retained;
+  for (uint32_t pass = 0; pass < 2; ++pass) {
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    const uint8_t prefix[3] = {9, 17, 42};
+    std::array<uint32_t, 4> pixel{pass, 0xff00ff00u, 123456789u, UINT32_MAX};
+    ASSERT_TRUE(commands->CmdUploadImage(bytes.Get(), prefix, sizeof(prefix)));
+    ASSERT_TRUE(commands->CmdUploadImage(wide.Get(), pixel.data(), sizeof(pixel)));
+    ObjPtr<IDownloadToken> first = commands->CmdDownloadImage(bytes.Get());
+    ObjPtr<IDownloadToken> second = commands->CmdDownloadImage(wide.Get());
+    ASSERT_TRUE(first && second);
+    if (!pass)
+      EXPECT_EQ(owner->UploadPool().GetBufferCounts(1).second, 2u);
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    commands.Release();
+    ASSERT_TRUE(done && done->WaitHost());
+    uint8_t result[3]{};
+    ASSERT_TRUE(first->CopyTo(result, sizeof(result)));
+    EXPECT_EQ(std::memcmp(result, prefix, sizeof(prefix)), 0);
+    std::array<uint32_t, 4> actual{};
+    ASSERT_TRUE(second->CopyTo(actual.data(), sizeof(actual)));
+    EXPECT_EQ(actual, pixel);
+    if (!pass)
+      retained = std::move(second);
+  }
+  std::array<uint32_t, 4> original{};
+  ASSERT_TRUE(retained->CopyTo(original.data(), sizeof(original)));
+  EXPECT_EQ(original, (std::array<uint32_t, 4>{0, 0xff00ff00u, 123456789u, UINT32_MAX}));
+}
+
 TEST(RhiMetal, TierOneStorageBindingWritesSelectedMip) {
   struct RestoreSettings {
     backend::ShaderCacheSettings settings = backend::GetShaderCacheSettings();

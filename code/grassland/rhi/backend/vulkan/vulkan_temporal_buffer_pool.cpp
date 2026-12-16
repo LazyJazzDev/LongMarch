@@ -36,8 +36,8 @@ VkBuffer VulkanTemporalBufferLeaseImpl::NativeBuffer() const {
   return buffer_->NativeBuffer();
 }
 
-bool VulkanTemporalBufferLeaseImpl::Write(const void *data, uint64_t size) {
-  return buffer_->Write(data, size);
+bool VulkanTemporalBufferLeaseImpl::Write(const void *data, uint64_t size, uint64_t offset) {
+  return buffer_->Write(data, size, offset);
 }
 
 bool VulkanTemporalBufferLeaseImpl::Read(void *data, uint64_t size, uint64_t offset) {
