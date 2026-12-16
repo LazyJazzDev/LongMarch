@@ -419,7 +419,8 @@ TEST_P(RhiFormats, IntegerClearsPreserveBoundDescriptorTablesAndOrderWrites) {
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
-  std::array<ObjPtr<IDownloadToken>, 4> tokens;
+  // Exceed a small D3D12 descriptor page while keeping the original table bound.
+  std::array<ObjPtr<IDownloadToken>, 64> tokens;
   for (uint32_t i = 0; i < tokens.size(); ++i) {
     ClearValue value;
     value.color.uint32 = {0x80000001u + i * 4, 0, 0, 0};

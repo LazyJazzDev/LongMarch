@@ -184,9 +184,17 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   auto device = device_->NativeDevice();
   std::vector<VkDescriptorImageInfo> infos;
   infos.reserve(images.size());
+  const bool array = binding.type == BINDING_TEXTURE2DARRAY || binding.type == BINDING_RW_TEXTURE2DARRAY;
+  const bool storage = IsStorageImageBinding(binding.type);
   for (const auto &view : images) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
-    auto handle = image->BindingView(view.base_mip, view.mip_count);
+#if !defined(NDEBUG)
+    if (!image || image->DeviceIdentity() != device_)
+      return false;
+#endif
+    if (storage && !image->SupportsStorage())
+      return false;
+    auto handle = image->BindingView(view.base_mip, view.mip_count, view.base_layer, view.layer_count, array);
     if (!handle)
       return false;
     infos.push_back({VK_NULL_HANDLE, handle, VK_IMAGE_LAYOUT_GENERAL});
@@ -267,7 +275,7 @@ bool ValidatePipelineBindings(VkPhysicalDevice device, const PipelineLayoutDesc 
   for (const auto &group : layout.groups)
     for (auto b : group.bindings)
       if (b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-          b.type == BINDING_RW_TEXTURE2D) {
+          IsStorageImageBinding(b.type)) {
         if ((b.visibility & SHADER_VISIBILITY_VERTEX) && !features.vertexPipelineStoresAndAtomics)
           return false;
         if ((b.visibility & SHADER_VISIBILITY_FRAGMENT) && !features.fragmentStoresAndAtomics)
@@ -484,18 +492,6 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
   auto values = images;
   if (!NormalizeImageViews(values, desc->type))
     return false;
-#if defined(NDEBUG)
-  if (desc->type == BINDING_RW_TEXTURE2D)
-#endif
-    for (const auto &view : values) {
-      auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
-#if !defined(NDEBUG)
-      if (!image || image->DeviceIdentity() != device_)
-        return false;
-#endif
-      if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
-        return false;
-    }
   auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
   if (!next)
     return false;

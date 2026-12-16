@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <tuple>
 #include <vector>
 
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
@@ -22,11 +23,19 @@ class VulkanImageViews final {
   VulkanImageViews &operator=(const VulkanImageViews &) = delete;
   void Reset();
   VkImageView Attachment() const;
-  // Callers serialize binding view access for the same image, including across groups.
-  VkImageView Binding(uint32_t base_mip = 0, uint32_t mip_count = 0);
+  // Bindings and selected color attachments share this externally synchronized cache.
+  VkImageView Binding(uint32_t base_mip = 0,
+                      uint32_t mip_count = 0,
+                      uint32_t base_layer = 0,
+                      uint32_t layer_count = 0,
+                      bool array = false);
 
  private:
-  VkImageView CreateBindingView(uint32_t base_mip, uint32_t mip_count);
+  VkImageView CreateBindingView(VkImageViewType type,
+                                uint32_t base_mip,
+                                uint32_t mip_count,
+                                uint32_t base_layer,
+                                uint32_t layer_count);
   VkDevice device_{};
   VkImage image_{};
   ImageFormat format_{};
@@ -34,7 +43,7 @@ class VulkanImageViews final {
   VkImageViewType type_{};
   uint32_t layers_{};
   // Shared by binding groups; entries live until the owning image is destroyed.
-  std::map<std::pair<uint32_t, uint32_t>, VkImageView> binding_views_;
+  std::map<std::tuple<VkImageViewType, uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> binding_views_;
   std::vector<VkImageView> mip_views_;
   VkImageView full_view_{};
   VkImageView attachment_{};

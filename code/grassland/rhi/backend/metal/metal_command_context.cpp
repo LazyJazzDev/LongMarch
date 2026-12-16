@@ -1,5 +1,6 @@
 #include "grassland/rhi/backend/metal/metal_command_context.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -70,25 +71,26 @@ bool MetalCommandContextImpl::RequireGraphicsQueue() {
   return false;
 }
 
-bool MetalCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue &value) {
-  if (image && image->GetDesc().type != IMAGE_TYPE_2D) {
+bool MetalCommandContextImpl::CmdClearImage(const ImageView &requested, const ClearValue &value) {
+  auto view = requested;
+  if (!NormalizeClearView(view)) {
     recording_failed_ = true;
     return false;
   }
-  const auto native = rhi::QueryInterfacePtr<IMetalImage>(image).Get();
+  auto native = rhi::QueryInterfacePtr<IMetalImage>(view.image);
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (encoder_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before clear, present or submission.");
     return false;
   }
-  if (!native || !image->IsValid() || (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))) {
+  if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) {
     recording_failed_ = true;
     ReportError(-1, "CmdClearImage requires a valid image from this device.");
     return false;
   }
 #endif
-  if (!RetainResource(native))
+  if (!RetainResource(native.Get()))
     return false;
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto pass = MTL::RenderPassDescriptor::renderPassDescriptor();
@@ -96,37 +98,60 @@ bool MetalCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue
     recording_failed_ = true;
     return false;
   }
-  const auto format = image->GetDesc().format;
-  if (IsDepthFormat(format) && !RequireGraphicsQueue())
-    return false;
-  if (IsDepthFormat(format)) {
+  auto encode = [&]() {
+    auto encoder = commands_->renderCommandEncoder(pass);
+    if (!encoder) {
+      recording_failed_ = true;
+      ReportError(-1, "Metal clear render encoder creation failed.");
+      return false;
+    }
+    encoder->endEncoding();
+    return true;
+  };
+  const auto &desc = view.image->GetDesc();
+  if (IsDepthFormat(desc.format)) {
+    if (!RequireGraphicsQueue())
+      return false;
     auto depth = pass->depthAttachment();
     depth->setTexture(native->NativeImage());
     depth->setLoadAction(MTL::LoadActionClear);
     depth->setStoreAction(MTL::StoreActionStore);
     depth->setClearDepth(value.depth_stencil.depth);
-    if (HasStencil(format)) {
+    if (HasStencil(desc.format)) {
       auto stencil = pass->stencilAttachment();
       stencil->setTexture(native->NativeImage());
       stencil->setLoadAction(MTL::LoadActionClear);
       stencil->setStoreAction(MTL::StoreActionStore);
       stencil->setClearStencil(value.depth_stencil.stencil);
     }
-  } else {
-    auto attachment = pass->colorAttachments()->object(0);
-    attachment->setTexture(native->NativeImage());
-    attachment->setLoadAction(MTL::LoadActionClear);
-    attachment->setStoreAction(MTL::StoreActionStore);
-    attachment->setClearColor(NativeClearColor(format, value.color));
+    return encode();
   }
-  auto encoder = commands_->renderCommandEncoder(pass);
-  if (!encoder) {
-    recording_failed_ = true;
-    ReportError(-1, "Metal clear render encoder creation failed.");
-    return false;
+
+  auto color = pass->colorAttachments()->object(0);
+  color->setTexture(native->NativeImage());
+  color->setLoadAction(MTL::LoadActionClear);
+  color->setStoreAction(MTL::StoreActionStore);
+  color->setClearColor(NativeClearColor(desc.format, value.color));
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  // A layered pass clears all selected slices at once. Older Apple GPUs need one pass per slice.
+  const bool layered =
+      (volume || view.layer_count > 1) && (device_->NativeDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+                                           device_->NativeDevice()->supportsFamily(MTL::GPUFamilyMac1));
+  for (uint32_t mip = view.base_mip; mip < view.base_mip + view.mip_count; ++mip) {
+    if (mip)
+      color->setLevel(mip);
+    const uint32_t slices = volume ? std::max(1u, desc.depth_or_layers >> mip) : view.layer_count;
+    if (layered)
+      pass->setRenderTargetArrayLength(slices);
+    for (uint32_t i = 0; i < (layered ? 1u : slices); ++i) {
+      if (volume && !layered)
+        color->setDepthPlane(i);
+      else if (!volume && desc.type != IMAGE_TYPE_2D)
+        color->setSlice(view.base_layer + i);
+      if (!encode())
+        return false;
+    }
   }
-  // Each clear is encoded now, with independent values, even for interleaved images.
-  encoder->endEncoding();
   return true;
 }
 
@@ -135,7 +160,7 @@ bool MetalCommandContextImpl::CmdPresent(rhi::IWindow *window) {
     return false;
   const auto target = rhi::QueryInterfacePtr<IMetalWindow>(window).Get();
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (encoder_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before clear, present or submission.");
     return false;
@@ -169,7 +194,7 @@ bool MetalCommandContextImpl::CmdPresent(rhi::IWindow *window) {
 
 bool MetalCommandContextImpl::EndRecording() {
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (encoder_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before clear, present or submission.");
     return false;
@@ -252,7 +277,7 @@ bool MetalCommandContextImpl::CmdUploadBuffer(IBuffer *buffer, uint64_t offset, 
   auto native = rhi::QueryInterfacePtr<IMetalBuffer>(buffer).Get();
 #if !defined(NDEBUG)
   assert(!native || native->Owner() == device_);
-  if (!native || sealed_ || render_target_) {
+  if (!native || sealed_ || encoder_) {
     recording_failed_ = true;
     return false;
   }
@@ -279,7 +304,7 @@ bool MetalCommandContextImpl::CmdCopyBuffer(IBuffer *source,
 #if !defined(NDEBUG)
   assert(!src || src->Owner() == device_);
   assert(!dst || dst->Owner() == device_);
-  if (!src || !dst || sealed_ || render_target_) {
+  if (!src || !dst || sealed_ || encoder_) {
     recording_failed_ = true;
     return false;
   }
@@ -403,7 +428,7 @@ bool MetalCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group)
 bool MetalCommandContextImpl::CmdGenerateMipmaps(IImage *image, uint32_t base_mip, uint32_t mip_count) {
   auto native = rhi::QueryInterfacePtr<IMetalImage>(image);
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !native || !image->IsValid() || native->DeviceIdentity() != device_) {
+  if (sealed_ || encoder_ || !native || !image->IsValid() || native->DeviceIdentity() != device_) {
     recording_failed_ = true;
     return false;
   }
@@ -520,89 +545,77 @@ void MetalCommandContextImpl::ApplyBindings() {
 void MetalCommandContextImpl::ApplyScissor() {
   // Metal requires the native scissor to fit the current attachment. Preserve
   // the API state and intersect it again when switching to a different target.
-  const auto desc = render_target_->GetDesc();
-  const auto x = std::min<uint64_t>(scissor_.x, desc.width);
-  const auto y = std::min<uint64_t>(scissor_.y, desc.height);
-  const auto right = std::min<uint64_t>(uint64_t(scissor_.x) + scissor_.width, desc.width);
-  const auto bottom = std::min<uint64_t>(uint64_t(scissor_.y) + scissor_.height, desc.height);
+  const auto x = std::min<uint64_t>(scissor_.x, target_width_);
+  const auto y = std::min<uint64_t>(scissor_.y, target_height_);
+  const auto right = std::min<uint64_t>(uint64_t(scissor_.x) + scissor_.width, target_width_);
+  const auto bottom = std::min<uint64_t>(uint64_t(scissor_.y) + scissor_.height, target_height_);
   encoder_->setScissorRect(MTL::ScissorRect{x, y, right - x, bottom - y});
 }
 
 bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   if (!RequireGraphicsQueue())
     return false;
-  if (sealed_ || encoder_ || info.color_attachments.size() > 8 ||
-      (info.color_attachments.empty() && !info.depth_stencil.image)) {
+  if (sealed_ || encoder_ || !ValidateRendering(info, target_width_, target_height_)) {
     recording_failed_ = true;
     return false;
   }
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto pass = MTL::RenderPassDescriptor::renderPassDescriptor();
-  IImage *target = nullptr;
-  uint32_t width = 0, height = 0;
-  auto validate = [&](IImage *image, AttachmentLoadOp load, AttachmentStoreOp store) -> IMetalImage * {
-    auto value = rhi::QueryInterfacePtr<IMetalImage>(image).Get();
-    if (!value || !image->IsValid() || (value->DeviceIdentity() != device_ || !value->SupportsQueue(OwnerQueue())) ||
-        load < ATTACHMENT_LOAD_OP_LOAD || load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE ||
-        store > ATTACHMENT_STORE_OP_DISCARD)
+  auto attachment = [&](IImage *image) -> MTL::Texture * {
+    auto native = rhi::QueryInterfacePtr<IMetalImage>(image);
+    if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()) ||
+        !RetainResource(native.Get()))
       return nullptr;
-    const auto &desc = image->GetDesc();
-    if (desc.type != IMAGE_TYPE_2D || (width && (width != desc.width || height != desc.height)))
-      return nullptr;
-    width = desc.width;
-    height = desc.height;
-    return RetainResource(value) ? value : nullptr;
+    return native->NativeImage();
   };
   const MTL::LoadAction loads[] = {MTL::LoadActionLoad, MTL::LoadActionClear, MTL::LoadActionDontCare};
   auto store = [](AttachmentStoreOp op) {
     return op == ATTACHMENT_STORE_OP_STORE ? MTL::StoreActionStore : MTL::StoreActionDontCare;
   };
 
-  color_formats_.clear();
-  color_targets_.clear();
   for (size_t i = 0; i < info.color_attachments.size(); ++i) {
-    auto &a = info.color_attachments[i];
-    auto image = validate(a.color_attachment, a.load_op, a.store_op);
-    if (!image || IsDepthFormat(a.color_attachment->GetDesc().format)) {
+    const auto &a = info.color_attachments[i];
+    auto texture = attachment(a.color_attachment);
+    if (!texture) {
       recording_failed_ = true;
       return false;
     }
-    for (size_t j = 0; j < i; ++j)
-      if (info.color_attachments[j].color_attachment == a.color_attachment) {
-        recording_failed_ = true;
-        return false;
-      }
-    target = a.color_attachment;
+#if !defined(NDEBUG)
     color_formats_.push_back(a.color_attachment->GetDesc().format);
-    color_targets_.push_back(a.color_attachment);
+    attachment_mips_.emplace_back(a.color_attachment, a.mip_level);
+#endif
     auto color = pass->colorAttachments()->object(i);
-    color->setTexture(image->NativeImage());
+    color->setTexture(texture);
+    if (a.mip_level)
+      color->setLevel(a.mip_level);
+    if (a.slice)
+      color->setSlice(a.slice);
     color->setLoadAction(loads[a.load_op]);
     color->setStoreAction(store(a.store_op));
     if (a.load_op == ATTACHMENT_LOAD_OP_CLEAR)
       color->setClearColor(NativeClearColor(a.color_attachment->GetDesc().format, a.clear_value));
   }
 
-  depth_format_ = IMAGE_FORMAT_UNKNOWN;
   const auto &ds = info.depth_stencil;
   if (ds.image) {
-    auto image = validate(ds.image, ds.depth_load_op, ds.depth_store_op);
-    if (!image || !IsDepthFormat(ds.image->GetDesc().format) || ds.stencil_load_op < ATTACHMENT_LOAD_OP_LOAD ||
-        ds.stencil_load_op > ATTACHMENT_LOAD_OP_DISCARD || ds.stencil_store_op < ATTACHMENT_STORE_OP_STORE ||
-        ds.stencil_store_op > ATTACHMENT_STORE_OP_DISCARD) {
+    auto texture = attachment(ds.image);
+    if (!texture) {
       recording_failed_ = true;
       return false;
     }
-    target = ds.image;
-    depth_format_ = ds.image->GetDesc().format;
+    const auto format = ds.image->GetDesc().format;
+#if !defined(NDEBUG)
+    depth_format_ = format;
+    attachment_mips_.emplace_back(ds.image, 0);
+#endif
     auto depth = pass->depthAttachment();
-    depth->setTexture(image->NativeImage());
+    depth->setTexture(texture);
     depth->setLoadAction(loads[ds.depth_load_op]);
     depth->setStoreAction(store(ds.depth_store_op));
     depth->setClearDepth(ds.clear_value.depth);
-    if (HasStencil(depth_format_)) {
+    if (HasStencil(format)) {
       auto stencil = pass->stencilAttachment();
-      stencil->setTexture(image->NativeImage());
+      stencil->setTexture(texture);
       stencil->setLoadAction(loads[ds.stencil_load_op]);
       stencil->setStoreAction(store(ds.stencil_store_op));
       stencil->setClearStencil(ds.clear_value.stencil);
@@ -613,7 +626,6 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     recording_failed_ = true;
     return false;
   }
-  render_target_ = target;
   ApplyBindings();
   return true;
 }
@@ -622,7 +634,7 @@ bool MetalCommandContextImpl::CmdEndRendering() {
   if (!RequireGraphicsQueue())
     return false;
 #if !defined(NDEBUG)
-  if (sealed_ || !render_target_) {
+  if (sealed_ || !encoder_) {
     recording_failed_ = true;
     return false;
   }
@@ -631,8 +643,11 @@ bool MetalCommandContextImpl::CmdEndRendering() {
     return false;
   encoder_->endEncoding();
   encoder_.reset();
-  render_target_ = nullptr;
-  color_targets_.clear();
+#if !defined(NDEBUG)
+  color_formats_.clear();
+  depth_format_ = IMAGE_FORMAT_UNKNOWN;
+  attachment_mips_.clear();
+#endif
   return true;
 }
 
@@ -726,24 +741,13 @@ bool MetalCommandContextImpl::ValidateGroups() {
       recording_failed_ = true;
       return false;
     }
+#if !defined(NDEBUG)
     if (!groups_[i])
       continue;
-#if !defined(NDEBUG)
-    const auto &layout = groups_[i]->GetLayout();
-    for (size_t b = 0; b < layout.bindings.size(); ++b) {
-      const auto type = layout.bindings[b].type;
-      if (!IsImageBinding(type))
-        continue;
-      for (const auto &reference : groups_[i]->GetReferences()[b]) {
-        if (reference.Get() == render_target_) {
-          recording_failed_ = true;
-          return false;
-        }
-        for (auto target : color_targets_)
-          if (reference.Get() == target) {
-            recording_failed_ = true;
-            return false;
-          }
+    for (const auto &[image, mip] : attachment_mips_) {
+      if (groups_[i]->UsesImageMip(image, mip)) {
+        recording_failed_ = true;
+        return false;
       }
     }
 #endif
@@ -753,7 +757,7 @@ bool MetalCommandContextImpl::ValidateGroups() {
 
 bool MetalCommandContextImpl::ValidateDraw(bool indexed) {
 #if !defined(NDEBUG)
-  if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_ || (indexed && !index_)) {
+  if (sealed_ || !program_ || !encoder_ || !viewport_set_ || !scissor_set_ || (indexed && !index_)) {
     recording_failed_ = true;
     return false;
   }
@@ -805,7 +809,7 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadBuffer(IBuffer *buffer, uint
   auto native = rhi::QueryInterfacePtr<IMetalBuffer>(buffer).Get();
 #if !defined(NDEBUG)
   assert(!native || native->Owner() == device_);
-  if (sealed_ || render_target_ || !native) {
+  if (sealed_ || encoder_ || !native) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -825,8 +829,7 @@ IDownloadToken *MetalCommandContextImpl::CmdDownloadBuffer(IBuffer *buffer, uint
 IDownloadToken *MetalCommandContextImpl::CmdDownloadImage(IImage *image, const ImageDownloadRegion &region) {
   auto native = rhi::QueryInterfacePtr<IMetalImage>(image).Get();
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !native ||
-      (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))) {
+  if (sealed_ || encoder_ || !native || (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -891,7 +894,7 @@ bool MetalCommandContextImpl::CmdDrawImGui(IWindow *window, IImage *target) {
 #if !defined(NDEBUG)
   if (!native || !image || native->DeviceIdentity() != DeviceIdentity() ||
       (image->DeviceIdentity() != DeviceIdentity() || !image->SupportsQueue(OwnerQueue())) || !glfw::IsWindowThread() ||
-      sealed_ || render_target_) {
+      sealed_ || encoder_) {
     recording_failed_ = true;
     ReportError(-1,
                 "CmdDrawImGui requires a window and target from this device outside rendering on the window thread.");
@@ -921,7 +924,7 @@ bool MetalCommandContextImpl::CmdPresentImage(IWindow *window, IImage *frame_img
 #if !defined(NDEBUG)
   if (!native || !image || native->DeviceIdentity() != DeviceIdentity() ||
       (image->DeviceIdentity() != DeviceIdentity() || !image->SupportsQueue(OwnerQueue())) || !glfw::IsWindowThread() ||
-      sealed_ || render_target_) {
+      sealed_ || encoder_) {
     recording_failed_ = true;
     ReportError(-1,
                 "CmdPresentImage requires a window and image from this device outside rendering on the window thread.");

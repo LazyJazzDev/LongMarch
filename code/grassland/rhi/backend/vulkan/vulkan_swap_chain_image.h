@@ -24,8 +24,12 @@ class VulkanSwapChainImageImpl final : public Object<rhi::IImage, IVulkanSwapCha
   ~VulkanSwapChainImageImpl() override;
   bool IsValid() const override;
   VkImage NativeImage() const override;
-  VkImageView AttachmentView() const override;
-  VkImageView BindingView(uint32_t base_mip = 0, uint32_t mip_count = 0) override;
+  VkImageView AttachmentView(uint32_t mip, uint32_t slice) override;
+  VkImageView BindingView(uint32_t base_mip,
+                          uint32_t mip_count,
+                          uint32_t base_layer,
+                          uint32_t layer_count,
+                          bool array) override;
   IVulkanWindow *Owner() const;
 
  private:

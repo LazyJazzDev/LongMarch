@@ -22,12 +22,20 @@ VulkanAllocatedImageImpl::~VulkanAllocatedImageImpl() {
   }
 }
 
-VkImageView VulkanAllocatedImageImpl::AttachmentView() const {
-  return views_.Attachment();
+VkImageView VulkanAllocatedImageImpl::AttachmentView(uint32_t mip, uint32_t slice) {
+  if (desc_.type == IMAGE_TYPE_2D && !mip)
+    return views_.Attachment();
+  if (!(usage_ & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+    return VK_NULL_HANDLE;
+  return views_.Binding(mip, 1, slice, 1, desc_.type != IMAGE_TYPE_2D);
 }
 
-VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip, uint32_t mip_count) {
-  return views_.Binding(base_mip, mip_count);
+VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip,
+                                                  uint32_t mip_count,
+                                                  uint32_t base_layer,
+                                                  uint32_t layer_count,
+                                                  bool array) {
+  return views_.Binding(base_mip, mip_count, base_layer, layer_count, array);
 }
 
 bool VulkanAllocatedImageImpl::IsValid() const {
@@ -35,7 +43,7 @@ bool VulkanAllocatedImageImpl::IsValid() const {
 }
 
 bool VulkanAllocatedImageImpl::SupportsStorage() const {
-  return storage_;
+  return (usage_ & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
 }
 
 VkImage VulkanAllocatedImageImpl::NativeImage() const {
@@ -76,22 +84,34 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   info.arrayLayers = volume ? 1 : desc.depth_or_layers;
   info.samples = VK_SAMPLE_COUNT_1_BIT;
   info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  constexpr VkImageUsageFlags sampled =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  info.usage = sampled;
+  if (IsDepthFormat(desc.format))
+    info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  else if (!volume && (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+    info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+    info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   if (desc.type != IMAGE_TYPE_2D) {
-    VkImageFormatProperties limits{};
-    if (vkGetPhysicalDeviceImageFormatProperties(device->NativePhysicalDevice(), info.format, info.imageType,
-                                                 info.tiling, info.usage, info.flags, &limits) != VK_SUCCESS ||
-        info.extent.width > limits.maxExtent.width || info.extent.height > limits.maxExtent.height ||
-        info.extent.depth > limits.maxExtent.depth || info.arrayLayers > limits.maxArrayLayers ||
-        info.mipLevels > limits.maxMipLevels)
-      return nullptr;
-  } else {
-    info.usage |=
-        IsDepthFormat(desc.format) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
-      info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    auto supported = [&]() {
+      VkImageFormatProperties limits{};
+      return vkGetPhysicalDeviceImageFormatProperties(device->NativePhysicalDevice(), info.format, info.imageType,
+                                                      info.tiling, info.usage, info.flags, &limits) == VK_SUCCESS &&
+             info.extent.width <= limits.maxExtent.width && info.extent.height <= limits.maxExtent.height &&
+             info.extent.depth <= limits.maxExtent.depth && info.arrayLayers <= limits.maxArrayLayers &&
+             info.mipLevels <= limits.maxMipLevels;
+    };
+    if (!supported()) {
+      // Optional usages can reduce the maximum array size or volume extent.
+      if (info.usage == sampled)
+        return nullptr;
+      info.usage = sampled;
+      if (!supported())
+        return nullptr;
+    }
   }
-  image->storage_ = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+  image->usage_ = info.usage;
   device->ConfigureSharing(info);
   VmaAllocationCreateInfo memory{};
   memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;

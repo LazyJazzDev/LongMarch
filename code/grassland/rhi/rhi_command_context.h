@@ -2,6 +2,7 @@
 #include <array>
 
 #include "grassland/rhi/rhi_acceleration_structure.h"
+#include "grassland/rhi/rhi_binding_group.h"
 #include "grassland/rhi/rhi_download_token.h"
 #include "grassland/rhi/rhi_object.h"
 #include "grassland/rhi/rhi_ray_tracing_program.h"
@@ -29,6 +30,9 @@ struct ColorAttachmentInfo {
   AttachmentLoadOp load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp store_op{ATTACHMENT_STORE_OP_STORE};
   ClearColorValue clear_value{};
+  // Render to a single 2D mip, array layer or cube face.
+  uint32_t mip_level{};
+  uint32_t slice{};
 };
 
 struct DepthStencilAttachmentInfo {
@@ -137,7 +141,9 @@ class ICommandContext : public IObject {
   // Clears color, or depth and stencil (if present), according to the image format.
   // Compute queues reject depth/stencil clears; color clears may be unavailable
   // for formats without native storage support. Main/Assist retain graphics clears.
-  virtual bool CmdClearImage(IImage *image, const ClearValue &value) = 0;
+  // The pointer overload clears mip zero, including all layers, faces or Z slices.
+  bool CmdClearImage(IImage *image, const ClearValue &value);
+  virtual bool CmdClearImage(const ImageView &view, const ClearValue &value) = 0;
   // Presents the target window's next image fixed at this call. Multiple windows
   // may be presented by one context; a preceding clear is not required.
   // Draw the latest UpdateImGui once onto a linear Rec.709 target (white = 1).

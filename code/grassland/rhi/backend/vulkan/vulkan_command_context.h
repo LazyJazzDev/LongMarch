@@ -92,7 +92,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
+  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -112,6 +112,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                   uint64_t size);
   VulkanCommandContextImpl(IVulkanQueue *queue);
   bool ValidateGroups();
+  bool BindGroups();
   bool BindGroupVersion(uint32_t index, IVulkanBindingVersion *version);
   std::vector<IVulkanBindingVersion *> groups_;
   IProgram *program_{};
@@ -122,7 +123,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   IVulkanRayTracingProgram *ray_program_{};
   const PipelineLayoutDesc *binding_layout_{};
   bool graphics_scope_seen_{};
-  IVulkanImage *render_target_{};
+  bool rendering_active_{};
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
@@ -140,7 +141,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        VkAccessFlags access,
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 0,
-                       uint32_t transfer_slice = UINT32_MAX);
+                       uint32_t upload_slice = UINT32_MAX);
 
   struct ImageState {
     VkImageLayout layout;
@@ -149,8 +150,10 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
     // Keep the last slice across intervening shader reads. On graphics queues
     // a valid slice also means this mip is already in pending_transfers_.
     uint32_t last_transfer_slice{UINT32_MAX};
+    uint32_t shader_write_scope{};
   };
 
+  uint32_t shader_scope_{};
   std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;
   // Late bindings inside a render pass require sampled textures to be in GENERAL.
   std::vector<std::pair<IVulkanImage *, uint32_t>> pending_transfers_;
@@ -170,8 +173,6 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) override;
 
  private:
-  bool PrepareRendering(const RenderingInfo &info);
-
   bool RenderingMatches(const IProgram *program) const;
 
   void InitializeCommandContext(IVulkanQueue *queue);

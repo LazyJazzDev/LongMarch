@@ -54,50 +54,59 @@ VkImageView VulkanImageViews::Attachment() const {
   return attachment_;
 }
 
-VkImageView VulkanImageViews::Binding(uint32_t base_mip, uint32_t mip_count) {
+VkImageView VulkanImageViews::Binding(uint32_t base_mip,
+                                      uint32_t mip_count,
+                                      uint32_t base_layer,
+                                      uint32_t layer_count,
+                                      bool array) {
   if (!attachment_ || !sampled_)
     return VK_NULL_HANDLE;
 #if !defined(NDEBUG)
-  if (base_mip >= mip_levels_)
+  if (base_mip >= mip_levels_ || base_layer >= layers_)
     return VK_NULL_HANDLE;
 #endif
   if (!mip_count)
     mip_count = mip_levels_ - base_mip;
+  if (!layer_count)
+    layer_count = layers_ - base_layer;
 #if !defined(NDEBUG)
-  if (mip_count > mip_levels_ - base_mip)
+  if (mip_count > mip_levels_ - base_mip || layer_count > layers_ - base_layer)
     return VK_NULL_HANDLE;
 #endif
-  if (!base_mip && mip_count == 1 && !(ImageAspect(format_) & VK_IMAGE_ASPECT_STENCIL_BIT))
-    return attachment_;
-  // These slots own only separately created views, never attachment_ or each other.
-  if (!base_mip && mip_count == mip_levels_) {
-    if (!full_view_)
-      full_view_ = CreateBindingView(base_mip, mip_count);
-    return full_view_;
+  const auto type = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : type_;
+  if (type == type_ && layer_count == layers_) {
+    if (!base_mip && mip_count == 1 && !(ImageAspect(format_) & VK_IMAGE_ASPECT_STENCIL_BIT))
+      return attachment_;
+    // These slots own only separately created views, never attachment_ or each other.
+    if (mip_count == mip_levels_ || mip_count == 1) {
+      auto &view = mip_count == mip_levels_ ? full_view_ : mip_views_[base_mip];
+      if (!view)
+        view = CreateBindingView(type, base_mip, mip_count, 0, layers_);
+      return view;
+    }
   }
-  if (mip_count == 1) {
-    auto &view = mip_views_[base_mip];
-    if (!view)
-      view = CreateBindingView(base_mip, mip_count);
-    return view;
-  }
-  const auto key = std::make_pair(base_mip, mip_count);
+  // All six faces viewed as an array are distinct from a cube with the same range.
+  const auto key = std::make_tuple(type, base_mip, mip_count, base_layer, layer_count);
   if (auto found = binding_views_.find(key); found != binding_views_.end())
     return found->second;
-  auto view = CreateBindingView(base_mip, mip_count);
+  auto view = CreateBindingView(type, base_mip, mip_count, base_layer, layer_count);
   if (view)
     binding_views_.emplace(key, view);
   return view;
 }
 
-VkImageView VulkanImageViews::CreateBindingView(uint32_t base_mip, uint32_t mip_count) {
+VkImageView VulkanImageViews::CreateBindingView(VkImageViewType type,
+                                                uint32_t base_mip,
+                                                uint32_t mip_count,
+                                                uint32_t base_layer,
+                                                uint32_t layer_count) {
   VkImageViewCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   create.image = image_;
-  create.viewType = type_;
+  create.viewType = type;
   create.format = NativeImageFormat(format_);
   create.subresourceRange = {
       VkImageAspectFlags(IsDepthFormat(format_) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), base_mip,
-      mip_count, 0, layers_};
+      mip_count, base_layer, layer_count};
   VkImageView view{};
   if (!Check(vkCreateImageView(device_, &create, nullptr, &view), "Create cached mip binding view"))
     return VK_NULL_HANDLE;

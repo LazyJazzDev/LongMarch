@@ -257,7 +257,7 @@ bool D3D12RayTracingProgramImpl::CreateLayout(::ID3D12Device *device,
     range.RangeType = m.desc.type == BINDING_SAMPLER          ? D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER
                       : m.desc.type == BINDING_UNIFORM_BUFFER ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV
                       : (m.desc.type == BINDING_RW_STRUCTURED_BUFFER || m.desc.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-                         m.desc.type == BINDING_RW_TEXTURE2D)
+                         IsStorageImageBinding(m.desc.type))
                           ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                           : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     range.NumDescriptors = m.desc.count;

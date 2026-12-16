@@ -21,7 +21,7 @@
 #include "grassland/rhi/backend/vulkan/vulkan_buffer.h"
 #include "grassland/rhi/backend/vulkan/vulkan_compute_program.h"
 #include "grassland/rhi/backend/vulkan/vulkan_download_token.h"
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
+#include "grassland/rhi/backend/vulkan/vulkan_image.h"
 #include "grassland/rhi/backend/vulkan/vulkan_program.h"
 #include "grassland/rhi/backend/vulkan/vulkan_queue.h"
 #include "grassland/rhi/backend/vulkan/vulkan_ray_tracing_program.h"
@@ -88,8 +88,9 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
                                                VkAccessFlags access,
                                                uint32_t first_mip,
                                                uint32_t mip_count,
-                                               uint32_t transfer_slice) {
-  const auto default_access = image->DefaultLayout() == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                                               uint32_t upload_slice) {
+  const auto default_layout = image->DefaultLayout();
+  const auto default_access = default_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
                                   ? VkAccessFlags{0}
                                   : VkAccessFlags{VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
   const auto &desc = rhi::QueryInterfacePtr<IImage>(image)->GetDesc();
@@ -104,20 +105,36 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
     mip_count = levels - first_mip;
   auto &states =
       image_states_
-          .try_emplace(image, levels,
-                       ImageState{image->DefaultLayout(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, default_access})
+          .try_emplace(image, levels, ImageState{default_layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, default_access})
           .first->second;
+  // Ordinary 2D uploads restore GENERAL immediately. Clears and readbacks
+  // can leave even a single 2D mip in a transfer layout until its next use.
+  const bool upload = upload_slice != UINT32_MAX;
+  const bool deferred =
+      upload ? desc.type != IMAGE_TYPE_2D
+             : default_layout == VK_IMAGE_LAYOUT_GENERAL &&
+                   (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   std::vector<VkImageMemoryBarrier> barriers;
   VkPipelineStageFlags source_stages = 0;
   for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
     auto &current = states[mip];
-    if (transfer_slice != UINT32_MAX && desc.type != IMAGE_TYPE_2D) {
+    // The layout is shared by all layers. A later SRV in the same dispatch
+    // must not discard a write to a different layer of this mip.
+    if ((access & VK_ACCESS_SHADER_READ_BIT) && (current.access & VK_ACCESS_SHADER_WRITE_BIT) &&
+        current.shader_write_scope == shader_scope_ && current.stages == stages)
+      continue;
+    if (access & VK_ACCESS_SHADER_WRITE_BIT)
+      current.shader_write_scope = shader_scope_;
+    // Different slices of one mip can be simultaneous color attachments.
+    if (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && current.layout == layout)
+      continue;
+    if (deferred) {
       if (!compute_queue_ && current.last_transfer_slice == UINT32_MAX)
         pending_transfers_.emplace_back(image, mip);
       // A strictly increasing run of full XY uploads cannot overlap.
-      const bool disjoint = layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && current.layout == layout &&
-                            transfer_slice > current.last_transfer_slice;
-      current.last_transfer_slice = transfer_slice;
+      const bool disjoint = upload && current.layout == layout && upload_slice > current.last_transfer_slice;
+      // A clear can cover many layers or all Z slices, terminating the run.
+      current.last_transfer_slice = upload ? upload_slice : desc.depth_or_layers - 1;
       if (disjoint)
         continue;
     }
@@ -166,38 +183,35 @@ bool VulkanCommandContextImpl::RequireGraphicsQueue() {
   return false;
 }
 
-bool VulkanCommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue &value) {
-  if (image && image->GetDesc().type != IMAGE_TYPE_2D) {
+bool VulkanCommandContextImpl::CmdClearImage(const ImageView &requested, const ClearValue &value) {
+  auto view = requested;
+  if (!NormalizeClearView(view)) {
     recording_failed_ = true;
     return false;
   }
-  const auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
+  const auto native = rhi::QueryInterfacePtr<IVulkanImage>(view.image).Get();
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (rendering_active_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before transfer, clear, present or submission.");
     return false;
   }
-  if (!native || !image->IsValid() || (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))) {
+  if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) {
     recording_failed_ = true;
     ReportError(-1, "CmdClearImage requires a valid image from this device.");
     return false;
   }
 #endif
-  if (!RetainResource(native))
+  const auto format = view.image->GetDesc().format;
+  if ((IsDepthFormat(format) && !RequireGraphicsQueue()) || !RetainResource(native))
     return false;
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT))
-    return false;
-  const auto format = image->GetDesc().format;
-  if (IsDepthFormat(format) && !RequireGraphicsQueue())
+                       VK_ACCESS_TRANSFER_WRITE_BIT, view.base_mip, view.mip_count))
     return false;
   const auto clear = NativeClearValue(format, value);
-  VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  const VkImageSubresourceRange range{native->Aspect(), view.base_mip, view.mip_count, view.base_layer,
+                                      view.layer_count};
   if (IsDepthFormat(format)) {
-    range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (HasStencil(format))
-      range.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     vkCmdClearDepthStencilImage(command_, native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 &clear.depthStencil, 1, &range);
   } else
@@ -211,7 +225,7 @@ bool VulkanCommandContextImpl::CmdPresent(rhi::IWindow *window) {
     return false;
   const auto target = rhi::QueryInterfacePtr<IVulkanWindow>(window).Get();
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (rendering_active_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before transfer, clear, present or submission.");
     return false;
@@ -249,7 +263,7 @@ bool VulkanCommandContextImpl::CmdPresent(rhi::IWindow *window) {
 
 bool VulkanCommandContextImpl::EndRecording() {
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (rendering_active_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before transfer, clear, present or submission.");
     return false;
@@ -417,7 +431,7 @@ SubmissionStatus VulkanCommandContextImpl::PollCompletion(Event signal, uint64_t
 bool VulkanCommandContextImpl::CmdUploadBuffer(IBuffer *buffer, uint64_t offset, const void *data, uint64_t size) {
   auto native = rhi::QueryInterfacePtr<IVulkanBuffer>(buffer).Get();
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (rendering_active_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before transfer, clear, present or submission.");
     return false;
@@ -461,7 +475,7 @@ bool VulkanCommandContextImpl::CmdCopyBuffer(IBuffer *source,
   auto src = rhi::QueryInterfacePtr<IVulkanBuffer>(source).Get();
   auto dst = rhi::QueryInterfacePtr<IVulkanBuffer>(destination).Get();
 #if !defined(NDEBUG)
-  if (render_target_) {
+  if (rendering_active_) {
     recording_failed_ = true;
     ReportError(-1, "End rendering before transfer, clear, present or submission.");
     return false;
@@ -502,7 +516,7 @@ bool VulkanCommandContextImpl::CopyBuffer(IVulkanBuffer *src,
 bool VulkanCommandContextImpl::CmdGenerateMipmaps(IImage *image, uint32_t base_mip, uint32_t mip_count) {
   auto native = rhi::QueryInterfacePtr<IVulkanImage>(image);
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !native || !image->IsValid() || native->DeviceIdentity() != device_) {
+  if (sealed_ || rendering_active_ || !native || !image->IsValid() || native->DeviceIdentity() != device_) {
     recording_failed_ = true;
     return false;
   }
@@ -523,7 +537,7 @@ bool VulkanCommandContextImpl::CmdGenerateMipmaps(IImage *image, uint32_t base_m
 bool VulkanCommandContextImpl::CmdBindComputeProgram(IComputeProgram *program) {
   auto native = rhi::QueryInterfacePtr<IVulkanComputeProgram>(program).Get();
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !native || native->Owner() != device_) {
+  if (sealed_ || rendering_active_ || !native || native->Owner() != device_) {
     recording_failed_ = true;
     return false;
   }
@@ -542,7 +556,7 @@ bool VulkanCommandContextImpl::CmdBindComputeProgram(IComputeProgram *program) {
 
 bool VulkanCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !compute_active_ || ray_program_) {
+  if (sealed_ || rendering_active_ || !compute_active_ || ray_program_) {
     recording_failed_ = true;
     return false;
   }
@@ -556,11 +570,8 @@ bool VulkanCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
 #endif
   if (recording_failed_)
     return false;
-  if (!ValidateGroups())
+  if (!ValidateGroups() || !BindGroups())
     return false;
-  for (uint32_t i = 0; i < groups_.size(); ++i)
-    if (groups_[i] && !BindGroupVersion(i, groups_[i]))
-      return false;
   vkCmdDispatch(command_, x, y, z);
   return true;
 }
@@ -592,113 +603,119 @@ bool VulkanCommandContextImpl::CmdBindProgram(IProgram *program) {
 bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   if (!RequireGraphicsQueue())
     return false;
-  if (sealed_ || render_target_ || !PrepareRendering(info)) {
+  VkExtent2D extent{};
+  if (sealed_ || rendering_active_ || !ValidateRendering(info, extent.width, extent.height)) {
     recording_failed_ = true;
     return false;
   }
-  for (uint32_t i = 0; i < groups_.size(); ++i)
-    if (program_ && groups_[i] && !BindGroupVersion(i, groups_[i]))
+  if (program_ && !BindGroups())
+    return false;
+
+  auto attachment = [&](IImage *image, VkImageView &view, uint32_t mip = 0, uint32_t slice = 0) -> IVulkanImage * {
+    auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
+    if (native && native->DeviceIdentity() == device_ && native->SupportsQueue(OwnerQueue()) &&
+        RetainResource(native)) {
+      view = native->AttachmentView(mip, slice);
+      if (view)
+        return native;
+    }
+    recording_failed_ = true;
+    return nullptr;
+  };
+  constexpr VkAttachmentLoadOp loads[] = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                          VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+  constexpr VkAttachmentStoreOp stores[] = {VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_STORE_OP_DONT_CARE};
+  const auto count = info.color_attachments.size();
+  std::array<VkRenderingAttachmentInfo, 8> colors{};
+  for (size_t i = 0; i < count; ++i) {
+    const auto &source = info.color_attachments[i];
+    auto &color = colors[i];
+    auto image = attachment(source.color_attachment, color.imageView, source.mip_level, source.slice);
+    if (!image || !TransitionImage(
+                      image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, source.mip_level, 1))
       return false;
-  // A group may first be bound after rendering starts, too late to change layouts.
+    color.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = loads[source.load_op];
+    color.storeOp = stores[source.store_op];
+    if (source.load_op == ATTACHMENT_LOAD_OP_CLEAR)
+      color.clearValue = NativeClearValue(source.color_attachment->GetDesc().format, ClearValue{source.clear_value});
+  }
+  const auto &ds = info.depth_stencil;
+  const auto depth_format = ds.image ? ds.image->GetDesc().format : IMAGE_FORMAT_UNKNOWN;
+  VkRenderingAttachmentInfo depth_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
+      stencil_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  if (ds.image) {
+    auto depth = attachment(ds.image, depth_info.imageView);
+    if (!depth ||
+        !TransitionImage(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+      return false;
+    depth_info.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth_info.loadOp = loads[ds.depth_load_op];
+    depth_info.storeOp = stores[ds.depth_store_op];
+    depth_info.clearValue = NativeClearValue(depth_format, ClearValue{ds.clear_value});
+    stencil_info = depth_info;
+    stencil_info.loadOp = loads[ds.stencil_load_op];
+    stencil_info.storeOp = stores[ds.stencil_store_op];
+  }
+  // Late bindings need GENERAL, but attachments have already transitioned directly from their previous layout.
   for (const auto &[image, mip] : pending_transfers_) {
     auto &state = image_states_.at(image)[mip];
     state.last_transfer_slice = UINT32_MAX;
-    if (state.layout != VK_IMAGE_LAYOUT_GENERAL &&
+    if ((state.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
+         state.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
         !TransitionImage(image, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_READ_BIT,
                          mip, 1))
       return false;
   }
   pending_transfers_.clear();
-  std::vector<IVulkanImage *> images;
-  std::vector<ImageFormat> formats;
-  for (const auto &color : rendering_.color_attachments) {
-    auto image = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment).Get();
-    if (!TransitionImage(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT))
-      return false;
-    images.push_back(image);
-    formats.push_back(color.color_attachment->GetDesc().format);
-  }
-  auto depth = rhi::QueryInterfacePtr<IVulkanImage>(rendering_.depth_stencil.image).Get();
-  if (depth) {
-    if (!TransitionImage(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
-      return false;
-    images.push_back(depth);
-  }
-  const auto depth_format = depth ? rendering_.depth_stencil.image->GetDesc().format : IMAGE_FORMAT_UNKNOWN;
-  auto pass = device_->Procedures().CmdBeginRendering
-                  ? VK_NULL_HANDLE
-                  : device_->RenderTargets().RenderPass(formats, depth_format, &rendering_);
-  if (!device_->Procedures().CmdBeginRendering && !pass) {
-    recording_failed_ = true;
-    return false;
-  }
-  const auto desc = (rendering_.color_attachments.empty() ? rendering_.depth_stencil.image
-                                                          : rendering_.color_attachments.front().color_attachment)
-                        ->GetDesc();
-  auto lease = device_->RenderTargets().Acquire(images, pass, {desc.width, desc.height});
-  if (!lease || !RetainResource(lease.Get())) {
-    recording_failed_ = true;
-    return false;
-  }
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
   barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &barrier,
                        0, nullptr, 0, nullptr);
-  constexpr VkAttachmentLoadOp loads[] = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR,
-                                          VK_ATTACHMENT_LOAD_OP_DONT_CARE};
-  constexpr VkAttachmentStoreOp stores[] = {VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_STORE_OP_DONT_CARE};
-  std::array<VkClearValue, 9> clear{};
-  std::array<VkRenderingAttachmentInfo, 8> colors{};
-  for (size_t i = 0; i < formats.size(); ++i) {
-    const auto &source = rendering_.color_attachments[i];
-    if (source.load_op == ATTACHMENT_LOAD_OP_CLEAR)
-      clear[i] = NativeClearValue(formats[i], ClearValue{source.clear_value});
-    colors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    colors[i].imageView = lease->VulkanImageViews()[i];
-    colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    colors[i].loadOp = loads[source.load_op];
-    colors[i].storeOp = stores[source.store_op];
-    colors[i].clearValue = clear[i];
-  }
-  const auto &ds = rendering_.depth_stencil;
-  VkRenderingAttachmentInfo depth_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
-      stencil_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-  if (depth) {
-    clear[formats.size()] = NativeClearValue(depth_format, ClearValue{ds.clear_value});
-    depth_info.imageView = lease->VulkanImageViews().back();
-    depth_info.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    depth_info.loadOp = loads[ds.depth_load_op];
-    depth_info.storeOp = stores[ds.depth_store_op];
-    depth_info.clearValue = clear[formats.size()];
-    stencil_info = depth_info;
-    stencil_info.loadOp = loads[ds.stencil_load_op];
-    stencil_info.storeOp = stores[ds.stencil_store_op];
-  }
   if (auto begin_rendering = device_->Procedures().CmdBeginRendering) {
     VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    rendering.renderArea.extent = {desc.width, desc.height};
+    rendering.renderArea.extent = extent;
     rendering.layerCount = 1;
-    rendering.colorAttachmentCount = uint32_t(formats.size());
+    rendering.colorAttachmentCount = uint32_t(count);
     rendering.pColorAttachments = colors.data();
-    rendering.pDepthAttachment = depth ? &depth_info : nullptr;
+    rendering.pDepthAttachment = ds.image ? &depth_info : nullptr;
     rendering.pStencilAttachment = HasStencil(depth_format) ? &stencil_info : nullptr;
     begin_rendering(command_, &rendering);
   } else {
+    std::vector<ImageFormat> formats;
+    formats.reserve(count);
+    VulkanRenderTargetPool::Views views{};
+    std::array<VkClearValue, 9> clear{};
+    for (size_t i = 0; i < count; ++i) {
+      formats.push_back(info.color_attachments[i].color_attachment->GetDesc().format);
+      views[i] = colors[i].imageView;
+      clear[i] = colors[i].clearValue;
+    }
+    views[count] = depth_info.imageView;
+    clear[count] = depth_info.clearValue;
+    auto &pool = device_->RenderTargets();
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    begin.renderPass = pass;
-    begin.framebuffer = lease->Framebuffer();
-    begin.renderArea.extent = {desc.width, desc.height};
-    begin.clearValueCount = uint32_t(images.size());
+    begin.renderPass = pool.RenderPass(formats, depth_format, &info);
+    if (begin.renderPass)
+      begin.framebuffer = pool.Framebuffer(begin.renderPass, extent, views, info);
+    if (!begin.framebuffer) {
+      recording_failed_ = true;
+      return false;
+    }
+    begin.renderArea.extent = extent;
+    begin.clearValueCount = uint32_t(count + (ds.image != nullptr));
     begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command_, &begin, VK_SUBPASS_CONTENTS_INLINE);
   }
   graphics_scope_seen_ = true;
-  render_target_ = images.front();
+  rendering_ = info;
+  rendering_active_ = true;
   return true;
 }
 
@@ -800,7 +817,7 @@ bool VulkanCommandContextImpl::CmdDraw(uint32_t vertex_count,
   if (!RequireGraphicsQueue())
     return false;
 #if !defined(NDEBUG)
-  if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_) {
+  if (sealed_ || !program_ || !rendering_active_ || !viewport_set_ || !scissor_set_) {
     recording_failed_ = true;
     return false;
   }
@@ -826,7 +843,7 @@ bool VulkanCommandContextImpl::CmdDrawIndexed(uint32_t index_count,
   if (!RequireGraphicsQueue())
     return false;
 #if !defined(NDEBUG)
-  if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_ || !index_bound_) {
+  if (sealed_ || !program_ || !rendering_active_ || !viewport_set_ || !scissor_set_ || !index_bound_) {
     recording_failed_ = true;
     return false;
   }
@@ -848,7 +865,7 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
   if (!RequireGraphicsQueue())
     return false;
 #if !defined(NDEBUG)
-  if (sealed_ || !render_target_) {
+  if (sealed_ || !rendering_active_) {
     recording_failed_ = true;
     return false;
   }
@@ -864,8 +881,8 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
   // its dependency; the next rendering scope already has a global dependency.
   for (auto &[buffer, state] : buffer_states_)
     state = {VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
-  render_target_ = nullptr;
-  for (auto color : rendering_.color_attachments) {
+  rendering_active_ = false;
+  for (const auto &color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment).Get();
     // Make completed color writes available for sampling without imposing a
     // generic memory-write dependency between every post-processing pass.
@@ -874,7 +891,7 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
     const VkAccessFlags access = layout == VK_IMAGE_LAYOUT_GENERAL
                                      ? VK_ACCESS_SHADER_READ_BIT
                                      : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    if (!TransitionImage(image, layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access))
+    if (!TransitionImage(image, layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, access, color.mip_level, 1))
       return false;
   }
   rendering_ = {};
@@ -884,7 +901,7 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
 bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
                                                 VkPipelineStageFlags stages,
                                                 VkAccessFlags access) {
-  if (render_target_) {
+  if (rendering_active_) {
 #if defined(LONGMARCH_CUDA_RUNTIME)
     if (QueryInterfacePtr<ICUDABuffer>(buffer))
       buffer_states_.try_emplace(buffer, BufferState{stages, access});
@@ -943,7 +960,7 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image,
   const auto pixel_size = ImageFormatSize(level.format);
   const uint64_t packed = uint64_t(level.width) * pixel_size;
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !native || !image->IsValid() ||
+  if (sealed_ || rendering_active_ || !native || !image->IsValid() ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
       IsDepthFormat(level.format) || row_pitch < packed || (level.height - 1) > (SIZE_MAX - packed) / row_pitch) {
     recording_failed_ = true;
@@ -997,6 +1014,14 @@ bool VulkanCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group
   return BindGroupVersion(index, version);
 }
 
+bool VulkanCommandContextImpl::BindGroups() {
+  ++shader_scope_;
+  for (uint32_t i = 0; i < groups_.size(); ++i)
+    if (groups_[i] && !BindGroupVersion(i, groups_[i]))
+      return false;
+  return true;
+}
+
 bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVersion *native) {
   const VkPipelineStageFlags stages = ray_program_      ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
                                       : compute_active_ ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
@@ -1004,11 +1029,11 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
   for (size_t binding_index = 0; binding_index < native->GetLayout().bindings.size(); ++binding_index) {
     const auto &b = native->GetLayout().bindings[binding_index];
     const bool image_binding = b.type > BINDING_RW_BYTE_ADDRESS_BUFFER && IsImageBinding(b.type);
-    const VkAccessFlags access =
-        VK_ACCESS_SHADER_READ_BIT | ((b.type == BINDING_RW_STRUCTURED_BUFFER ||
-                                      b.type == BINDING_RW_BYTE_ADDRESS_BUFFER || b.type == BINDING_RW_TEXTURE2D)
-                                         ? VK_ACCESS_SHADER_WRITE_BIT
-                                         : 0);
+    const VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT |
+                                 ((b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
+                                   (image_binding && IsStorageImageBinding(b.type)))
+                                      ? VK_ACCESS_SHADER_WRITE_BIT
+                                      : 0);
     for (uint32_t i = 0; i < b.count; ++i) {
       if (b.type == BINDING_ACCELERATION_STRUCTURE) {
         auto top = rhi::QueryInterfacePtr<IVulkanTopLevelAccelerationStructure>(
@@ -1026,7 +1051,7 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
       } else if (image_binding) {
         auto image = rhi::QueryInterfacePtr<IVulkanImage>(native->GetReferences()[binding_index][i].Get()).Get();
         const auto &view = native->GetImageView(binding_index, i);
-        if (render_target_) {
+        if (rendering_active_) {
           if (image->DefaultLayout() != VK_IMAGE_LAYOUT_GENERAL) {
             recording_failed_ = true;
             return false;
@@ -1077,13 +1102,13 @@ bool VulkanCommandContextImpl::ValidateGroups() {
             recording_failed_ = true;
             return false;
           }
-        }
-        for (const auto &reference : groups_[i]->GetReferences()[binding_index])
           for (const auto &color : rendering_.color_attachments)
-            if (color.color_attachment == reference.Get()) {
+            if (color.color_attachment == view.image && color.mip_level >= view.base_mip &&
+                color.mip_level < view.base_mip + view.mip_count) {
               recording_failed_ = true;
               return false;
             }
+        }
       }
 #endif
     }
@@ -1093,7 +1118,7 @@ bool VulkanCommandContextImpl::ValidateGroups() {
 
 bool VulkanCommandContextImpl::CmdBindRayTracingProgram(IRayTracingProgram *program) {
   auto native = rhi::QueryInterfacePtr<IVulkanRayTracingProgram>(program).Get();
-  if (sealed_ || render_target_ || !native || native->Owner() != device_) {
+  if (sealed_ || rendering_active_ || !native || native->Owner() != device_) {
     recording_failed_ = true;
     return false;
   }
@@ -1113,7 +1138,7 @@ bool VulkanCommandContextImpl::CmdDispatchRays(uint32_t width,
                                                uint32_t height,
                                                uint32_t depth,
                                                IShaderBindingTable *sbt) {
-  if (sealed_ || render_target_ || !ray_program_ || !width || !height || !depth) {
+  if (sealed_ || rendering_active_ || !ray_program_ || !width || !height || !depth) {
     recording_failed_ = true;
     return false;
   }
@@ -1127,13 +1152,8 @@ bool VulkanCommandContextImpl::CmdDispatchRays(uint32_t width,
     recording_failed_ = true;
     return false;
   }
-  if (!ValidateGroups())
+  if (!ValidateGroups() || !BindGroups())
     return false;
-  for (uint32_t i = 0; i < groups_.size(); ++i)
-    if (groups_[i]) {
-      if (!BindGroupVersion(i, groups_[i]))
-        return false;
-    }
   const IBackendShaderBindingTable *table = ray_program_->DefaultShaderBindingTable();
   if (sbt) {
     auto custom = rhi::QueryInterfacePtr<IBackendShaderBindingTable>(sbt).Get();
@@ -1158,7 +1178,7 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadBuffer(IBuffer *buffer, uin
   auto native = rhi::QueryInterfacePtr<IVulkanBuffer>(buffer).Get();
 #if !defined(NDEBUG)
   assert(!native || native->Owner() == device_);
-  if (sealed_ || render_target_ || !native) {
+  if (sealed_ || rendering_active_ || !native) {
     recording_failed_ = true;
     return nullptr;
   }
@@ -1178,7 +1198,7 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadBuffer(IBuffer *buffer, uin
 IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const ImageDownloadRegion &region) {
   auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
 #if !defined(NDEBUG)
-  if (sealed_ || render_target_ || !native ||
+  if (sealed_ || rendering_active_ || !native ||
       (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))) {
     recording_failed_ = true;
     return nullptr;
@@ -1218,7 +1238,7 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
     return nullptr;
   }
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1, region.slice))
+                       VK_ACCESS_TRANSFER_READ_BIT, region.mip_level, 1))
     return nullptr;
   const bool volume = desc.type == IMAGE_TYPE_3D;
   copy.imageSubresource = {static_cast<VkImageAspectFlags>(IsDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
@@ -1289,51 +1309,6 @@ bool VulkanCommandContextImpl::CmdPresentImage(IWindow *window, IImage *frame_im
     return false;
   }
   return CmdPresent(window);
-}
-
-bool VulkanCommandContextImpl::PrepareRendering(const RenderingInfo &info) {
-  auto next = info;
-  if (next.color_attachments.size() > 8 || (next.color_attachments.empty() && !next.depth_stencil.image)) {
-    recording_failed_ = true;
-    return false;
-  }
-  std::array<IImage *, 9> images;
-  size_t count = 0;
-  uint32_t width = 0, height = 0;
-  auto validate = [&](IImage *image, bool depth, AttachmentLoadOp load, AttachmentStoreOp store) {
-    auto native = rhi::QueryInterfacePtr<IVulkanImage>(image);
-    if (!native || !image->IsValid() || native->DeviceIdentity() != DeviceIdentity() ||
-        !native->SupportsQueue(OwnerQueue()) || load < ATTACHMENT_LOAD_OP_LOAD || load > ATTACHMENT_LOAD_OP_DISCARD ||
-        store < ATTACHMENT_STORE_OP_STORE || store > ATTACHMENT_STORE_OP_DISCARD)
-      return false;
-    const auto &desc = image->GetDesc();
-    if (desc.type != IMAGE_TYPE_2D || IsDepthFormat(desc.format) != depth ||
-        (count && (width != desc.width || height != desc.height)))
-      return false;
-    for (size_t i = 0; i < count; ++i)
-      if (images[i] == image)
-        return false;
-    width = desc.width;
-    height = desc.height;
-    images[count++] = image;
-    return RetainResource(image);
-  };
-  for (auto color : next.color_attachments)
-    if (!validate(color.color_attachment, false, color.load_op, color.store_op)) {
-      recording_failed_ = true;
-      return false;
-    }
-  const auto &ds = next.depth_stencil;
-  if (ds.image &&
-      (!validate(ds.image, true, ds.depth_load_op, ds.depth_store_op) || ds.stencil_load_op < ATTACHMENT_LOAD_OP_LOAD ||
-       ds.stencil_load_op > ATTACHMENT_LOAD_OP_DISCARD || ds.stencil_store_op < ATTACHMENT_STORE_OP_STORE ||
-       ds.stencil_store_op > ATTACHMENT_STORE_OP_DISCARD ||
-       !(ds.clear_value.depth >= 0 && ds.clear_value.depth <= 1))) {
-    recording_failed_ = true;
-    return false;
-  }
-  rendering_ = std::move(next);
-  return true;
 }
 
 bool VulkanCommandContextImpl::RenderingMatches(const IProgram *program) const {

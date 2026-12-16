@@ -39,10 +39,9 @@ IImage *MetalAllocatedImageImpl::Create(IMetalDevice *device, const ImageDesc &r
   }
   descriptor->setMipmapLevelCount(desc.mip_levels);
   descriptor->setStorageMode(MTL::StorageModePrivate);
+  // Standalone clears also use render passes, including for 3D textures.
   auto usage = MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead;
-  if (desc.type != IMAGE_TYPE_2D)
-    usage = MTL::TextureUsageShaderRead;
-  else if (feature.storage)
+  if (feature.storage)
     usage |= MTL::TextureUsageShaderWrite;
   descriptor->setUsage(usage);
   auto texture = NS::TransferPtr(device->NativeDevice()->newTexture(descriptor));

@@ -175,41 +175,41 @@ bool D3D12BindingVersionImpl::WriteDescriptors(size_t binding_index,
   for (const auto &view : images)
     if (rhi::QueryInterfacePtr<ID3D12SwapChainImage>(view.image))
       return false;
+  const bool storage = IsStorageImageBinding(binding.type);
   auto native = device_->NativeDevice();
   for (size_t i = 0; i < images.size(); ++i) {
     const auto &view = images[i];
     auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
     const auto &image_desc = view.image->GetDesc();
     auto target = resources_->CPU(offsets_[binding_index] + first_element + uint32_t(i));
-    if (binding.type != BINDING_RW_TEXTURE2D) {
+    if (!storage) {
       D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
       desc.Format =
           image_desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_FLOAT : NativeImageFormat(image_desc.format);
       desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      switch (image_desc.type) {
-        case IMAGE_TYPE_2D:
+      switch (binding.type) {
+        case BINDING_TEXTURE2D:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
           desc.Texture2D = {view.base_mip, view.mip_count};
           break;
-        case IMAGE_TYPE_CUBE:
+        case BINDING_TEXTURECUBE:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
           desc.TextureCube = {view.base_mip, view.mip_count};
           break;
-        case IMAGE_TYPE_2D_ARRAY:
+        case BINDING_TEXTURE2DARRAY:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-          desc.Texture2DArray = {view.base_mip, view.mip_count, 0, image_desc.depth_or_layers};
+          desc.Texture2DArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
           break;
-        case IMAGE_TYPE_3D:
+        case BINDING_TEXTURE3D:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
           desc.Texture3D = {view.base_mip, view.mip_count};
           break;
+        default:
+          return false;
       }
       native->CreateShaderResourceView(image->NativeImage(), &desc, target);
     } else {
-      D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
-      desc.Format = NativeImageFormat(image_desc.format);
-      desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-      desc.Texture2D.MipSlice = view.base_mip;
+      const auto desc = StorageImageView(image_desc, view);
       native->CreateUnorderedAccessView(image->NativeImage(), nullptr, &desc, target);
     }
     initialized_[binding_index][first_element + i] = true;
@@ -454,8 +454,9 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
   auto values = images;
   if (!NormalizeImageViews(values, desc->type))
     return false;
+  const bool storage = IsStorageImageBinding(desc->type);
 #if defined(NDEBUG)
-  if (desc->type == BINDING_RW_TEXTURE2D)
+  if (storage)
 #endif
     for (const auto &view : values) {
       auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
@@ -463,7 +464,7 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
       if (!image || image->DeviceIdentity() != device_)
         return false;
 #endif
-      if (desc->type == BINDING_RW_TEXTURE2D && !image->SupportsStorage())
+      if (storage && !image->SupportsStorage())
         return false;
     }
   auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();

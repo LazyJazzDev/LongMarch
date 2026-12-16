@@ -1,7 +1,7 @@
 #include "grassland/rhi/backend/metal/metal_program_base.h"
 
+#include <algorithm>
 #include <cstring>
-#include <set>
 #ifndef LONGMARCH_OFFLINE_SHADERS
 #include <spirv_msl.hpp>
 #endif
@@ -20,14 +20,15 @@ static bool CompileMetal(const IShader *shader,
                          std::string &entry,
                          std::array<uint32_t, 3> *threads,
                          bool tier1) {
+  const auto &settings = GetShaderCacheSettings();
   const std::string key =
       "msl-" +
       ShaderCacheKey({"rhi-msl-v6", LONGMARCH_SHADER_CACHE_ABI, shader->GetPreprocessedCode(), shader->GetEntry(),
                       std::to_string(shader->GetStage()), ShaderMacroHeader(layout, BACKEND_API_VULKAN, attributes),
                       ShaderBindingLayoutKey(layout),
-                      GetShaderCacheSettings().ios ? "ios-simdgroup" : (tier1 ? "macos-tier1" : "macos")});
+                      settings.ios ? "ios-simdgroup" : (tier1 ? "macos-tier1" : "macos")});
   std::vector<uint8_t> cached;
-  if (GetShaderCacheSettings().read_only && ReadShaderCache(key, cached)) {
+  if (settings.read_only && ReadShaderCache(key, cached)) {
     auto split = std::find(cached.begin(), cached.end(), uint8_t{0});
     if (split != cached.end() && (!threads || ReadShaderThreadGroup(key, *threads))) {
       entry.assign(cached.begin(), split);
@@ -35,7 +36,7 @@ static bool CompileMetal(const IShader *shader,
       return true;
     }
   }
-  if (!GetShaderCacheSettings().directory.empty() && GetShaderCacheSettings().read_only)
+  if (!settings.directory.empty() && settings.read_only)
     return false;
 #ifdef LONGMARCH_OFFLINE_SHADERS
   ReportError(-1, "Offline Metal compilation requires a prepared bundle");
@@ -56,7 +57,7 @@ static bool CompileMetal(const IShader *shader,
     auto options = compiler.get_msl_options();
     options.set_msl_version(3, 0);
     options.ios_support_base_vertex_instance = true;
-    if (GetShaderCacheSettings().ios) {
+    if (settings.ios) {
       options.platform = spirv_cross::CompilerMSL::Options::iOS;
       options.ios_use_simdgroup_functions = true;
     }
@@ -66,7 +67,7 @@ static bool CompileMetal(const IShader *shader,
     options.pad_argument_buffer_resources = true;
     compiler.set_msl_options(options);
 
-    std::set<uint32_t> writable_texture_slots;
+    uint32_t writable_texture_slots = 0;
     for (uint32_t g = 0; g < layout.groups.size(); ++g) {
       auto group_layout = layout.groups[g];
       std::sort(group_layout.bindings.begin(), group_layout.bindings.end(),
@@ -79,14 +80,17 @@ static bool CompileMetal(const IShader *shader,
         binding.binding = b.binding;
         binding.count = b.count;
         binding.msl_buffer = binding.msl_texture = binding.msl_sampler = index;
-        // Tier 1 emits storage images as discrete textures. The argument-ID
-        // mapping also determines these slots; reject collisions across groups.
-        if (tier1 && b.type == BINDING_RW_TEXTURE2D) {
-          for (uint32_t element = 0; element < b.count; ++element)
-            if (index + element >= 31 || !writable_texture_slots.insert(index + element).second) {
-              ReportError(-1, "Metal Tier 1 storage texture slots overlap or exceed the native limit");
+        // SPIRV-Cross keeps storage images in each argument buffer on macOS (both tiers).
+        // Our iOS Tier 1 target uses a single table of discrete texture slots across groups.
+        if (settings.ios && IsStorageImageBinding(b.type)) {
+          for (uint32_t element = 0; element < b.count; ++element) {
+            const uint32_t slot = index + element;
+            if (slot >= 31 || (writable_texture_slots & (1u << slot))) {
+              ReportError(-1, "Metal iOS storage texture slots overlap or exceed the native limit");
               return false;
             }
+            writable_texture_slots |= 1u << slot;
+          }
         }
         // Unused AS slots pad as 64-bit buffer handles; active AS types come from SPIR-V.
         binding.basetype = b.type == BINDING_ACCELERATION_STRUCTURE ? spirv_cross::SPIRType::Void

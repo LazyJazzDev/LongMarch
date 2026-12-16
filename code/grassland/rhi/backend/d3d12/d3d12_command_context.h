@@ -96,7 +96,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
+  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -115,8 +115,14 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  bool ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value);
+  D3D12_CPU_DESCRIPTOR_HANDLE ColorView(ID3D12Image *image, const ImageDesc &desc, const ImageView &view, UINT slot);
+  bool ClearColor(ID3D12Image *image,
+                  const ImageView &view,
+                  const ClearColorValue &value,
+                  D3D12_CPU_DESCRIPTOR_HANDLE target = {});
   bool PrepareGroups();
+  bool GrowDescriptorPage(size_t kind, uint64_t total);
+  void BindDescriptorHeaps();
 
   struct BoundGroup {
     ID3D12BindingVersion *version{};
@@ -126,6 +132,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<BoundGroup> groups_;
+  ObjectPtr<D3D12DescriptorPool::Lease> color_views_;
+  ObjectPtr<D3D12DescriptorPool::Lease> clear_views_;
   std::array<D3D12TransientDescriptorPool::Lease *, 2> descriptor_pages_{};
   std::array<uint32_t, 2> descriptor_used_{};
   bool tables_dirty_{};
@@ -142,19 +150,24 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
+  bool PrepareImageInitialization();
   bool TransitionResource(ID3D12Resource *resource,
                           D3D12_RESOURCE_STATES state,
                           D3D12_RESOURCE_STATES default_state,
                           uint32_t first_mip = 0,
                           uint32_t mip_count = 0,
                           uint32_t first_layer = 0,
-                          uint32_t layer_count = 0);
+                          uint32_t layer_count = 0,
+                          ID3D12Image *image = nullptr);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
     D3D12_RESOURCE_STATES default_state;
     // A partial transition may leave different states across layers of the same mip.
     uint32_t split_mips{};
+    // Mips uniform within the last multi-layer subrange, even if split elsewhere.
+    uint32_t range_mips{};
+    uint16_t range_first{}, range_count{};
   };
 
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
@@ -162,6 +175,9 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   ID3D12Device *device_;
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
+  std::vector<ID3D12Image *> pending_images_;
+  ComPtr<ID3D12CommandAllocator> init_allocator_;
+  ComPtr<ID3D12GraphicsCommandList> init_list_;
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
   bool reusable_{};
@@ -173,8 +189,6 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) override;
 
  private:
-  bool PrepareRendering(const RenderingInfo &info);
-
   bool RenderingMatches(const IProgram *program) const;
 
   void InitializeCommandContext(ID3D12Queue *queue);

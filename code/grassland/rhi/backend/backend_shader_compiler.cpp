@@ -70,6 +70,8 @@ char ShaderRegisterPrefix(BindingType type) {
     case BINDING_RW_STRUCTURED_BUFFER:
     case BINDING_RW_BYTE_ADDRESS_BUFFER:
     case BINDING_RW_TEXTURE2D:
+    case BINDING_RW_TEXTURE2DARRAY:
+    case BINDING_RW_TEXTURE3D:
       return 'u';
     default:
       return 't';
@@ -372,6 +374,8 @@ std::string ShaderMacroHeader(const PipelineLayoutDesc &layout,
       {BINDING_TEXTURE3D, "TEXTURE3D", "Texture3D<T>", true},
       {BINDING_TEXTURE2D, "TEXTURE2D", "Texture2D<T>", true},
       {BINDING_RW_TEXTURE2D, "RW_TEXTURE2D", "RWTexture2D<T>", true},
+      {BINDING_RW_TEXTURE2DARRAY, "RW_TEXTURE2DARRAY", "RWTexture2DArray<T>", true},
+      {BINDING_RW_TEXTURE3D, "RW_TEXTURE3D", "RWTexture3D<T>", true},
       {BINDING_SAMPLER, "SAMPLER", "SamplerState", false},
       {BINDING_SAMPLER, "COMPARISON_SAMPLER", "SamplerComparisonState", false},
       {BINDING_ACCELERATION_STRUCTURE, "ACCELERATION_STRUCTURE", "RaytracingAccelerationStructure", false}};
@@ -577,10 +581,10 @@ bool CompileSlang(const IShader *shader_object,
         resource = rw ? BINDING_RW_TEXTURE2D : BINDING_TEXTURE2D;
       else if (!rw && shape == SLANG_TEXTURE_CUBE)
         resource = BINDING_TEXTURECUBE;
-      else if (!rw && shape == SLANG_TEXTURE_2D_ARRAY)
-        resource = BINDING_TEXTURE2DARRAY;
-      else if (!rw && shape == SLANG_TEXTURE_3D)
-        resource = BINDING_TEXTURE3D;
+      else if (shape == SLANG_TEXTURE_2D_ARRAY)
+        resource = rw ? BINDING_RW_TEXTURE2DARRAY : BINDING_TEXTURE2DARRAY;
+      else if (shape == SLANG_TEXTURE_3D)
+        resource = rw ? BINDING_RW_TEXTURE3D : BINDING_TEXTURE3D;
     }
     const auto reg = parameter->getBindingIndex(), space = parameter->getBindingSpace();
     const auto category = parameter->getCategory();

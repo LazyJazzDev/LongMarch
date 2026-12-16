@@ -76,6 +76,13 @@ bool D3D12SwapChainImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
+bool D3D12SwapChainImageImpl::NeedsInitialization() const {
+  return false;
+}
+
+void D3D12SwapChainImageImpl::MarkInitialized() {
+}
+
 const void *D3D12SwapChainImageImpl::DeviceIdentity() const {
   return device_;
 }

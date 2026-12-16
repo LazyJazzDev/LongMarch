@@ -753,7 +753,8 @@ TEST_P(RhiMip, DimensionsSliceTransfersAndViewValidation) {
     EXPECT_FALSE(commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 1, slices}));
     commands = queue->CreateCommandContext();
     ASSERT_TRUE(commands);
-    EXPECT_FALSE(commands->CmdBeginRendering({{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
+    if (type == IMAGE_TYPE_3D)
+      EXPECT_FALSE(commands->CmdBeginRendering({{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
   }
 }
 
@@ -920,6 +921,246 @@ TEST_P(RhiMip, DimensionsInterleaveSliceTransfersAndLateGraphicsBinding) {
   uint32_t value{};
   ASSERT_TRUE(saved->CopyTo(&value, sizeof(value)));
   EXPECT_EQ(value, 202u);
+}
+
+TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
+    RHI_RW_TEXTURE2DARRAY(0,0,uint,planes);
+    RHI_TEXTURE2DARRAY(0,1,uint,source);
+    RHI_RW_TEXTURE3D(0,2,uint,volume);
+    [numthreads(1,1,1)] void Main(uint3 id:SV_DispatchThreadID) {
+      planes[id] += source.Load(int4(id.xy,0,0)) + id.z;
+      volume[id] += 100u + id.z;
+    }
+  )",
+                                                          "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader);
+  BindingLayoutDesc layout{{{0, BINDING_RW_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE},
+                            {1, BINDING_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE},
+                            {2, BINDING_RW_TEXTURE3D, 1, SHADER_VISIBILITY_COMPUTE}}};
+  ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ASSERT_TRUE(program && group && queue);
+  for (auto type : {IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_CUBE}) {
+    SCOPED_TRACE(type);
+    ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT, 3, type, 6});
+    ObjPtr<IImage> volume = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT, 3, IMAGE_TYPE_3D, 4});
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(image && volume && commands);
+    EXPECT_FALSE(group->BindResource(0, volume.Get()));
+    EXPECT_FALSE(group->BindResource(2, image.Get()));
+    EXPECT_FALSE(group->BindResource(0, ImageView{image.Get(), 1, 2}));
+    EXPECT_FALSE(group->BindResource(1, ImageView{image.Get(), 1, 1, 5, 2}));
+    EXPECT_FALSE(group->BindResource(2, ImageView{volume.Get(), 0, 1, 1, 1}));
+    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 0, 3}, {7u, 0u, 0u, 0u}));
+    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1, 1, 1, 1}, {11u, 0u, 0u, 0u}));
+    ASSERT_TRUE(commands->CmdClearImage({volume.Get(), 1}, {5u, 0u, 0u, 0u}));
+    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 0, 3, 2}));
+    ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), 1, 1, 1, 1}));
+    ASSERT_TRUE(group->BindResource(2, ImageView{volume.Get(), 1}));
+    ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
+    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    // Updating the group must not change the layer range already captured.
+    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 1, 5}));
+    ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
+    ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
+    // Changing a non-leading layer must invalidate the cached range.
+    const uint32_t replacement[] = {40, 40, 40, 40};
+    ASSERT_TRUE(commands->CmdUploadImage(image.Get(), replacement, 8, 1, 4));
+    ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
+    std::vector<ObjPtr<IDownloadToken>> reads;
+    for (uint32_t slice = 0; slice < 6; ++slice)
+      reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 1, slice}));
+    for (uint32_t z = 0; z < 2; ++z)
+      reads.emplace_back(commands->CmdDownloadImage(volume.Get(), {0, 0, 2, 2, 1, z}));
+    reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 0, 3}));
+    reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 2, 4}));
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    const uint32_t expected[] = {7, 11, 7, 40, 52, 7, 305, 308, 7, 7};
+    ASSERT_EQ(reads.size(), std::size(expected));
+    for (size_t i = 0; i < reads.size(); ++i) {
+      SCOPED_TRACE(i);
+      uint32_t data[4]{};
+      ASSERT_TRUE(reads[i] && reads[i]->CopyTo(data, sizeof(data)));
+      for (size_t p = 0; p < reads[i]->GetSize() / sizeof(uint32_t); ++p)
+        EXPECT_EQ(data[p], expected[i]);
+    }
+  }
+}
+
+TEST_P(RhiMip, DimensionsFirstUseFollowsSubmissionOrder) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> graphics = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ASSERT_TRUE(graphics && compute);
+  for (bool compute_first : {true, false}) {
+    SCOPED_TRACE(compute_first);
+    ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R32_UINT, 2, IMAGE_TYPE_2D_ARRAY, 4});
+    ASSERT_TRUE(image);
+    {
+      ObjPtr<ICommandContext> unused = graphics->CreateCommandContext();
+      ASSERT_TRUE(unused && unused->CmdClearImage(image.Get(), {9u, 0u, 0u, 0u}));
+    }
+    // Record the consumer first. The producer owns the first GPU access.
+    ObjPtr<ICommandContext> read = (compute_first ? graphics : compute)->CreateCommandContext();
+    ASSERT_TRUE(read);
+    ObjPtr<IDownloadToken> value = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 1, 3});
+    ASSERT_TRUE(value);
+    ObjPtr<ICommandContext> write = (compute_first ? compute : graphics)->CreateCommandContext();
+    ASSERT_TRUE(write && write->CmdClearImage({image.Get(), 1, 1, 2, 2}, {37u, 0u, 0u, 0u}));
+    ObjPtr<ISubmissionToken> initial = write->Submit();
+    ASSERT_TRUE(initial);
+    ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
+    ASSERT_TRUE(done && done->WaitHost() && initial->WaitHost());
+    uint32_t pixel{};
+    ASSERT_TRUE(value->CopyTo(&pixel, sizeof(pixel)));
+    EXPECT_EQ(pixel, 37u);
+  }
+}
+
+TEST_P(RhiMip, DimensionsDrawToSelectedMipAndLayers) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IShader> vs = device->CreateShaderFromSource(R"(
+    float4 Main(uint id : SV_VertexID) : SV_Position {
+      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
+    }
+  )",
+                                                      "Main", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
+    RHI_TEXTURE2DARRAY(0,0,float4,source);
+    RHI_TEXTURE2D(0,1,float4,reference);
+    struct Output { float4 a : SV_Target0; float4 b : SV_Target1; };
+    Output Main() {
+      Output o;
+      o.a = source.Load(int4(0,0,0,0));
+      o.b = reference.Load(int3(0,0,0));
+      return o;
+    }
+  )",
+                                                      "Main", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps && queue);
+  constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
+  BindingLayoutDesc layout{{{0, BINDING_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_FRAGMENT},
+                            {1, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}}};
+  ProgramDesc pd;
+  pd.vertex_shader = vs.Get();
+  pd.fragment_shader = ps.Get();
+  pd.color_formats = {format, format};
+  pd.pipeline_layout = {{layout}};
+  ObjPtr<IProgram> program = device->CreateProgram(pd);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ObjPtr<IImage> reference = device->CreateImage({1, 1, format});
+  ASSERT_TRUE(program && group && reference && group->BindResource(1, reference.Get()));
+  for (auto type : {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY}) {
+    SCOPED_TRACE(type);
+    ObjPtr<IImage> image = device->CreateImage({4, 4, format, 2, type, 6});
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(image && commands);
+    ASSERT_TRUE(commands->CmdClearImage(reference.Get(), {0.f, 1.f, 0.f, 1.f}));
+    ASSERT_TRUE(commands->CmdClearImage(image.Get(), {0.f, 0.f, 1.f, 1.f}));
+    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 0, 1, 2, 1}, {1.f, 0.f, 0.f, 1.f}));
+    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1}, {0.f, 0.f, 1.f, 1.f}));
+    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 0, 1, 2, 1}));
+    ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    ASSERT_TRUE(commands->CmdSetViewport({0, 0, 2, 2, 0, 1}));
+    ASSERT_TRUE(commands->CmdSetScissor({0, 0, 2, 2}));
+    RenderingInfo info;
+    for (auto slice : {1u, 5u})
+      info.color_attachments.push_back(
+          {image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {}, 1, slice});
+    ASSERT_TRUE(commands->CmdBeginRendering(info));
+    ASSERT_TRUE(commands->CmdDraw(3));
+    ASSERT_TRUE(commands->CmdEndRendering());
+    std::swap(info.color_attachments[0], info.color_attachments[1]);
+    // A readback must not prevent binding the source after the next pass begins.
+    ObjPtr<IDownloadToken> snapshot = commands->CmdDownloadImage(reference.Get());
+    ASSERT_TRUE(snapshot && commands->CmdBindProgram(program.Get()));
+    ASSERT_TRUE(commands->CmdBeginRendering(info));
+    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    ASSERT_TRUE(commands->CmdDraw(3));
+    ASSERT_TRUE(commands->CmdEndRendering());
+    std::array<ObjPtr<IDownloadToken>, 6> reads;
+    for (uint32_t i = 0; i < reads.size(); ++i)
+      reads[i] = commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 1, i});
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    uint32_t saved{};
+    ASSERT_TRUE(snapshot->CopyTo(&saved, sizeof(saved)));
+    EXPECT_EQ(saved, 0xff00ff00u);
+    for (uint32_t i = 0; i < reads.size(); ++i) {
+      uint32_t data[4]{};
+      ASSERT_TRUE(reads[i] && reads[i]->CopyTo(data, sizeof(data)));
+      for (auto pixel : data)
+        EXPECT_EQ(pixel, i == 5 ? 0xff0000ffu : i == 1 ? 0xff00ff00u : 0xffff0000u) << i;
+    }
+  }
+}
+
+TEST_P(RhiMip, DimensionsValidateAttachmentAndClearRanges) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> image = device->CreateImage({8, 8, format, 3});
+  ObjPtr<IImage> cube = device->CreateImage({4, 4, format, 2, IMAGE_TYPE_CUBE, 6});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBE}}});
+  ASSERT_TRUE(image && cube && queue && group);
+  EXPECT_FALSE(group->BindResource(0, ImageView{cube.Get(), 0, 1, 1, 5}));
+  EXPECT_FALSE(group->BindResource(0, ImageView{cube.Get(), 0, 1, 2, UINT32_MAX}));
+  EXPECT_TRUE(group->BindResource(0, ImageView{cube.Get(), 0, 1, 0, 6}));
+  auto invalid = [&](const RenderingInfo &info) {
+    ObjPtr<ICommandContext> context = queue->CreateCommandContext();
+    ASSERT_TRUE(context);
+    EXPECT_FALSE(context->CmdBeginRendering(info));
+  };
+  ColorAttachmentInfo plane{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {{1, 0, 0, 1}}, 2};
+  ColorAttachmentInfo face{cube.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {{0, 1, 0, 1}}, 1, 5};
+  invalid({{face, face}});
+  invalid({{plane, {cube.Get()}}});
+  auto bad = face;
+  bad.slice = 6;
+  invalid({{bad}});
+  bad = plane;
+  bad.mip_level = 3;
+  invalid({{bad}});
+  for (const ImageView view :
+       {ImageView{cube.Get(), 1, UINT32_MAX}, ImageView{cube.Get(), 0, 1, 5, 2}, ImageView{image.Get(), 0, 1, 1}}) {
+    ObjPtr<ICommandContext> context = queue->CreateCommandContext();
+    ASSERT_TRUE(context);
+    EXPECT_FALSE(context->CmdClearImage(view, {}));
+  }
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && commands->CmdBeginRendering({{plane, face}}));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ObjPtr<IDownloadToken> red = commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 2});
+  ObjPtr<IDownloadToken> green = commands->CmdDownloadImage(cube.Get(), {0, 0, 1, 1, 1, 5});
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(red && green && done && done->WaitHost());
+  uint32_t value{};
+  ASSERT_TRUE(red->CopyTo(&value, sizeof(value)));
+  EXPECT_EQ(value, 0xff0000ffu);
+  ASSERT_TRUE(green->CopyTo(&value, sizeof(value)));
+  EXPECT_EQ(value, 0xff00ff00u);
 }
 
 TEST_P(RhiMip, DimensionsDemoSamplesCubeDiscreteArrayAndContinuousVolume) {

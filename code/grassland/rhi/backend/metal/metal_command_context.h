@@ -87,7 +87,7 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
+  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -118,10 +118,12 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
   IProgram *program_{};
   IMetalComputeProgram *compute_program_{};
   IMetalProgramBase *native_program_{};
-  IImage *render_target_{};
+  uint32_t target_width_{}, target_height_{};
+#if !defined(NDEBUG)
   std::vector<ImageFormat> color_formats_;
-  std::vector<IImage *> color_targets_;
+  std::vector<std::pair<IImage *, uint32_t>> attachment_mips_;
   ImageFormat depth_format_{IMAGE_FORMAT_UNKNOWN};
+#endif
   std::vector<IMetalBindingVersion *> groups_;
   NS::SharedPtr<MTL::RenderCommandEncoder> encoder_;
   std::vector<std::pair<IMetalBuffer *, uint64_t>> vertex_buffers_;

@@ -341,7 +341,7 @@ struct ImageDesc {
   ImageFormat format{IMAGE_FORMAT_UNKNOWN};
   // 0 requests the complete chain; GetDesc() always returns the resolved count.
   uint32_t mip_levels{1};
-  // Non-2D images support color sampling and per-slice transfers only.
+  // Depth/stencil images must be 2D.
   ImageType type{IMAGE_TYPE_2D};
   // 1 for 2D, 6 for cube (+X,-X,+Y,-Y,+Z,-Z), array length, or base volume depth.
   uint32_t depth_or_layers{1};

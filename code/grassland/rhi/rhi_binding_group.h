@@ -21,7 +21,9 @@ typedef enum {
   BINDING_ACCELERATION_STRUCTURE,
   BINDING_TEXTURECUBE,
   BINDING_TEXTURE2DARRAY,
-  BINDING_TEXTURE3D
+  BINDING_TEXTURE3D,
+  BINDING_RW_TEXTURE2DARRAY,
+  BINDING_RW_TEXTURE3D
 } BindingType;
 
 typedef enum {
@@ -63,19 +65,23 @@ struct BufferView {
   uint64_t offset{}, size{};
 };
 
-// A borrowed mip range. mip_count == 0 selects the remaining levels for sampled
-// textures, or one level for storage textures. Shader LOD zero is base_mip.
+// Borrowed subresources. A zero mip_count selects the remaining sampled levels
+// or one level for storage and clear. A zero layer_count selects the remaining
+// array layers or cube faces. Shader LOD and layer indices are view-relative.
+// A cube may also be bound as a 2D array. Volume Z is not an array layer.
 struct ImageView {
   IImage *image{};
   uint32_t base_mip{};
   uint32_t mip_count{};
+  uint32_t base_layer{};
+  uint32_t layer_count{};
 };
 
 // Creation allocates the layout without populating resources. BindResource writes
 // slots and retains resources. CmdBindGroup captures the current version; later
 // writes never change recorded commands. CPU access to a group is externally synchronized.
-// BindResource calls using the same image must also be serialized across groups,
-// because obtaining a binding view may update the image's view cache.
+// Serialize BindResource and CmdBeginRendering calls using the same image
+// across groups and contexts. Both operations may update the image's view cache.
 class IBindingGroup : public IObject {
  public:
   virtual const BindingLayoutDesc &GetLayout() const = 0;

@@ -14,8 +14,12 @@ class IVulkanImage : public IObject {
   virtual bool SupportsQueue(const IVulkanQueue *queue) const = 0;
   virtual bool SupportsStorage() const = 0;
   virtual const void *DeviceIdentity() const = 0;
-  virtual VkImageView AttachmentView() const = 0;
-  virtual VkImageView BindingView(uint32_t base_mip = 0, uint32_t mip_count = 0) = 0;
+  virtual VkImageView AttachmentView(uint32_t mip = 0, uint32_t slice = 0) = 0;
+  virtual VkImageView BindingView(uint32_t base_mip = 0,
+                                  uint32_t mip_count = 0,
+                                  uint32_t base_layer = 0,
+                                  uint32_t layer_count = 0,
+                                  bool array = false) = 0;
   virtual VkImage NativeImage() const = 0;
   virtual VkImageAspectFlags Aspect() const = 0;
   virtual VkImageLayout DefaultLayout() const = 0;
