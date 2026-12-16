@@ -934,7 +934,7 @@ TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
     RHI_TEXTURE2DARRAY(0,1,uint,source);
     RHI_RW_TEXTURE3D(0,2,uint,volume);
     [numthreads(1,1,1)] void Main(uint3 id:SV_DispatchThreadID) {
-      planes[id] += source.Load(int4(id.xy,0,0)) + id.z;
+      planes[id] += source.Load(int4(id,0)) + id.z;
       volume[id] += 100u + id.z;
     }
   )",
@@ -962,7 +962,7 @@ TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
     ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1, 1, 1, 1}, {11u, 0u, 0u, 0u}));
     ASSERT_TRUE(commands->CmdClearImage({volume.Get(), 1}, {5u, 0u, 0u, 0u}));
     ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 0, 3, 2}));
-    ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), 1, 1, 1, 1}));
+    ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), 1, 1, 1, 2}));
     ASSERT_TRUE(group->BindResource(2, ImageView{volume.Get(), 1}));
     ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
     ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
@@ -983,7 +983,7 @@ TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
     reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 2, 4}));
     ObjPtr<ISubmissionToken> done = commands->Submit();
     ASSERT_TRUE(done && done->WaitHost());
-    const uint32_t expected[] = {7, 11, 7, 40, 52, 7, 305, 308, 7, 7};
+    const uint32_t expected[] = {7, 11, 7, 40, 48, 7, 305, 308, 7, 7};
     ASSERT_EQ(reads.size(), std::size(expected));
     for (size_t i = 0; i < reads.size(); ++i) {
       SCOPED_TRACE(i);

@@ -165,9 +165,12 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
     D3D12_RESOURCE_STATES default_state;
     // A partial transition may leave different states across layers of the same mip.
     uint32_t split_mips{};
-    // Mips uniform within the last multi-layer subrange, even if split elsewhere.
-    uint32_t range_mips{};
-    uint16_t range_first{}, range_count{};
+
+    // A dispatch can read one layer range and write another in the same image.
+    struct LayerRange {
+      uint16_t first{}, count{};
+      uint32_t uniform_mips{};
+    } ranges[2]{};
   };
 
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;

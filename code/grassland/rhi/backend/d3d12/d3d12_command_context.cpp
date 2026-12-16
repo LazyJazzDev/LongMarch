@@ -131,18 +131,29 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
       return std::all_of(begin, begin + mip_count, [state](auto s) { return s == state; });
     };
     if (layer_count < layers) {
+      auto &[recent, previous] = tracked.ranges;
       if (layer_count == 1) {
-        // Uploads and attachments outside the cached view do not disturb it.
-        if (first_layer - tracked.range_first < tracked.range_count)
-          tracked.range_mips &= ~mask;
-      } else if (first_layer == tracked.range_first && layer_count == tracked.range_count) {
-        if ((tracked.range_mips & mask) == mask && matches(first_layer))
-          return true;
-        tracked.range_mips |= mask;
+        // A single upload or attachment preserves every non-overlapping range.
+        for (auto &range : tracked.ranges)
+          if (first_layer - range.first < range.count)
+            range.uniform_mips &= ~mask;
       } else {
-        tracked.range_first = static_cast<uint16_t>(first_layer);
-        tracked.range_count = static_cast<uint16_t>(layer_count);
-        tracked.range_mips = mask;
+        auto same_range = [&](const ResourceState::LayerRange &range) {
+          return range.first == first_layer && range.count == layer_count;
+        };
+        if (!same_range(recent)) {
+          if (same_range(previous))
+            std::swap(recent, previous);
+          else {
+            previous = recent;
+            recent = {static_cast<uint16_t>(first_layer), static_cast<uint16_t>(layer_count)};
+          }
+        }
+        if ((recent.uniform_mips & mask) == mask && matches(first_layer))
+          return true;
+        recent.uniform_mips |= mask;
+        if (first_layer < previous.first + previous.count && previous.first < first_layer + layer_count)
+          previous.uniform_mips &= ~mask;
       }
       tracked.split_mips |= mask;
     } else {
