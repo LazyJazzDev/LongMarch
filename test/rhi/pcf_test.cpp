@@ -157,6 +157,64 @@ TEST_P(RhiPCF, ComparisonOperatorsUseReferenceAgainstDepth) {
   }
 }
 
+TEST_P(RhiPCF, BindsNonOverlappingDepthMipBeforeAndDuringRendering) {
+  if (device_->GetPhysicalDevice().format_features[IMAGE_FORMAT_D32_SFLOAT].max_mip_levels < 2)
+    GTEST_SKIP() << "D32 mip chains are unavailable.";
+  ObjPtr<IImage> depth = device_->CreateImage({4, 2, IMAGE_FORMAT_D32_SFLOAT, 2});
+  ObjPtr<IQueue> queue = device_->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(depth && queue);
+  // Query the view extent without reading uninitialized texels from mip 1.
+  const std::string source = R"(
+    RHI_TEXTURE2D(0,0,float,depth);
+    float4 VSMain(uint id:SV_VertexID):SV_Position {
+      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
+    }
+    float PSMain():SV_Depth {
+      uint w, h;
+      depth.GetDimensions(w, h);
+      return w == 2 && h == 1 ? .25 : .75;
+    }
+  )";
+  ObjPtr<IShader> vs = device_->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device_->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.color_formats.clear();
+  desc.depth_stencil.format = IMAGE_FORMAT_D32_SFLOAT;
+  desc.depth_stencil.depth_test = desc.depth_stencil.depth_write = true;
+  desc.pipeline_layout.groups = {{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}}}};
+  ObjPtr<IProgram> program = device_->CreateProgram(desc);
+  ObjPtr<IBindingGroup> group = device_->CreateBindingGroup(desc.pipeline_layout.groups[0]);
+  ASSERT_TRUE(program && group && group->BindResource(0, ImageView{depth.Get(), 1, 1}));
+  RenderingInfo render;
+  render.depth_stencil.image = depth.Get();
+  render.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  auto draw = [&](bool late) {
+    SCOPED_TRACE(late);
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands && commands->CmdBindProgram(program.Get()));
+    if (!late)
+      ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    ASSERT_TRUE(commands->CmdBeginRendering(render));
+    if (late)
+      ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    ASSERT_TRUE(commands->CmdSetViewport({0, 0, 4, 2, 0, 1}));
+    ASSERT_TRUE(commands->CmdSetScissor({0, 0, 4, 2}));
+    ASSERT_TRUE(commands->CmdDraw(3));
+    ASSERT_TRUE(commands->CmdEndRendering());
+    ObjPtr<IDownloadToken> download = commands->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(download && done && done->WaitHost());
+    float value{};
+    ASSERT_TRUE(download->CopyTo(&value, sizeof(value)));
+    EXPECT_FLOAT_EQ(value, .25f);
+  };
+  draw(false);
+  draw(true);
+}
+
 TEST_P(RhiPCF, RejectsSamplingTheActiveDepthAttachment) {
 #if defined(NDEBUG)
   GTEST_SKIP() << "Attachment feedback diagnostics require a Debug build.";

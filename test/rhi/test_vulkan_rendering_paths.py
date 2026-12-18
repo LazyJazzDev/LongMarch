@@ -62,6 +62,7 @@ def check_path(executable, mode, directory):
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
     result = subprocess.run(
         [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
+         ":Backends/RhiPCF.BindsNonOverlappingDepthMipBeforeAndDuringRendering/*"
          ":Backends/RhiMip.DimensionsDrawToSelectedMipAndLayers/*"
          ":Backends/RhiMip.DimensionsClearUntouchedMipAfterLateBinding/*"
          ":Backends/RhiMip.DimensionsValidateAttachmentAndClearRanges/*"],

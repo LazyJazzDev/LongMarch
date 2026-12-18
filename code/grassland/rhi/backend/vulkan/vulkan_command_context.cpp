@@ -648,10 +648,10 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
       stencil_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
   if (ds.image) {
     auto depth = attachment(ds.image, depth_info.imageView);
-    if (!depth ||
-        !TransitionImage(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+    if (!depth || !TransitionImage(
+                      depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0, 1))
       return false;
     depth_info.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     depth_info.loadOp = loads[ds.depth_load_op];
@@ -1101,7 +1101,7 @@ bool VulkanCommandContextImpl::ValidateGroups() {
           continue;
         for (uint32_t element = 0; element < layout.bindings[binding_index].count; ++element) {
           const auto &view = groups_[i]->GetImageView(binding_index, element);
-          if (view.image == rendering_.depth_stencil.image) {
+          if (view.image == rendering_.depth_stencil.image && !view.base_mip) {
             recording_failed_ = true;
             return false;
           }
