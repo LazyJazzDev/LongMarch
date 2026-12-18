@@ -1,7 +1,5 @@
 #include "grassland/rhi/backend/vulkan/vulkan_render_target_pool.h"
 
-#include <algorithm>
-
 #include "grassland/rhi/backend/vulkan/vulkan_image.h"
 
 namespace grassland::rhi::backend::vulkan {
@@ -87,14 +85,9 @@ VkFramebuffer VulkanRenderTargetPool::Framebuffer(VkRenderPass pass,
   auto &entry = it->second;
   if (!inserted)
     return entry.framebuffer;
-  uint32_t count = 0;
-  for (const auto &color : info.color_attachments)
-    entry.images[count++] = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment)->NativeImage();
-  if (info.depth_stencil.image)
-    entry.images[count++] = rhi::QueryInterfacePtr<IVulkanImage>(info.depth_stencil.image)->NativeImage();
   VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
   create.renderPass = pass;
-  create.attachmentCount = count;
+  create.attachmentCount = uint32_t(info.color_attachments.size()) + (info.depth_stencil.image != nullptr);
   create.pAttachments = views.data();
   create.width = extent.width;
   create.height = extent.height;
@@ -103,18 +96,49 @@ VkFramebuffer VulkanRenderTargetPool::Framebuffer(VkRenderPass pass,
     framebuffers_.erase(it);
     return VK_NULL_HANDLE;
   }
+  // Several attachments can select different slices of the same image.
+  size_t count = 0;
+  auto link = [&](IImage *attachment) {
+    auto image = rhi::QueryInterfacePtr<IVulkanImage>(attachment)->NativeImage();
+    auto &links = by_image_[image];
+    if (!links.empty() && links.back().framebuffer == it)
+      return;
+    entry.attachments[count] = {image, links.size()};
+    links.push_back({it, count++});
+  };
+  for (const auto &color : info.color_attachments)
+    link(color.color_attachment);
+  if (info.depth_stencil.image)
+    link(info.depth_stencil.image);
   return entry.framebuffer;
 }
 
 void VulkanRenderTargetPool::Retire(VkImage image) {
   std::lock_guard<std::mutex> lock(mutex_);
-  for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
-    const auto &images = it->second.images;
-    if (std::find(images.begin(), images.end(), image) != images.end()) {
-      vkDestroyFramebuffer(device_, it->second.framebuffer, nullptr);
-      it = framebuffers_.erase(it);
-    } else
-      ++it;
+  auto retired = by_image_.extract(image);
+  if (retired.empty())
+    return;
+  for (const auto &link : retired.mapped()) {
+    auto &entry = link.framebuffer->second;
+    for (const auto &[other, slot] : entry.attachments) {
+      if (!other)
+        break;
+      if (other == image)
+        continue;
+      // Fill the hole with the last link so even a shared depth image needs no scan.
+      auto it = by_image_.find(other);
+      auto &links = it->second;
+      if (slot != links.size() - 1) {
+        auto &moved = links[slot];
+        moved = links.back();
+        moved.framebuffer->second.attachments[moved.attachment].slot = slot;
+      }
+      links.pop_back();
+      if (links.empty())
+        by_image_.erase(it);
+    }
+    vkDestroyFramebuffer(device_, entry.framebuffer, nullptr);
+    framebuffers_.erase(link.framebuffer);
   }
 }
 }  // namespace grassland::rhi::backend::vulkan

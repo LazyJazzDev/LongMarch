@@ -699,11 +699,11 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     }
     views[count] = depth_info.imageView;
     clear[count] = depth_info.clearValue;
-    auto &pool = device_->RenderTargets();
+    auto pool = device_->RenderTargets();
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    begin.renderPass = pool.RenderPass(formats, depth_format, &info);
+    begin.renderPass = pool->RenderPass(formats, depth_format, &info);
     if (begin.renderPass)
-      begin.framebuffer = pool.Framebuffer(begin.renderPass, extent, views, info);
+      begin.framebuffer = pool->Framebuffer(begin.renderPass, extent, views, info);
     if (!begin.framebuffer) {
       recording_failed_ = true;
       return false;

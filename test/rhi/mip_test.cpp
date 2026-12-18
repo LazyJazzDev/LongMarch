@@ -1466,6 +1466,42 @@ INSTANTIATE_TEST_SUITE_P(Backends, RhiMip, testing::ValuesIn(MipBackends()));
 #if defined(LONGMARCH_VULKAN_ENABLED)
 
 namespace grassland::rhi {
+TEST(RhiVulkanImageView, RetiresOnlyDependentFramebuffers) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get());
+  ASSERT_TRUE(native);
+  EXPECT_EQ(native->RenderTargets() == nullptr, native->Procedures().CmdBeginRendering != nullptr);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  const ImageDesc color{IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4};
+  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, color.format, 4, 4, 2});
+  ObjPtr<IImage> left = device->CreateImage(color);
+  ObjPtr<IImage> right = device->CreateImage(color);
+  ObjPtr<IImage> unused = device->CreateImage(color);
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4});
+  ASSERT_TRUE(queue && layers && left && right && unused && depth);
+
+  // Drop each recording before releasing any image so retirement is synchronous.
+  auto record = [&](IImage *first, IImage *second, uint32_t slice = 0) {
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    RenderingInfo info{{{first}, {second}}, {depth.Get()}};
+    info.color_attachments[1].slice = slice;
+    return commands && commands->CmdBeginRendering(info) && commands->CmdEndRendering();
+  };
+  ASSERT_TRUE(record(layers.Get(), layers.Get(), 1));
+  ASSERT_TRUE(record(layers.Get(), left.Get()));
+  ASSERT_TRUE(record(left.Get(), right.Get()));
+  unused.Release();
+  ASSERT_TRUE(record(layers.Get(), layers.Get(), 1));
+  layers.Release();
+  ASSERT_TRUE(record(left.Get(), right.Get()));
+  depth.Release();
+  left.Release();
+  right.Release();
+}
+
 TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
   ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
   ASSERT_TRUE(core);

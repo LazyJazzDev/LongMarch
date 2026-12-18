@@ -172,20 +172,19 @@ rhi::IProgram *VulkanProgramImpl::Create(IVulkanDevice *owner_device, const Prog
   create.pDynamicState = &dynamic;
   create.layout = object->NativeLayout();
   std::vector<VkFormat> color_formats;
-  for (auto format : object->desc_.color_formats)
-    color_formats.push_back(NativeImageFormat(format));
   VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-  if (owner_device->Procedures().CmdBeginRendering) {
+  if (auto pool = owner_device->RenderTargets()) {
+    create.renderPass = pool->RenderPass(object->desc_.color_formats, ds.format);
+    if (!create.renderPass)
+      return nullptr;
+  } else {
+    for (auto format : object->desc_.color_formats)
+      color_formats.push_back(NativeImageFormat(format));
     rendering.colorAttachmentCount = uint32_t(color_formats.size());
     rendering.pColorAttachmentFormats = color_formats.data();
     rendering.depthAttachmentFormat = NativeImageFormat(ds.format);
     rendering.stencilAttachmentFormat = HasStencil(ds.format) ? NativeImageFormat(ds.format) : VK_FORMAT_UNDEFINED;
     create.pNext = &rendering;
-  } else {
-    create.renderPass = owner_device->RenderTargets().RenderPass(object->desc_.color_formats, ds.format);
-    if (!create.renderPass) {
-      return nullptr;
-    }
   }
   auto result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, &object->pipeline_);
   if (!Check(result, "Create graphics pipeline"))
