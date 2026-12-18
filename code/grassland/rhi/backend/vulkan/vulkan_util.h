@@ -34,7 +34,7 @@ VkPrimitiveTopology NativePrimitiveTopology(PrimitiveTopology topology);
 
 VkBlendFactor NativeBlendFactor(BlendFactor factor, bool alpha = false);
 VkBlendOp NativeBlendOp(BlendOp op);
-// Descriptor budget order: uniform buffer, storage buffer, sampled image, storage image, sampler.
+// Descriptor budgets follow the order in DescriptorTypeFromIndex.
 size_t DescriptorTypeIndex(BindingType type);
 VkDescriptorType DescriptorTypeFromIndex(size_t index);
 VkDescriptorType NativeDescriptorType(BindingType type);

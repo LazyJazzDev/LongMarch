@@ -62,20 +62,11 @@ bool ValidateVulkanIntegerSampling(ISlangBlob *blob) {
 #endif
 
 char ShaderRegisterPrefix(BindingType type) {
-  switch (type) {
-    case BINDING_UNIFORM_BUFFER:
-      return 'b';
-    case BINDING_SAMPLER:
-      return 's';
-    case BINDING_RW_STRUCTURED_BUFFER:
-    case BINDING_RW_BYTE_ADDRESS_BUFFER:
-    case BINDING_RW_TEXTURE2D:
-    case BINDING_RW_TEXTURE2DARRAY:
-    case BINDING_RW_TEXTURE3D:
-      return 'u';
-    default:
-      return 't';
-  }
+  if (type == BINDING_UNIFORM_BUFFER)
+    return 'b';
+  if (type == BINDING_SAMPLER)
+    return 's';
+  return WritableBinding(type) ? 'u' : 't';
 }
 
 std::vector<std::pair<std::string, std::string>> PlatformDefines() {
@@ -369,11 +360,11 @@ std::string ShaderMacroHeader(const PipelineLayoutDesc &layout,
       {BINDING_RW_STRUCTURED_BUFFER, "RW_STRUCTURED_BUFFER", "RWStructuredBuffer<T>", true},
       {BINDING_BYTE_ADDRESS_BUFFER, "BYTE_ADDRESS_BUFFER", "ByteAddressBuffer", false},
       {BINDING_RW_BYTE_ADDRESS_BUFFER, "RW_BYTE_ADDRESS_BUFFER", "RWByteAddressBuffer", false},
-      {BINDING_TEXTURECUBE, "TEXTURECUBE", "TextureCube<T>", true},
-      {BINDING_TEXTURECUBEARRAY, "TEXTURECUBEARRAY", "TextureCubeArray<T>", true},
+      {BINDING_TEXTURE2D, "TEXTURE2D", "Texture2D<T>", true},
       {BINDING_TEXTURE2DARRAY, "TEXTURE2DARRAY", "Texture2DArray<T>", true},
       {BINDING_TEXTURE3D, "TEXTURE3D", "Texture3D<T>", true},
-      {BINDING_TEXTURE2D, "TEXTURE2D", "Texture2D<T>", true},
+      {BINDING_TEXTURECUBE, "TEXTURECUBE", "TextureCube<T>", true},
+      {BINDING_TEXTURECUBEARRAY, "TEXTURECUBEARRAY", "TextureCubeArray<T>", true},
       {BINDING_RW_TEXTURE2D, "RW_TEXTURE2D", "RWTexture2D<T>", true},
       {BINDING_RW_TEXTURE2DARRAY, "RW_TEXTURE2DARRAY", "RWTexture2DArray<T>", true},
       {BINDING_RW_TEXTURE3D, "RW_TEXTURE3D", "RWTexture3D<T>", true},

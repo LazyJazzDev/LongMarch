@@ -6,6 +6,9 @@
 #include "grassland/rhi/backend/backend_shader_compiler.h"
 #include "grassland/util/virtual_file_system.h"
 #include "native_binding_test_util.h"
+#if defined(LONGMARCH_VULKAN_ENABLED)
+#include "grassland/rhi/backend/vulkan/vulkan_util.h"
+#endif
 #if defined(LONGMARCH_D3D12_ENABLED)
 #include <d3d12sdklayers.h>
 
@@ -919,6 +922,29 @@ TEST_P(RhiProgram, StructuredLayoutStrideControlsCompatibilityAndRanges) {
   ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
   EXPECT_FALSE(commands->CmdBindGroup(0, group.Get()));
 }
+
+#if defined(LONGMARCH_VULKAN_ENABLED)
+TEST(IBindingGroup, VulkanDescriptorTypesMatchBindingKinds) {
+  auto check = [](BindingType type, VkDescriptorType expected) {
+    SCOPED_TRACE(type);
+    EXPECT_EQ(backend::vulkan::NativeDescriptorType(type), expected);
+    EXPECT_EQ(backend::IsImageBinding(type),
+              expected == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || expected == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    EXPECT_EQ(backend::IsStorageImageBinding(type), expected == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  };
+  check(BINDING_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+  for (auto type : {BINDING_STRUCTURED_BUFFER, BINDING_RW_STRUCTURED_BUFFER, BINDING_BYTE_ADDRESS_BUFFER,
+                    BINDING_RW_BYTE_ADDRESS_BUFFER})
+    check(type, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+  for (auto type :
+       {BINDING_TEXTURE2D, BINDING_TEXTURE2DARRAY, BINDING_TEXTURE3D, BINDING_TEXTURECUBE, BINDING_TEXTURECUBEARRAY})
+    check(type, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+  for (auto type : {BINDING_RW_TEXTURE2D, BINDING_RW_TEXTURE2DARRAY, BINDING_RW_TEXTURE3D})
+    check(type, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  check(BINDING_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER);
+  check(BINDING_ACCELERATION_STRUCTURE, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+}
+#endif
 
 #if defined(LONGMARCH_D3D12_ENABLED)
 TEST(IBindingGroup, CpuDescriptorsAreFinalBeforeProgramBinding) {

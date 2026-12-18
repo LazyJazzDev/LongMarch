@@ -15,7 +15,7 @@
 
 namespace grassland::rhi::backend {
 bool IsStorageImageBinding(BindingType type) {
-  return type == BINDING_RW_TEXTURE2D || type == BINDING_RW_TEXTURE2DARRAY || type == BINDING_RW_TEXTURE3D;
+  return type >= BINDING_RW_TEXTURE2D && type <= BINDING_RW_TEXTURE3D;
 }
 
 bool WritableBinding(BindingType type) {
@@ -23,8 +23,7 @@ bool WritableBinding(BindingType type) {
 }
 
 bool IsImageBinding(BindingType type) {
-  return type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D ||
-         (type >= BINDING_TEXTURECUBE && type <= BINDING_RW_TEXTURE3D);
+  return type >= BINDING_TEXTURE2D && type <= BINDING_RW_TEXTURE3D;
 }
 
 namespace {
@@ -137,7 +136,7 @@ std::vector<MappedBinding> MapBindings(const PipelineLayoutDesc &layout, Backend
 bool ValidateBindingLayout(const BindingLayoutDesc &layout) {
   std::set<uint32_t> bindings;
   for (auto b : layout.bindings) {
-    if (b.type < BINDING_UNIFORM_BUFFER || b.type > BINDING_RW_TEXTURE3D || !b.count || !b.visibility ||
+    if (b.type < BINDING_UNIFORM_BUFFER || b.type > BINDING_ACCELERATION_STRUCTURE || !b.count || !b.visibility ||
         (b.visibility & ~SHADER_VISIBILITY_ALL) || !bindings.insert(b.binding).second)
       return false;
     if ((b.type == BINDING_STRUCTURED_BUFFER || b.type == BINDING_RW_STRUCTURED_BUFFER) && !b.stride)

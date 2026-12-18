@@ -39,8 +39,8 @@ VkBlendOp NativeBlendOp(BlendOp op) {
 }
 
 size_t DescriptorTypeIndex(BindingType type) {
-  constexpr size_t indices[] = {0, 1, 1, 1, 1, 2, 3, 4, 5, 2, 2, 2, 2, 3, 3};
-  static_assert(std::size(indices) == BINDING_RW_TEXTURE3D + 1);
+  static constexpr uint8_t indices[] = {0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 4, 5};
+  static_assert(std::size(indices) == BINDING_ACCELERATION_STRUCTURE + 1);
   return indices[type];
 }
 
