@@ -1216,6 +1216,14 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
     ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
     return nullptr;
   }
+  // SelectQueues only chooses a separate compute family when it lacks graphics.
+  // Without maintenance10 that family cannot copy a depth aspect to a buffer.
+  if (compute_queue_ && IsDepthFormat(desc.format) &&
+      device_->QueueFamily(QUEUE_TYPE_COMPUTE) != device_->QueueFamily(QUEUE_TYPE_MAIN)) {
+    recording_failed_ = true;
+    ReportError(-1, "Vulkan depth readback requires a graphics-capable queue family.");
+    return nullptr;
+  }
   if (region.x >= desc.width || region.y >= desc.height) {
     recording_failed_ = true;
     return nullptr;

@@ -21,7 +21,7 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   const ImageDesc &GetDesc() const override;
   D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
   bool SupportsStorage() const override;
-  bool NeedsInitialization() const override;
+  ImageInitialization PendingInitialization() const override;
   void MarkInitialized() override;
   const void *DeviceIdentity() const override;
   ID3D12Resource *NativeImage() const override;
@@ -37,7 +37,7 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   ComPtr<ID3D12Resource> image_;
 
   ImageDesc desc_{};
-  bool needs_initialization_{};
+  ImageInitialization initialization_{};
   ObjectPtr<D3D12DescriptorPool::Lease> attachment_{};
   const void *device_{};
 };

@@ -12,12 +12,15 @@ namespace grassland::rhi::backend::d3d12 {
 
 D3D12_UNORDERED_ACCESS_VIEW_DESC StorageImageView(const ImageDesc &image, const ImageView &view, bool array);
 
+// DirectOnly enforces the first-queue rule even for already zeroed committed targets.
+enum class ImageInitialization : uint8_t { None, DirectOnly, PlacedTarget };
+
 // Common resource access; derived classes define ownership and validity.
 class ID3D12Image : public IObject {
  public:
   virtual bool SupportsQueue(const ID3D12Queue *queue) const = 0;
   virtual bool SupportsStorage() const = 0;
-  virtual bool NeedsInitialization() const = 0;
+  virtual ImageInitialization PendingInitialization() const = 0;
   virtual void MarkInitialized() = 0;
   virtual const void *DeviceIdentity() const = 0;
   static ObjectPtr<D3D12DescriptorPool::Lease> CreateAttachmentView(ID3D12Device *device, ID3D12Resource *image);

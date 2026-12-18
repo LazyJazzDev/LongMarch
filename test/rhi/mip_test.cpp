@@ -1112,6 +1112,123 @@ TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
   }
 }
 
+TEST_P(RhiMip, DimensionsFirstUseDepthOnAssistBeforeCompute) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 7, 3});
+  ASSERT_TRUE(compute && assist && depth);
+
+  ObjPtr<ICommandContext> write = assist->CreateCommandContext();
+  ASSERT_TRUE(write && write->CmdClearImage(depth.Get(), ClearDepthStencilValue{.75f, 0}));
+  if (GetParam() == BACKEND_API_D3D12) {
+    // Recording a Direct clear or rejecting a submission must not consume first use.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      ObjPtr<ICommandContext> early = compute->CreateCommandContext();
+      ASSERT_TRUE(early);
+      ObjPtr<IDownloadToken> rejected = early->CmdDownloadImage(depth.Get());
+      ASSERT_TRUE(rejected);
+      ObjPtr<ISubmissionToken> submission = early->Submit();
+      EXPECT_FALSE(submission);
+      EXPECT_EQ(rejected->GetStatus(), SUBMISSION_STATUS_FAILED);
+    }
+  }
+#if defined(LONGMARCH_VULKAN_ENABLED)
+  if (auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get())) {
+    if (native->QueueFamily(QUEUE_TYPE_COMPUTE) != native->QueueFamily(QUEUE_TYPE_MAIN)) {
+      ObjPtr<ICommandContext> copy = compute->CreateCommandContext();
+      ASSERT_TRUE(copy);
+      EXPECT_FALSE(copy->CmdDownloadImage(depth.Get()));
+      EXPECT_FALSE(copy->Submit());
+    }
+  }
+#endif
+  // A compute-only Vulkan family can sample D32 even though it cannot copy depth to a buffer.
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
+    RHI_TEXTURE2D(0,0,float,depth);
+    RHI_RW_TEXTURE2D(0,1,float,result);
+    [numthreads(1,1,1)] void Main() {
+      result[uint2(0,0)] = depth.Load(int3(0,0,0));
+    }
+  )",
+                                                          "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader);
+  BindingLayoutDesc layout{
+      {{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}, {1, BINDING_RW_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
+  ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ObjPtr<IImage> result = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_SFLOAT, 1, 1});
+  ASSERT_TRUE(result && program && group);
+  ASSERT_TRUE(group->BindResource(0, depth.Get()) && group->BindResource(1, result.Get()));
+  ObjPtr<ICommandContext> read = compute->CreateCommandContext();
+  ASSERT_TRUE(read && read->CmdBindComputeProgram(program.Get()));
+  ASSERT_TRUE(read->CmdBindGroup(0, group.Get()) && read->CmdDispatch(1));
+  ObjPtr<IDownloadToken> pixels = read->CmdDownloadImage(result.Get());
+  ASSERT_TRUE(pixels);
+  ObjPtr<ISubmissionToken> initial = write->Submit();
+  ASSERT_TRUE(initial);
+  ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
+  ASSERT_TRUE(done && done->WaitHost());
+  float value{};
+  ASSERT_TRUE(pixels->CopyTo(&value, sizeof(value)));
+  EXPECT_FLOAT_EQ(value, .75f);
+}
+
+TEST_P(RhiMip, DimensionsFirstUsePreservesColorMipsAndDepthAcrossQueues) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> graphics = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
+  ASSERT_TRUE(graphics && assist);
+  ObjPtr<ISubmissionToken> marker;
+  if (GetParam() == BACKEND_API_D3D12) {
+    ObjPtr<ICommandContext> empty = graphics->CreateCommandContext();
+    ASSERT_TRUE(empty);
+    marker = empty->Submit();
+    ASSERT_TRUE(marker);
+  }
+  ObjPtr<IImage> color = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 2});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 2, 2});
+  ASSERT_TRUE(color && depth);
+
+  // Record the second queue first. Updating mip 0 must preserve the earlier pass's mip 1 and depth.
+  ObjPtr<ICommandContext> read = assist->CreateCommandContext();
+  ASSERT_TRUE(read && read->CmdClearImage(color.Get(), {0.f, 0.f, 1.f, 1.f}));
+  ObjPtr<IDownloadToken> blue = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1});
+  ObjPtr<IDownloadToken> red = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1, 1});
+  ObjPtr<IDownloadToken> z = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
+  ASSERT_TRUE(blue && red && z);
+
+  ObjPtr<ICommandContext> write = graphics->CreateCommandContext();
+  RenderingInfo pass{{{color.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {{1, 0, 0, 1}}, 1}}};
+  pass.depth_stencil.image = depth.Get();
+  pass.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  pass.depth_stencil.clear_value.depth = .25f;
+  ASSERT_TRUE(write && write->CmdBeginRendering(pass) && write->CmdEndRendering());
+  ObjPtr<ISubmissionToken> initial = write->Submit();
+  ASSERT_TRUE(initial);
+  // D3D12 image creation must not consume a separate main-queue submission.
+  if (marker)
+    EXPECT_EQ(initial->GetEvent().value, marker->GetEvent().value + 1);
+  ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
+  ASSERT_TRUE(done && done->WaitHost());
+  uint32_t pixel{};
+  ASSERT_TRUE(blue->CopyTo(&pixel, sizeof(pixel)));
+  EXPECT_EQ(pixel, 0xffff0000u);
+  ASSERT_TRUE(red->CopyTo(&pixel, sizeof(pixel)));
+  EXPECT_EQ(pixel, 0xff0000ffu);
+  float depth_value{};
+  ASSERT_TRUE(z->CopyTo(&depth_value, sizeof(depth_value)));
+  EXPECT_FLOAT_EQ(depth_value, .25f);
+}
+
 TEST_P(RhiMip, DimensionsFirstUseFollowsSubmissionOrder) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
@@ -1132,8 +1249,11 @@ TEST_P(RhiMip, DimensionsFirstUseFollowsSubmissionOrder) {
     // Record the consumer first. The producer owns the first GPU access.
     ObjPtr<ICommandContext> read = (compute_first ? graphics : compute)->CreateCommandContext();
     ASSERT_TRUE(read);
+    ObjPtr<IDownloadToken> original = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 1, 2});
+    ASSERT_TRUE(original && read->CmdClearImage({image.Get(), 1, 1, 2, 1}, {53u, 0u, 0u, 0u}));
+    ObjPtr<IDownloadToken> updated = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 1, 2});
     ObjPtr<IDownloadToken> value = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 1, 3});
-    ASSERT_TRUE(value);
+    ASSERT_TRUE(updated && value);
     ObjPtr<ICommandContext> write = (compute_first ? compute : graphics)->CreateCommandContext();
     ASSERT_TRUE(write && write->CmdClearImage({image.Get(), 1, 1, 2, 2}, {37u, 0u, 0u, 0u}));
     ObjPtr<ISubmissionToken> initial = write->Submit();
@@ -1141,6 +1261,10 @@ TEST_P(RhiMip, DimensionsFirstUseFollowsSubmissionOrder) {
     ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
     ASSERT_TRUE(done && done->WaitHost() && initial->WaitHost());
     uint32_t pixel{};
+    ASSERT_TRUE(original->CopyTo(&pixel, sizeof(pixel)));
+    EXPECT_EQ(pixel, 37u);
+    ASSERT_TRUE(updated->CopyTo(&pixel, sizeof(pixel)));
+    EXPECT_EQ(pixel, 53u);
     ASSERT_TRUE(value->CopyTo(&pixel, sizeof(pixel)));
     EXPECT_EQ(pixel, 37u);
   }
@@ -1462,6 +1586,40 @@ TEST_P(RhiMip, DimensionsDemoSamplesCubeDiscreteArrayAndContinuousVolume) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Backends, RhiMip, testing::ValuesIn(MipBackends()));
+
+#if defined(LONGMARCH_D3D12_ENABLED)
+TEST(RhiD3D12Image, FirstComputeUploadDependsOnRenderTargetSupport) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  // RGB32 has no typed UAV. It can be a render target on WARP and a plain texture on hardware.
+  constexpr auto format = IMAGE_FORMAT_R32G32B32_UINT;
+  const auto adapters = core->GetPhysicalDevices();
+  for (size_t i = 0; i < adapters.size(); ++i) {
+    if (!adapters[i].format_features[format].max_mip_levels)
+      continue;
+    SCOPED_TRACE(adapters[i].name);
+    ObjPtr<IDevice> device = core->CreateDevice(static_cast<int32_t>(i));
+    ASSERT_TRUE(device);
+    auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{DXGI_FORMAT_R32G32B32_UINT};
+    ASSERT_TRUE(SUCCEEDED(
+        native->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))));
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 1, 1, 2});
+    ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+    ASSERT_TRUE(image && compute);
+    const std::array<uint32_t, 3> pixel{5, 7, 11};
+    ObjPtr<ICommandContext> upload = compute->CreateCommandContext();
+    ASSERT_TRUE(upload);
+    for (uint32_t layer = 0; layer < 2; ++layer)
+      ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), 0, layer));
+    ObjPtr<ISubmissionToken> done = upload->Submit();
+    if (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)
+      EXPECT_FALSE(done);
+    else
+      ASSERT_TRUE(done && done->WaitHost());
+  }
+}
+#endif
 }  // namespace grassland::rhi
 #if defined(LONGMARCH_VULKAN_ENABLED)
 

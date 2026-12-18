@@ -1,6 +1,5 @@
 #include "grassland/rhi/backend/d3d12/d3d12_allocated_image.h"
 
-#include "grassland/rhi/backend/d3d12/d3d12_command_context.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
 #define D3D12MA_D3D12_HEADERS_ALREADY_INCLUDED
 #include <D3D12MemAlloc.h>
@@ -81,27 +80,16 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
     if (!attachment)
       return nullptr;
   }
-  auto result = ObjectPtr<D3D12AllocatedImageImpl>::Adopt(
-      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment)));
-  if (!single_layer) {
-    if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
-      return result.Detach();
-    // A storage-capable target can be discarded on either a direct or a
-    // compute queue. Batch these discards with the first actual submission.
-    if (features.storage) {
-      result->needs_initialization_ = true;
-      return result.Detach();
-    }
+  auto result =
+      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
+  if (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+    // The default allocator zeroes committed resources. Only placed targets need a GPU operation.
+    if (result->allocation_->GetHeap())
+      result->initialization_ = ImageInitialization::PlacedTarget;
+    else if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+      result->initialization_ = ImageInitialization::DirectOnly;
   }
-  // Placed render/depth textures require Clear/Copy/Discard initialization even
-  // when their first user is a UAV. Initialize every mip once on a direct queue.
-  auto commands = ObjectPtr<ICommandContext>::Adopt(CreateD3D12CommandContext(device->GetNativeQueue(QUEUE_TYPE_MAIN)));
-  if (!commands || !rhi::QueryInterfacePtr<ID3D12CommandContext>(commands.Get())->InitializeImage(result.Get()))
-    return nullptr;
-  auto completion = ObjectPtr<ISubmissionToken>::Adopt(commands->Submit());
-  if (!completion || !completion->WaitHost())
-    return nullptr;
-  return result.Detach();
+  return result;
 }
 
 IImage *CreateD3D12AllocatedImage(ID3D12Device *device, const ImageDesc &desc) {
@@ -124,12 +112,12 @@ bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
-bool D3D12AllocatedImageImpl::NeedsInitialization() const {
-  return needs_initialization_;
+ImageInitialization D3D12AllocatedImageImpl::PendingInitialization() const {
+  return initialization_;
 }
 
 void D3D12AllocatedImageImpl::MarkInitialized() {
-  needs_initialization_ = false;
+  initialization_ = ImageInitialization::None;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
