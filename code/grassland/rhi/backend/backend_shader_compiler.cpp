@@ -370,6 +370,7 @@ std::string ShaderMacroHeader(const PipelineLayoutDesc &layout,
       {BINDING_BYTE_ADDRESS_BUFFER, "BYTE_ADDRESS_BUFFER", "ByteAddressBuffer", false},
       {BINDING_RW_BYTE_ADDRESS_BUFFER, "RW_BYTE_ADDRESS_BUFFER", "RWByteAddressBuffer", false},
       {BINDING_TEXTURECUBE, "TEXTURECUBE", "TextureCube<T>", true},
+      {BINDING_TEXTURECUBEARRAY, "TEXTURECUBEARRAY", "TextureCubeArray<T>", true},
       {BINDING_TEXTURE2DARRAY, "TEXTURE2DARRAY", "Texture2DArray<T>", true},
       {BINDING_TEXTURE3D, "TEXTURE3D", "Texture3D<T>", true},
       {BINDING_TEXTURE2D, "TEXTURE2D", "Texture2D<T>", true},
@@ -581,6 +582,8 @@ bool CompileSlang(const IShader *shader_object,
         resource = rw ? BINDING_RW_TEXTURE2D : BINDING_TEXTURE2D;
       else if (!rw && shape == SLANG_TEXTURE_CUBE)
         resource = BINDING_TEXTURECUBE;
+      else if (!rw && shape == SLANG_TEXTURE_CUBE_ARRAY)
+        resource = BINDING_TEXTURECUBEARRAY;
       else if (shape == SLANG_TEXTURE_2D_ARRAY)
         resource = rw ? BINDING_RW_TEXTURE2DARRAY : BINDING_TEXTURE2DARRAY;
       else if (shape == SLANG_TEXTURE_3D)

@@ -111,7 +111,7 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
   // can leave even a single 2D mip in a transfer layout until its next use.
   const bool upload = upload_slice != UINT32_MAX;
   const bool deferred =
-      upload ? desc.type != IMAGE_TYPE_2D
+      upload ? !IsSingleLayer2D(desc)
              : default_layout == VK_IMAGE_LAYOUT_GENERAL &&
                    (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   std::vector<VkImageMemoryBarrier> barriers;
@@ -991,20 +991,18 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image,
   region.imageExtent = {level.width, level.height, 1};
   vkCmdCopyBufferToImage(command_, upload->NativeBuffer(), native->NativeImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          1, &region);
-  return level.type != IMAGE_TYPE_2D ||
-         TransitionImage(native, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT,
-                         mip_level, 1);
+  return !IsSingleLayer2D(level) || TransitionImage(native, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                                    VK_ACCESS_SHADER_READ_BIT, mip_level, 1);
 }
 
 bool VulkanCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group) {
   auto native = rhi::QueryInterfacePtr<IVulkanBindingGroup>(group).Get();
-  if (sealed_ || !binding_layout_ || !native || native->Owner() != device_ || index >= groups_.size() ||
-      !SameBindingLayout(group->GetLayout(), binding_layout_->groups[index]) ||
-      !native->CurrentVersion()->IsComplete()) {
+  auto version = native ? native->CurrentVersion() : nullptr;
+  if (sealed_ || !binding_layout_ || !version || native->Owner() != device_ || index >= groups_.size() ||
+      !SameBindingLayout(group->GetLayout(), binding_layout_->groups[index]) || !version->IsComplete()) {
     recording_failed_ = true;
     return false;
   }
-  auto version = native->CurrentVersion();
   if (!RetainResource(version))
     return false;
   if (compute_active_) {
@@ -1026,30 +1024,27 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
   const VkPipelineStageFlags stages = ray_program_      ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
                                       : compute_active_ ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                                                         : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
-  for (size_t binding_index = 0; binding_index < native->GetLayout().bindings.size(); ++binding_index) {
-    const auto &b = native->GetLayout().bindings[binding_index];
-    const bool image_binding = b.type > BINDING_RW_BYTE_ADDRESS_BUFFER && IsImageBinding(b.type);
-    const VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT |
-                                 ((b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-                                   (image_binding && IsStorageImageBinding(b.type)))
-                                      ? VK_ACCESS_SHADER_WRITE_BIT
-                                      : 0);
+  const auto &bindings = native->GetLayout().bindings;
+  const auto &references = native->GetReferences();
+  for (size_t binding_index = 0; binding_index < bindings.size(); ++binding_index) {
+    const auto &b = bindings[binding_index];
+    if (b.type == BINDING_SAMPLER)
+      continue;
+    const VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT | (WritableBinding(b.type) ? VK_ACCESS_SHADER_WRITE_BIT : 0);
     for (uint32_t i = 0; i < b.count; ++i) {
+      auto object = references[binding_index][i].Get();
       if (b.type == BINDING_ACCELERATION_STRUCTURE) {
-        auto top = rhi::QueryInterfacePtr<IVulkanTopLevelAccelerationStructure>(
-                       native->GetReferences()[binding_index][i].Get())
-                       .Get();
+        auto top = rhi::QueryInterfacePtr<IVulkanTopLevelAccelerationStructure>(object).Get();
         for (const auto &blas : top->BottomLevels())
           if (!RetainResource(blas.Get()))
             return false;
-      }
-      if (b.type <= BINDING_RW_BYTE_ADDRESS_BUFFER) {
-        auto buffer = rhi::QueryInterfacePtr<IVulkanBuffer>(native->GetReferences()[binding_index][i].Get()).Get();
+      } else if (b.type <= BINDING_RW_BYTE_ADDRESS_BUFFER) {
+        auto buffer = rhi::QueryInterfacePtr<IVulkanBuffer>(object).Get();
         assert(!buffer || buffer->Owner() == device_);
         if (!TransitionBuffer(buffer, stages, b.type == BINDING_UNIFORM_BUFFER ? VK_ACCESS_UNIFORM_READ_BIT : access))
           return false;
-      } else if (image_binding) {
-        auto image = rhi::QueryInterfacePtr<IVulkanImage>(native->GetReferences()[binding_index][i].Get()).Get();
+      } else {
+        auto image = rhi::QueryInterfacePtr<IVulkanImage>(object).Get();
         const auto &view = native->GetImageView(binding_index, i);
         if (rendering_active_) {
           if (image->DefaultLayout() != VK_IMAGE_LAYOUT_GENERAL) {

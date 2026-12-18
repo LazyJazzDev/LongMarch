@@ -36,6 +36,32 @@ std::vector<BackendAPI> MipBackends() {
 #endif
   return result;
 }
+
+IShader *FullscreenVertexShader(IDevice *device) {
+  return device->CreateShaderFromSource(R"(
+    float4 Main(uint id : SV_VertexID) : SV_Position {
+      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
+    }
+  )",
+                                        "Main", SHADER_STAGE_VERTEX);
+}
+
+bool SupportsCubeArrays(IDevice *device) {
+#if defined(LONGMARCH_VULKAN_ENABLED)
+  if (auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device)) {
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(native->NativePhysicalDevice(), &features);
+    return features.imageCubeArray;
+  }
+#endif
+#if defined(LONGMARCH_METAL_ENABLED)
+  if (auto native = QueryInterfacePtr<backend::metal::IMetalDevice>(device)) {
+    auto gpu = native->NativeDevice();
+    return gpu->supportsFamily(MTL::GPUFamilyApple4) || gpu->supportsFamily(MTL::GPUFamilyMac1);
+  }
+#endif
+  return true;
+}
 }  // namespace
 
 class RhiMip : public testing::TestWithParam<BackendAPI> {
@@ -270,7 +296,7 @@ TEST_P(RhiMip, BorderColorsAreSampledAndFilteredOutsideTexture) {
     }
   }
 #endif
-  ObjPtr<IImage> image = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   ObjPtr<IBuffer> output = device->CreateBuffer({6 * 4 * sizeof(float)});
   ASSERT_TRUE(image && output);
   ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
@@ -342,20 +368,21 @@ TEST_P(RhiMip, CreationResolvesChainsAndRejectsInvalidLevels) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   Track(device.Get());
-  ObjPtr<IImage> legacy = device->CreateImage({19, 7, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ASSERT_TRUE(legacy);
-  EXPECT_EQ(legacy->GetDesc().mip_levels, 1u);
-  ObjPtr<IImage> chain = device->CreateImage({19, 7, IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+  ObjPtr<IImage> single = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 19, 7});
+  ASSERT_TRUE(single);
+  EXPECT_EQ(single->GetDesc().depth_or_layers, 1u);
+  EXPECT_EQ(single->GetDesc().mip_levels, 1u);
+  ObjPtr<IImage> chain = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 19, 7, 1, 0});
   ASSERT_TRUE(chain);
   EXPECT_EQ(chain->GetDesc().mip_levels, 5u);
-  ObjPtr<IImage> partial = device->CreateImage({19, 7, IMAGE_FORMAT_R8G8B8A8_UNORM, 3});
+  ObjPtr<IImage> partial = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 19, 7, 1, 3});
   ASSERT_TRUE(partial);
   EXPECT_EQ(partial->GetDesc().mip_levels, 3u);
 #if !defined(NDEBUG)
-  EXPECT_FALSE(device->CreateImage({19, 7, IMAGE_FORMAT_R8G8B8A8_UNORM, 6}));
-  EXPECT_FALSE(device->CreateImage({0, 7, IMAGE_FORMAT_R8G8B8A8_UNORM, 0}));
-  EXPECT_FALSE(device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM, UINT32_MAX}));
-  EXPECT_FALSE(device->CreateImage({1, 1, static_cast<ImageFormat>(-1), 1}));
+  EXPECT_FALSE(device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 19, 7, 1, 6}));
+  EXPECT_FALSE(device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 0, 7, 1, 0}));
+  EXPECT_FALSE(device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, UINT32_MAX}));
+  EXPECT_FALSE(device->CreateImage({IMAGE_TYPE_2D, static_cast<ImageFormat>(-1), 1, 1}));
 #endif
 }
 
@@ -369,7 +396,8 @@ TEST_P(RhiMip, PaddedMipUploadsSnapshotEveryLevelAndSingleUpdatesAreIsolated) {
   ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
   ASSERT_TRUE(queue && assist);
   for (const auto dimensions : {std::array<uint32_t, 2>{19, 7}, {1, 9}, {8, 1}, {1, 1}}) {
-    ObjPtr<IImage> image = device->CreateImage({dimensions[0], dimensions[1], IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+    ObjPtr<IImage> image =
+        device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, dimensions[0], dimensions[1], 1, 0});
     ASSERT_TRUE(image);
     const auto levels = image->GetDesc().mip_levels;
     std::vector<std::vector<uint8_t>> padded(levels), expected(levels);
@@ -458,7 +486,7 @@ TEST_P(RhiMip, InvalidMipTransfersInvalidateRecording) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   Track(device.Get());
-  ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 0});
   ASSERT_TRUE(image);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
@@ -480,7 +508,7 @@ TEST_P(RhiMip, MipViewsCaptureRangesAndSynchronizeDisjointReadWrites) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   Track(device.Get());
-  ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 0});
   ASSERT_TRUE(image);
   const std::string source = R"(
     RHI_TEXTURE2D(0,0,float4,sourceImage);
@@ -544,7 +572,8 @@ TEST_P(RhiMip, GpuGenerationMatchesLinearReferenceAndSupportsPartialChains) {
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_COMPUTE);
   ASSERT_TRUE(queue);
   for (auto dimensions : {std::array<uint32_t, 2>{8, 8}, {19, 7}, {1, 9}, {8, 1}, {1, 1}}) {
-    ObjPtr<IImage> image = device->CreateImage({dimensions[0], dimensions[1], IMAGE_FORMAT_R32G32B32A32_SFLOAT, 0});
+    ObjPtr<IImage> image =
+        device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, dimensions[0], dimensions[1], 1, 0});
     ASSERT_TRUE(image);
     std::vector<std::vector<float>> expected(image->GetDesc().mip_levels);
     expected[0].resize(dimensions[0] * dimensions[1] * 4);
@@ -613,7 +642,7 @@ TEST_P(RhiMip, GpuGenerationMatchesLinearReferenceAndSupportsPartialChains) {
     EXPECT_FALSE(commands->Submit());
 #endif
   }
-  ObjPtr<IImage> integer = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT, 0});
+  ObjPtr<IImage> integer = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 4, 4, 1, 0});
   ASSERT_TRUE(integer);
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
   EXPECT_FALSE(commands->CmdGenerateMipmaps(integer.Get()));
@@ -629,7 +658,7 @@ TEST_P(RhiMip, DemoDrawsNineAnimatedCubesWithDistinctFiltering) {
   rhi_mip_demo::Scene scene;
   ASSERT_TRUE(scene.Initialize(device.Get(), IMAGE_FORMAT_R8G8B8A8_UNORM));
   constexpr uint32_t width = 1296, height = 936, cell_width = 432, cell_height = 288;
-  ObjPtr<IImage> target = device->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, width, height});
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(target && queue);
   std::vector<uint8_t> previous;
@@ -684,16 +713,14 @@ TEST_P(RhiMip, DemoDrawsNineAnimatedCubesWithDistinctFiltering) {
 TEST(RhiMipDescription, DimensionsHaveDistinctSliceRules) {
   constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
   ImageDesc desc, level;
-  EXPECT_FALSE(NormalizeImageDesc({4, 4, format, 1, IMAGE_TYPE_2D, 2}, desc));
-  EXPECT_FALSE(NormalizeImageDesc({4, 4, format, 1, IMAGE_TYPE_CUBE, 5}, desc));
-  EXPECT_FALSE(NormalizeImageDesc({4, 2, format, 1, IMAGE_TYPE_CUBE, 6}, desc));
-  EXPECT_FALSE(NormalizeImageDesc({4, 4, format, 1, IMAGE_TYPE_2D_ARRAY, 0}, desc));
-  EXPECT_FALSE(NormalizeImageDesc({4, 4, IMAGE_FORMAT_D32_SFLOAT, 1, IMAGE_TYPE_3D, 3}, desc));
-  ASSERT_TRUE(NormalizeImageDesc({2, 3, format, 0, IMAGE_TYPE_3D, 9}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4, 2}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({IMAGE_TYPE_2D, format, 4, 4, 0}, desc));
+  EXPECT_FALSE(NormalizeImageDesc({IMAGE_TYPE_3D, IMAGE_FORMAT_D32_SFLOAT, 4, 4, 3}, desc));
+  ASSERT_TRUE(NormalizeImageDesc({IMAGE_TYPE_3D, format, 2, 3, 9, 0}, desc));
   EXPECT_EQ(desc.mip_levels, 4u);
   ASSERT_TRUE(ImageMipDesc(desc, 2, level));
   EXPECT_EQ(level.depth_or_layers, 2u);
-  ASSERT_TRUE(NormalizeImageDesc({2, 3, format, 0, IMAGE_TYPE_2D_ARRAY, 9}, desc));
+  ASSERT_TRUE(NormalizeImageDesc({IMAGE_TYPE_2D, format, 2, 3, 9, 0}, desc));
   EXPECT_EQ(desc.mip_levels, 2u);
   ASSERT_TRUE(ImageMipDesc(desc, 1, level));
   EXPECT_EQ(level.depth_or_layers, 9u);
@@ -707,13 +734,11 @@ TEST_P(RhiMip, DimensionsSliceTransfersAndViewValidation) {
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
-  for (const auto type : {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D}) {
+  for (const auto type : {IMAGE_TYPE_2D, IMAGE_TYPE_3D}) {
     SCOPED_TRACE(type);
-    ObjPtr<IImage> image = device->CreateImage({6, 6, IMAGE_FORMAT_R8G8B8A8_UNORM, 0, type, 6});
+    ObjPtr<IImage> image = device->CreateImage({type, IMAGE_FORMAT_R8G8B8A8_UNORM, 6, 6, 6, 0});
     ASSERT_TRUE(image);
-    const auto binding = type == IMAGE_TYPE_CUBE ? BINDING_TEXTURECUBE
-                         : type == IMAGE_TYPE_3D ? BINDING_TEXTURE3D
-                                                 : BINDING_TEXTURE2DARRAY;
+    const auto binding = type == IMAGE_TYPE_3D ? BINDING_TEXTURE3D : BINDING_TEXTURE2DARRAY;
     ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, binding}, {1, BINDING_TEXTURE2D}}});
     ASSERT_TRUE(group);
     EXPECT_FALSE(group->BindResource(1, image.Get()));
@@ -751,10 +776,11 @@ TEST_P(RhiMip, DimensionsSliceTransfersAndViewValidation) {
     commands = queue->CreateCommandContext();
     ASSERT_TRUE(commands);
     EXPECT_FALSE(commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 1, slices}));
-    commands = queue->CreateCommandContext();
-    ASSERT_TRUE(commands);
-    if (type == IMAGE_TYPE_3D)
+    if (type == IMAGE_TYPE_3D) {
+      commands = queue->CreateCommandContext();
+      ASSERT_TRUE(commands);
       EXPECT_FALSE(commands->CmdBeginRendering({{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
+    }
   }
 }
 
@@ -766,72 +792,114 @@ TEST_P(RhiMip, DimensionsComputeSamplesEveryFaceAndLayerAtMipOne) {
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_COMPUTE);
   ASSERT_TRUE(queue);
-  ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
+  constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
+  ObjPtr<IImage> seed = device->CreateImage({IMAGE_TYPE_2D, format, 18, 1});
+  ObjPtr<IImage> faces = device->CreateImage({IMAGE_TYPE_2D, format, 2, 2, 18, 2});
+  ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, format, 2, 2, 12, 2});
+  ObjPtr<IImage> output = device->CreateImage({IMAGE_TYPE_2D, format, 12, 1});
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(seed && faces && volume && output && commands);
+
+  // A single-layer image must support array bindings for both reads and writes.
+  ObjPtr<IShader> fill_shader = device->CreateShaderFromSource(R"(
+    RHI_TEXTURE2DARRAY(0,0,float4,seed);
+    RHI_RW_TEXTURE2DARRAY(0,1,float4,faces);
+    [numthreads(1,1,1)] void Main(uint3 id:SV_DispatchThreadID) {
+      faces[uint3(0,0,id.x)] = seed.Load(int4(id.x,0,0,0));
+    }
+  )",
+                                                               "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(fill_shader);
+  BindingLayoutDesc fill_layout{{{0, BINDING_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE},
+                                 {1, BINDING_RW_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE}}};
+  ObjPtr<IComputeProgram> fill_program = device->CreateComputeProgram({fill_shader.Get(), {{fill_layout}}});
+  ObjPtr<IBindingGroup> fill_group = device->CreateBindingGroup(fill_layout);
+  ASSERT_TRUE(fill_program && fill_group && fill_group->BindResource(0, seed.Get()));
+  ASSERT_TRUE(fill_group->BindResource(1, ImageView{faces.Get(), 1}));
+  uint32_t pixels[18]{};
+  for (uint32_t i = 0; i < 18; ++i)
+    pixels[i] = 10 + i * 10;
+  ASSERT_TRUE(commands->CmdUploadImage(seed.Get(), pixels, sizeof(pixels)));
+  for (uint32_t i = 0; i < 6; ++i) {
+    const uint32_t pixel = 200 + i;
+    ASSERT_TRUE(commands->CmdUploadImage(volume.Get(), &pixel, sizeof(pixel), 1, i));
+  }
+  ASSERT_TRUE(commands->CmdBindComputeProgram(fill_program.Get()));
+  ASSERT_TRUE(commands->CmdBindGroup(0, fill_group.Get()));
+  ASSERT_TRUE(commands->CmdDispatch(18));
+
+  // View the same mip as one cube, six ordinary layers and two cubes starting at face 6.
+  const bool cube_arrays = SupportsCubeArrays(device.Get());
+  std::string source = cube_arrays ? "#define TEST_CUBE_ARRAY 1\n" : "";
+  source += R"(
     RHI_TEXTURECUBE(0,0,float4,env);
     RHI_TEXTURE2DARRAY(0,1,float4,plates);
     RHI_TEXTURE3D(0,2,float4,volume);
     RHI_SAMPLER(0,3,sampling);
-    RHI_RW_STRUCTURED_BUFFER(0,4,float4,output);
+    RHI_RW_TEXTURE2DARRAY(0,4,float4,output);
+#ifdef TEST_CUBE_ARRAY
+    RHI_TEXTURECUBEARRAY(0,5,float4,cubes);
+#endif
     [numthreads(1,1,1)] void Main(uint3 id:SV_DispatchThreadID) {
       float3 axis[6] = {float3(1,0,0), float3(-1,0,0), float3(0,1,0),
                         float3(0,-1,0), float3(0,0,1), float3(0,0,-1)};
-      uint i = id.x;
-      output[i] = float4(env.SampleLevel(sampling, axis[i], 0).r,
-                         plates.SampleLevel(sampling, float3(.5,.5,i), 0).r,
-                         volume.SampleLevel(sampling, float3(.5,.5,(i+.5)/6.0), 0).r, 1);
+      uint i = id.x % 6;
+      float cubeValue = 1;
+#ifdef TEST_CUBE_ARRAY
+      cubeValue = cubes.SampleLevel(sampling, float4(axis[i], id.x/6), 0).r;
+#endif
+      output[id] = float4(env.SampleLevel(sampling, axis[i], 0).r,
+                          plates.SampleLevel(sampling, float3(.5,.5,i), 0).r,
+                          volume.SampleLevel(sampling, float3(.5,.5,(i+.5)/6.0), 0).r, cubeValue);
     }
-  )",
-                                                          "Main", SHADER_STAGE_COMPUTE);
+  )";
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(source, "Main", SHADER_STAGE_COMPUTE);
   ASSERT_TRUE(shader);
   BindingLayoutDesc layout{{{0, BINDING_TEXTURECUBE, 1, SHADER_VISIBILITY_COMPUTE},
                             {1, BINDING_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE},
                             {2, BINDING_TEXTURE3D, 1, SHADER_VISIBILITY_COMPUTE},
                             {3, BINDING_SAMPLER, 1, SHADER_VISIBILITY_COMPUTE},
-                            {4, BINDING_RW_STRUCTURED_BUFFER, 1, SHADER_VISIBILITY_COMPUTE, 16}}};
+                            {4, BINDING_RW_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_COMPUTE}}};
+  if (cube_arrays)
+    layout.bindings.push_back({5, BINDING_TEXTURECUBEARRAY, 1, SHADER_VISIBILITY_COMPUTE});
   ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
   ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
-  float samples[6][4]{};
-  ObjPtr<IBuffer> output = device->CreateBuffer({sizeof(samples)});
-  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-  ASSERT_TRUE(program && group && sampler && output && commands);
+  ASSERT_TRUE(program && group && sampler);
+  ASSERT_TRUE(group->BindResource(0, ImageView{faces.Get(), 1, 1, 0, 6}));
+  ASSERT_TRUE(group->BindResource(1, ImageView{faces.Get(), 1, 1, 6, 6}));
+  ASSERT_TRUE(group->BindResource(2, ImageView{volume.Get(), 1, 1}));
   ASSERT_TRUE(group->BindResource(3, sampler.Get()));
   ASSERT_TRUE(group->BindResource(4, output.Get()));
-  ObjPtr<IImage> plates;
-  const ImageType types[] = {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D};
-  for (uint32_t binding = 0; binding < 3; ++binding) {
-    ObjPtr<IImage> image =
-        device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, types[binding], binding == 2 ? 12u : 6u});
-    ASSERT_TRUE(image);
-    for (uint32_t i = 0; i < 6; ++i) {
-      const uint32_t pixel = 10 + binding * 60 + i * 10;
-      ASSERT_TRUE(commands->CmdUploadImage(image.Get(), &pixel, 4, 1, i));
-    }
-    ASSERT_TRUE(group->BindResource(binding, ImageView{image.Get(), 1, 1}));
-    if (types[binding] == IMAGE_TYPE_2D_ARRAY)
-      plates = image;
-  }
+  if (cube_arrays)
+    ASSERT_TRUE(group->BindResource(5, ImageView{faces.Get(), 1, 1, 6}));
   ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
-  ASSERT_TRUE(commands->CmdDispatch(6));
-  ObjPtr<IDownloadToken> read = commands->CmdDownloadBuffer(output.Get(), 0, sizeof(samples));
+  ASSERT_TRUE(commands->CmdDispatch(12));
+  ObjPtr<IDownloadToken> read = commands->CmdDownloadImage(output.Get());
   ASSERT_TRUE(read);
-  // A slice write invalidates the sampled state even if the group stays bound.
-  const uint32_t pixel = 217;
-  ASSERT_TRUE(commands->CmdUploadImage(plates.Get(), &pixel, sizeof(pixel), 1, 4));
-  ASSERT_TRUE(commands->CmdDispatch(6));
-  ASSERT_TRUE(commands->CmdDispatch(6));
-  ObjPtr<IDownloadToken> updated = commands->CmdDownloadBuffer(output.Get(), 0, sizeof(samples));
+  // A single slice write must invalidate both overlapping sampled views without rebinding.
+  const uint32_t replacement = 217;
+  ASSERT_TRUE(commands->CmdUploadImage(faces.Get(), &replacement, sizeof(replacement), 1, 10));
+  ASSERT_TRUE(commands->CmdDispatch(12));
+  ASSERT_TRUE(commands->CmdDispatch(12));
+  ObjPtr<IDownloadToken> updated = commands->CmdDownloadImage(output.Get());
   ASSERT_TRUE(updated);
   ObjPtr<ISubmissionToken> submitted = commands->Submit();
   ASSERT_TRUE(submitted && submitted->WaitHost());
-  ASSERT_TRUE(read->CopyTo(samples, sizeof(samples)));
-  for (int i = 0; i < 6; ++i)
-    for (int binding = 0; binding < 3; ++binding)
-      EXPECT_NEAR(samples[i][binding] * 255, 10 + binding * 60 + i * 10, 0.01f);
-  ASSERT_TRUE(updated->CopyTo(samples, sizeof(samples)));
-  for (int i = 0; i < 6; ++i)
-    EXPECT_NEAR(samples[i][1] * 255, i == 4 ? pixel : 70 + i * 10, 0.01f);
+  for (auto result : {read.Get(), updated.Get()}) {
+    if (result == updated.Get())
+      pixels[10] = replacement;
+    uint8_t samples[12][4]{};
+    ASSERT_TRUE(result->CopyTo(samples, sizeof(samples)));
+    for (uint32_t i = 0; i < 12; ++i) {
+      SCOPED_TRACE(i);
+      EXPECT_EQ(samples[i][0], pixels[i % 6]);
+      EXPECT_EQ(samples[i][1], pixels[6 + i % 6]);
+      EXPECT_EQ(samples[i][2], 200 + i % 6);
+      EXPECT_EQ(samples[i][3], cube_arrays ? pixels[6 + i] : 255u);
+    }
+  }
 }
 
 TEST_P(RhiMip, DimensionsInterleaveSliceTransfersAndLateGraphicsBinding) {
@@ -843,14 +911,9 @@ TEST_P(RhiMip, DimensionsInterleaveSliceTransfersAndLateGraphicsBinding) {
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
   constexpr uint32_t layers = 64;
-  ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, IMAGE_TYPE_2D_ARRAY, layers});
-  ObjPtr<IImage> frame = device->CreateImage({layers, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IShader> vs = device->CreateShaderFromSource(R"(
-    float4 Main(uint id : SV_VertexID) : SV_Position {
-      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
-    }
-  )",
-                                                      "Main", SHADER_STAGE_VERTEX);
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, 2, layers, 2});
+  ObjPtr<IImage> frame = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, layers, 1});
+  ObjPtr<IShader> vs = FullscreenVertexShader(device.Get());
   ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
     RHI_TEXTURE2DARRAY(0,0,float4,tex);
     float4 Main(float4 p : SV_Position) : SV_Target0 { return tex.Load(int4(0,0,int(p.x),0)); }
@@ -947,51 +1010,48 @@ TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_COMPUTE);
   ASSERT_TRUE(program && group && queue);
-  for (auto type : {IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_CUBE}) {
-    SCOPED_TRACE(type);
-    ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT, 3, type, 6});
-    ObjPtr<IImage> volume = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT, 3, IMAGE_TYPE_3D, 4});
-    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-    ASSERT_TRUE(image && volume && commands);
-    EXPECT_FALSE(group->BindResource(0, volume.Get()));
-    EXPECT_FALSE(group->BindResource(2, image.Get()));
-    EXPECT_FALSE(group->BindResource(0, ImageView{image.Get(), 1, 2}));
-    EXPECT_FALSE(group->BindResource(1, ImageView{image.Get(), 1, 1, 5, 2}));
-    EXPECT_FALSE(group->BindResource(2, ImageView{volume.Get(), 0, 1, 1, 1}));
-    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 0, 3}, {7u, 0u, 0u, 0u}));
-    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1, 1, 1, 1}, {11u, 0u, 0u, 0u}));
-    ASSERT_TRUE(commands->CmdClearImage({volume.Get(), 1}, {5u, 0u, 0u, 0u}));
-    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 0, 3, 2}));
-    ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), 1, 1, 1, 2}));
-    ASSERT_TRUE(group->BindResource(2, ImageView{volume.Get(), 1}));
-    ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
-    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
-    // Updating the group must not change the layer range already captured.
-    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 1, 5}));
-    ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
-    ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
-    // Changing a non-leading layer must invalidate the cached range.
-    const uint32_t replacement[] = {40, 40, 40, 40};
-    ASSERT_TRUE(commands->CmdUploadImage(image.Get(), replacement, 8, 1, 4));
-    ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
-    std::vector<ObjPtr<IDownloadToken>> reads;
-    for (uint32_t slice = 0; slice < 6; ++slice)
-      reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 1, slice}));
-    for (uint32_t z = 0; z < 2; ++z)
-      reads.emplace_back(commands->CmdDownloadImage(volume.Get(), {0, 0, 2, 2, 1, z}));
-    reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 0, 3}));
-    reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 2, 4}));
-    ObjPtr<ISubmissionToken> done = commands->Submit();
-    ASSERT_TRUE(done && done->WaitHost());
-    const uint32_t expected[] = {7, 11, 7, 40, 48, 7, 305, 308, 7, 7};
-    ASSERT_EQ(reads.size(), std::size(expected));
-    for (size_t i = 0; i < reads.size(); ++i) {
-      SCOPED_TRACE(i);
-      uint32_t data[4]{};
-      ASSERT_TRUE(reads[i] && reads[i]->CopyTo(data, sizeof(data)));
-      for (size_t p = 0; p < reads[i]->GetSize() / sizeof(uint32_t); ++p)
-        EXPECT_EQ(data[p], expected[i]);
-    }
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 4, 4, 6, 3});
+  ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, IMAGE_FORMAT_R32_UINT, 4, 4, 4, 3});
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(image && volume && commands);
+  EXPECT_FALSE(group->BindResource(0, volume.Get()));
+  EXPECT_FALSE(group->BindResource(2, image.Get()));
+  EXPECT_FALSE(group->BindResource(0, ImageView{image.Get(), 1, 2}));
+  EXPECT_FALSE(group->BindResource(1, ImageView{image.Get(), 1, 1, 5, 2}));
+  EXPECT_FALSE(group->BindResource(2, ImageView{volume.Get(), 0, 1, 1, 1}));
+  ASSERT_TRUE(commands->CmdClearImage({image.Get(), 0, 3}, {7u, 0u, 0u, 0u}));
+  ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1, 1, 1, 1}, {11u, 0u, 0u, 0u}));
+  ASSERT_TRUE(commands->CmdClearImage({volume.Get(), 1}, {5u, 0u, 0u, 0u}));
+  ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 0, 3, 2}));
+  ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), 1, 1, 1, 2}));
+  ASSERT_TRUE(group->BindResource(2, ImageView{volume.Get(), 1}));
+  ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  // Updating the group must not change the layer range already captured.
+  ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 1, 5}));
+  ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
+  ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
+  // Changing a non-leading layer must invalidate the cached range.
+  const uint32_t replacement[] = {40, 40, 40, 40};
+  ASSERT_TRUE(commands->CmdUploadImage(image.Get(), replacement, 8, 1, 4));
+  ASSERT_TRUE(commands->CmdDispatch(2, 2, 2));
+  std::vector<ObjPtr<IDownloadToken>> reads;
+  for (uint32_t slice = 0; slice < 6; ++slice)
+    reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 1, slice}));
+  for (uint32_t z = 0; z < 2; ++z)
+    reads.emplace_back(commands->CmdDownloadImage(volume.Get(), {0, 0, 2, 2, 1, z}));
+  reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 0, 3}));
+  reads.emplace_back(commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 2, 4}));
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  const uint32_t expected[] = {7, 11, 7, 40, 48, 7, 305, 308, 7, 7};
+  ASSERT_EQ(reads.size(), std::size(expected));
+  for (size_t i = 0; i < reads.size(); ++i) {
+    SCOPED_TRACE(i);
+    uint32_t data[4]{};
+    ASSERT_TRUE(reads[i] && reads[i]->CopyTo(data, sizeof(data)));
+    for (size_t p = 0; p < reads[i]->GetSize() / sizeof(uint32_t); ++p)
+      EXPECT_EQ(data[p], expected[i]);
   }
 }
 
@@ -1006,7 +1066,7 @@ TEST_P(RhiMip, DimensionsFirstUseFollowsSubmissionOrder) {
   ASSERT_TRUE(graphics && compute);
   for (bool compute_first : {true, false}) {
     SCOPED_TRACE(compute_first);
-    ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R32_UINT, 2, IMAGE_TYPE_2D_ARRAY, 4});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 2, 2, 4, 2});
     ASSERT_TRUE(image);
     {
       ObjPtr<ICommandContext> unused = graphics->CreateCommandContext();
@@ -1029,6 +1089,66 @@ TEST_P(RhiMip, DimensionsFirstUseFollowsSubmissionOrder) {
   }
 }
 
+TEST_P(RhiMip, DimensionsDrawCapturesCubeArrayFaceRange) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  if (!SupportsCubeArrays(device.Get()))
+    GTEST_SKIP() << "Cube array sampling unavailable.";
+  Track(device.Get());
+  constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
+  ObjPtr<IShader> vs = FullscreenVertexShader(device.Get());
+  ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
+    RHI_TEXTURECUBEARRAY(0,0,float4,probes);
+    RHI_SAMPLER(0,1,sampling);
+    float4 Main() : SV_Target0 {
+      return probes.SampleLevel(sampling, float4(0,0,1,1), 0);
+    }
+  )",
+                                                      "Main", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  BindingLayoutDesc layout{{{0, BINDING_TEXTURECUBEARRAY, 1, SHADER_VISIBILITY_FRAGMENT},
+                            {1, BINDING_SAMPLER, 1, SHADER_VISIBILITY_FRAGMENT}}};
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.color_formats = {format};
+  desc.pipeline_layout = {{layout}};
+  ObjPtr<IProgram> program = device->CreateProgram(desc);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
+  ObjPtr<IImage> faces = device->CreateImage({IMAGE_TYPE_2D, format, 2, 2, 18});
+  ObjPtr<IImage> result = device->CreateImage({IMAGE_TYPE_2D, format, 1, 1, 2});
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(program && group && sampler && faces && result && queue);
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && group->BindResource(1, sampler.Get()));
+  // +Z of the second cube is face 10 relative to each captured view.
+  ASSERT_TRUE(commands->CmdClearImage({faces.Get(), 0, 1, 10, 1}, {1.f, 0.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage({faces.Get(), 0, 1, 16, 1}, {0.f, 1.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 1, 1, 0, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 1, 1}));
+  std::array<ObjPtr<IDownloadToken>, 2> reads;
+  for (uint32_t i = 0; i < reads.size(); ++i) {
+    ASSERT_TRUE(group->BindResource(0, ImageView{faces.Get(), 0, 1, 6 * i, 12}));
+    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+    ASSERT_TRUE(commands->CmdBeginRendering(
+        {{{result.Get(), ATTACHMENT_LOAD_OP_DISCARD, ATTACHMENT_STORE_OP_STORE, {}, 0, i}}}));
+    ASSERT_TRUE(commands->CmdDraw(3));
+    ASSERT_TRUE(commands->CmdEndRendering());
+    reads[i] = commands->CmdDownloadImage(result.Get(), {0, 0, 1, 1, 0, i});
+  }
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  for (uint32_t i = 0; i < reads.size(); ++i) {
+    uint32_t pixel{};
+    ASSERT_TRUE(reads[i] && reads[i]->CopyTo(&pixel, sizeof(pixel)));
+    EXPECT_EQ(pixel, i ? 0xff00ff00u : 0xff0000ffu);
+  }
+}
+
 TEST_P(RhiMip, DimensionsDrawToSelectedMipAndLayers) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
@@ -1036,12 +1156,7 @@ TEST_P(RhiMip, DimensionsDrawToSelectedMipAndLayers) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IShader> vs = device->CreateShaderFromSource(R"(
-    float4 Main(uint id : SV_VertexID) : SV_Position {
-      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
-    }
-  )",
-                                                      "Main", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> vs = FullscreenVertexShader(device.Get());
   ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
     RHI_TEXTURE2DARRAY(0,0,float4,source);
     RHI_TEXTURE2D(0,1,float4,reference);
@@ -1065,51 +1180,47 @@ TEST_P(RhiMip, DimensionsDrawToSelectedMipAndLayers) {
   pd.pipeline_layout = {{layout}};
   ObjPtr<IProgram> program = device->CreateProgram(pd);
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
-  ObjPtr<IImage> reference = device->CreateImage({1, 1, format});
+  ObjPtr<IImage> reference = device->CreateImage({IMAGE_TYPE_2D, format, 1, 1});
   ASSERT_TRUE(program && group && reference && group->BindResource(1, reference.Get()));
-  for (auto type : {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY}) {
-    SCOPED_TRACE(type);
-    ObjPtr<IImage> image = device->CreateImage({4, 4, format, 2, type, 6});
-    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-    ASSERT_TRUE(image && commands);
-    ASSERT_TRUE(commands->CmdClearImage(reference.Get(), {0.f, 1.f, 0.f, 1.f}));
-    ASSERT_TRUE(commands->CmdClearImage(image.Get(), {0.f, 0.f, 1.f, 1.f}));
-    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 0, 1, 2, 1}, {1.f, 0.f, 0.f, 1.f}));
-    ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1}, {0.f, 0.f, 1.f, 1.f}));
-    ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 0, 1, 2, 1}));
-    ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
-    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
-    ASSERT_TRUE(commands->CmdSetViewport({0, 0, 2, 2, 0, 1}));
-    ASSERT_TRUE(commands->CmdSetScissor({0, 0, 2, 2}));
-    RenderingInfo info;
-    for (auto slice : {1u, 5u})
-      info.color_attachments.push_back(
-          {image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {}, 1, slice});
-    ASSERT_TRUE(commands->CmdBeginRendering(info));
-    ASSERT_TRUE(commands->CmdDraw(3));
-    ASSERT_TRUE(commands->CmdEndRendering());
-    std::swap(info.color_attachments[0], info.color_attachments[1]);
-    // A readback must not prevent binding the source after the next pass begins.
-    ObjPtr<IDownloadToken> snapshot = commands->CmdDownloadImage(reference.Get());
-    ASSERT_TRUE(snapshot && commands->CmdBindProgram(program.Get()));
-    ASSERT_TRUE(commands->CmdBeginRendering(info));
-    ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
-    ASSERT_TRUE(commands->CmdDraw(3));
-    ASSERT_TRUE(commands->CmdEndRendering());
-    std::array<ObjPtr<IDownloadToken>, 6> reads;
-    for (uint32_t i = 0; i < reads.size(); ++i)
-      reads[i] = commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 1, i});
-    ObjPtr<ISubmissionToken> done = commands->Submit();
-    ASSERT_TRUE(done && done->WaitHost());
-    uint32_t saved{};
-    ASSERT_TRUE(snapshot->CopyTo(&saved, sizeof(saved)));
-    EXPECT_EQ(saved, 0xff00ff00u);
-    for (uint32_t i = 0; i < reads.size(); ++i) {
-      uint32_t data[4]{};
-      ASSERT_TRUE(reads[i] && reads[i]->CopyTo(data, sizeof(data)));
-      for (auto pixel : data)
-        EXPECT_EQ(pixel, i == 5 ? 0xff0000ffu : i == 1 ? 0xff00ff00u : 0xffff0000u) << i;
-    }
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 4, 4, 6, 2});
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(image && commands);
+  ASSERT_TRUE(commands->CmdClearImage(reference.Get(), {0.f, 1.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage(image.Get(), {0.f, 0.f, 1.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage({image.Get(), 0, 1, 2, 1}, {1.f, 0.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage({image.Get(), 1}, {0.f, 0.f, 1.f, 1.f}));
+  ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 0, 1, 2, 1}));
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 2, 2, 0, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 2, 2}));
+  RenderingInfo info;
+  for (auto slice : {1u, 5u})
+    info.color_attachments.push_back({image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {}, 1, slice});
+  ASSERT_TRUE(commands->CmdBeginRendering(info));
+  ASSERT_TRUE(commands->CmdDraw(3));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  std::swap(info.color_attachments[0], info.color_attachments[1]);
+  // A readback must not prevent binding the source after the next pass begins.
+  ObjPtr<IDownloadToken> snapshot = commands->CmdDownloadImage(reference.Get());
+  ASSERT_TRUE(snapshot && commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBeginRendering(info));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdDraw(3));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  std::array<ObjPtr<IDownloadToken>, 6> reads;
+  for (uint32_t i = 0; i < reads.size(); ++i)
+    reads[i] = commands->CmdDownloadImage(image.Get(), {0, 0, 2, 2, 1, i});
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  uint32_t saved{};
+  ASSERT_TRUE(snapshot->CopyTo(&saved, sizeof(saved)));
+  EXPECT_EQ(saved, 0xff00ff00u);
+  for (uint32_t i = 0; i < reads.size(); ++i) {
+    uint32_t data[4]{};
+    ASSERT_TRUE(reads[i] && reads[i]->CopyTo(data, sizeof(data)));
+    for (auto pixel : data)
+      EXPECT_EQ(pixel, i == 5 ? 0xff0000ffu : i == 1 ? 0xff00ff00u : 0xffff0000u) << i;
   }
 }
 
@@ -1121,9 +1232,9 @@ TEST_P(RhiMip, DimensionsClearUntouchedMipAfterLateBinding) {
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
-  ObjPtr<IImage> image = device->CreateImage({2, 2, format, 2});
-  ObjPtr<IImage> layers = device->CreateImage({2, 2, format, 2, IMAGE_TYPE_2D_ARRAY, 2});
-  ObjPtr<IImage> frame = device->CreateImage({1, 1, format});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 2, 2, 1, 2});
+  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, format, 2, 2, 2, 2});
+  ObjPtr<IImage> frame = device->CreateImage({IMAGE_TYPE_2D, format, 1, 1});
   ASSERT_TRUE(queue && image && layers && frame);
   // Initialize in a separate context so the first use during rendering only touches mip 1.
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
@@ -1132,12 +1243,7 @@ TEST_P(RhiMip, DimensionsClearUntouchedMipAfterLateBinding) {
   ObjPtr<ISubmissionToken> ready = commands->Submit();
   ASSERT_TRUE(ready && ready->WaitHost());
 
-  ObjPtr<IShader> vs = device->CreateShaderFromSource(R"(
-    float4 Main(uint id : SV_VertexID) : SV_Position {
-      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
-    }
-  )",
-                                                      "Main", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> vs = FullscreenVertexShader(device.Get());
   ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
     RHI_TEXTURE2D(0,0,float4,plane);
     RHI_TEXTURE2DARRAY(0,1,float4,planes);
@@ -1189,13 +1295,30 @@ TEST_P(RhiMip, DimensionsValidateAttachmentAndClearRanges) {
   Track(device.Get());
   constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> image = device->CreateImage({8, 8, format, 3});
-  ObjPtr<IImage> cube = device->CreateImage({4, 4, format, 2, IMAGE_TYPE_CUBE, 6});
-  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBE}}});
-  ASSERT_TRUE(image && cube && queue && group);
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 8, 8, 1, 3});
+  ObjPtr<IImage> cube = device->CreateImage({IMAGE_TYPE_2D, format, 4, 4, 6, 2});
+  ObjPtr<IImage> rectangle = device->CreateImage({IMAGE_TYPE_2D, format, 4, 2, 6});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBE}, {1, BINDING_TEXTURE2DARRAY}}});
+  ASSERT_TRUE(image && cube && rectangle && queue && group);
+  ASSERT_TRUE(group->BindResource(1, rectangle.Get()));
+  EXPECT_FALSE(group->BindResource(0, rectangle.Get()));
   EXPECT_FALSE(group->BindResource(0, ImageView{cube.Get(), 0, 1, 1, 5}));
   EXPECT_FALSE(group->BindResource(0, ImageView{cube.Get(), 0, 1, 2, UINT32_MAX}));
-  EXPECT_TRUE(group->BindResource(0, ImageView{cube.Get(), 0, 1, 0, 6}));
+  EXPECT_TRUE(group->BindResource(0, cube.Get()));
+  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, format, 4, 4, 13});
+  ASSERT_TRUE(layers);
+  EXPECT_FALSE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 0, 12}));
+  EXPECT_FALSE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 6}));
+  ObjPtr<IBindingGroup> arrays = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBEARRAY}}});
+  ASSERT_EQ(bool(arrays), SupportsCubeArrays(device.Get()));
+  if (arrays) {
+    EXPECT_FALSE(arrays->BindResource(0, rectangle.Get()));
+    EXPECT_FALSE(arrays->BindResource(0, layers.Get()));
+    EXPECT_FALSE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 12}));
+    EXPECT_TRUE(arrays->BindResource(0, cube.Get()));
+    EXPECT_TRUE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 0, 12}));
+    EXPECT_TRUE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 6}));
+  }
   auto invalid = [&](const RenderingInfo &info) {
     ObjPtr<ICommandContext> context = queue->CreateCommandContext();
     ASSERT_TRUE(context);
@@ -1240,7 +1363,7 @@ TEST_P(RhiMip, DimensionsDemoSamplesCubeDiscreteArrayAndContinuousVolume) {
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
   constexpr uint32_t side = 129, width = side * 3;
-  ObjPtr<IImage> frame = device->CreateImage({width, side, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> frame = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, width, side});
   ASSERT_TRUE(frame);
   rhi_dimensions_demo::Scene scene;
   ASSERT_TRUE(scene.Initialize(device.Get(), frame->GetDesc().format));
@@ -1272,8 +1395,23 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
+  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 6});
+  ASSERT_TRUE(layers);
+  auto array_image = QueryInterfacePtr<backend::vulkan::IVulkanImage>(layers.Get());
+  ASSERT_TRUE(array_image);
+  const auto array = array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+  const auto cube = array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_CUBE);
+  ASSERT_TRUE(array && cube);
+  EXPECT_NE(array, cube);
+  if (SupportsCubeArrays(device.Get())) {
+    const auto cubes = array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+    ASSERT_NE(cubes, VK_NULL_HANDLE);
+    EXPECT_NE(cubes, array);
+    EXPECT_NE(cubes, cube);
+  }
+  EXPECT_EQ(cube, array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_CUBE));
   for (uint32_t levels : {1u, 4u}) {
-    ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, levels});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, levels});
     ASSERT_TRUE(image);
     auto native = QueryInterfacePtr<backend::vulkan::IVulkanImage>(image.Get());
     ASSERT_TRUE(native);

@@ -53,7 +53,7 @@ D3D12/Vulkan 的 `PhysicalDevice::mip_feature` 提供图像尺寸、各向异性
 
 ```cpp
 // 省略 mip_levels 时仍只创建一级；0 表示按尺寸创建完整链。
-ObjPtr<IImage> texture = device->CreateImage({1024, 512, IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1024, 512, 1, 0});
 // 以下调用均应检查返回值。
 commands->CmdUploadImage(texture.Get(), pixels, row_pitch);           // 第 0 级
 commands->CmdUploadImage(texture.Get(), level2, level2_pitch, 2);     // 单级
@@ -99,6 +99,6 @@ sampling.compare_op = COMPARE_LESS_EQUAL;
 
 `IMAGE_FORMAT_D32_SFLOAT` 支持作为 `BINDING_TEXTURE2D`，不能作为存储纹理。用作深度附件时，着色器视图不能包含第 0 级。若纹理有多个 mip，可在渲染开始前或渲染中绑定 `ImageView{depth.Get(), 1, 1}`，仅访问第 1 级。采样第 0 级前须先结束深度 pass。Metal 比较采样要求 Apple3 或 Mac2 GPU family，需在 Metal 设备上验证。Shader 翻译代码变化会更新离线缓存 ABI，外部移动应用需要重新准备 shader bundle。
 
-Vulkan 的绑定视图由图像自身缓存：兼容的单层 mip 0 视图复用附件视图；其他单层视图直接按 mip 索引数组，完整 mip 链使用独立槽位，其余连续范围使用 `(base_mip, mip_count)` map。所有原生绑定视图都在首次访问时创建，直到图像销毁时统一释放；无 mip 的普通纹理不额外分配单层视图数组。BindingVersion 保留图像引用，因此已录制命令不会因绑定更新而失去原有视图。同一图像的绑定视图访问由调用方串行化，包括不同 BindingGroup 对该图像的 BindResource 调用；缓存内部不加锁。
+Vulkan 图像缓存自己的绑定视图。原生默认类型覆盖全部层时，兼容的 mip 0 视图复用附件视图，其他单级视图按 mip 索引，完整链使用独立槽位。其余视图按类型、mip 和层范围缓存，同一范围的 Cube、CubeArray 和 2DArray 可以同时使用。BindingVersion 保留图像引用，保证已录制命令继续使用原视图。调用方应串行化同一图像上的 BindResource 和 CmdBeginRendering 操作，缓存内部不加锁。
 
 所有构建都会检查图像形状、传输的 mip 与切片边界、绑定槽位和图像视图的维度及 mip 范围。Debug 还会检查采样器参数、附件同时采样等错误。Release 调用方仍须保证设备归属、行跨度和调用顺序正确。

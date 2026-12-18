@@ -21,10 +21,9 @@ bool NormalizeImageDesc(const ImageDesc &requested, ImageDesc &resolved) {
   const uint32_t maximum = ImageMipLevelCount(requested.width, requested.height,
                                               requested.type == IMAGE_TYPE_3D ? requested.depth_or_layers : 1);
   if (!maximum || requested.mip_levels > maximum || requested.format <= IMAGE_FORMAT_UNKNOWN ||
-      requested.format >= IMAGE_FORMAT_COUNT || !requested.depth_or_layers || requested.type < IMAGE_TYPE_2D ||
-      requested.type > IMAGE_TYPE_3D || (requested.type == IMAGE_TYPE_2D && requested.depth_or_layers != 1) ||
-      (requested.type == IMAGE_TYPE_CUBE && (requested.depth_or_layers != 6 || requested.width != requested.height)) ||
-      (requested.type != IMAGE_TYPE_2D && !IsColorFormat(requested.format)))
+      requested.format >= IMAGE_FORMAT_COUNT || !requested.depth_or_layers ||
+      (requested.type != IMAGE_TYPE_2D && requested.type != IMAGE_TYPE_3D) ||
+      (!backend::IsSingleLayer2D(requested) && !IsColorFormat(requested.format)))
     return false;
   resolved = requested;
   if (!resolved.mip_levels)

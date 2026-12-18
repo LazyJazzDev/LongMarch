@@ -63,7 +63,7 @@ int RunTexture(grassland::rhi::IDevice *device) {
   ObjPtr<IBuffer> index_buffer = device->CreateBuffer({sizeof(indices)});
   if (!index_buffer)
     return 1;
-  ObjPtr<IImage> texture = device->CreateImage({256, 256, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 256, 256});
   if (!texture)
     return 1;
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(desc.pipeline_layout.groups[0]);

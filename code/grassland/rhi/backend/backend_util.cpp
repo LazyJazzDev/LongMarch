@@ -6,6 +6,10 @@
 #endif
 
 namespace grassland::rhi::backend {
+bool IsSingleLayer2D(const ImageDesc &desc) {
+  return desc.type == IMAGE_TYPE_2D && desc.depth_or_layers == 1;
+}
+
 #if defined(LONGMARCH_CUDA_RUNTIME)
 CUDADeviceScope::CUDADeviceScope(int device) {
   int current;

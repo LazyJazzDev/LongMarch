@@ -215,8 +215,7 @@ bool D3D12CommandContextImpl::RequireGraphicsQueue() {
 
 namespace {
 bool SupportsColorView(ID3D12Image *image, const ImageDesc &desc) {
-  return desc.type == IMAGE_TYPE_2D ||
-         (image->NativeImage()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+  return IsSingleLayer2D(desc) || (image->NativeImage()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
 }
 
 void DiscardColor(ID3D12GraphicsCommandList *list, ID3D12Image *image, const ColorAttachmentInfo &color) {
@@ -231,7 +230,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12CommandContextImpl::ColorView(ID3D12Image *imag
                                                                const ImageDesc &desc,
                                                                const ImageView &view,
                                                                UINT slot) {
-  if (desc.type == IMAGE_TYPE_2D && !view.base_mip)
+  const bool single_layer = IsSingleLayer2D(desc);
+  if (single_layer && !view.base_mip)
     return image->AttachmentView();
   // RTV descriptors are consumed while recording. Keep one scratch slot per
   // simultaneous attachment, independent of the number of layers and mips.
@@ -244,7 +244,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12CommandContextImpl::ColorView(ID3D12Image *imag
   }
   D3D12_RENDER_TARGET_VIEW_DESC rtv{};
   rtv.Format = NativeImageFormat(desc.format);
-  if (desc.type == IMAGE_TYPE_2D) {
+  if (single_layer) {
     rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     rtv.Texture2D.MipSlice = view.base_mip;
   } else if (desc.type == IMAGE_TYPE_3D) {
@@ -353,7 +353,7 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image,
     return false;
   auto level = view;
   for (uint32_t i = 0; i < view.mip_count; ++i, ++level.base_mip) {
-    const auto uav = StorageImageView(desc, level);
+    const auto uav = StorageImageView(desc, level, desc.depth_or_layers > 1);
     device_->NativeDevice()->CreateUnorderedAccessView(image->NativeImage(), nullptr, &uav, clear_views_->CPU(i));
   }
   auto visible = descriptor_pages_[0];
@@ -974,15 +974,9 @@ bool D3D12CommandContextImpl::PrepareDrawBuffers(bool indexed) {
 
 bool D3D12CommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group) {
   auto native = rhi::QueryInterfacePtr<ID3D12BindingGroup>(group).Get();
-  if (sealed_ || !binding_layout_ || !native || native->Owner() != device_ || index >= groups_.size() ||
-      !SameBindingLayout(binding_layout_->groups[index], group->GetLayout()) ||
-      !native->CurrentVersion()->IsComplete()) {
-    recording_failed_ = true;
-    return false;
-  }
-  auto version = native->CurrentVersion();
-  auto resources = version->ResourceDescriptors();
-  if (version->ResourceCount() && !resources) {
+  auto version = native ? native->CurrentVersion() : nullptr;
+  if (sealed_ || !binding_layout_ || !version || native->Owner() != device_ || index >= groups_.size() ||
+      !SameBindingLayout(binding_layout_->groups[index], group->GetLayout()) || !version->IsComplete()) {
     recording_failed_ = true;
     return false;
   }
@@ -990,7 +984,7 @@ bool D3D12CommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group)
     return false;
 
   auto &bound = groups_[index];
-  std::array<D3D12DescriptorPool::Lease *, 2> sources{resources, version->SamplerDescriptors()};
+  std::array<D3D12DescriptorPool::Lease *, 2> sources{version->ResourceDescriptors(), version->SamplerDescriptors()};
   for (size_t kind = 0; kind < sources.size(); ++kind) {
     if (bound.sources[kind] != sources[kind]) {
       bound.sources[kind] = sources[kind];
@@ -1049,24 +1043,25 @@ bool D3D12CommandContextImpl::PrepareGroups() {
       }
       continue;
     }
-    for (size_t binding_index = 0; binding_index < version->GetLayout().bindings.size(); ++binding_index) {
-      const auto &binding = version->GetLayout().bindings[binding_index];
+    const auto &bindings = version->GetLayout().bindings;
+    const auto &references = version->GetReferences();
+    for (size_t binding_index = 0; binding_index < bindings.size(); ++binding_index) {
+      const auto &binding = bindings[binding_index];
       const auto type = binding.type;
-      const bool image_binding = type > BINDING_RW_BYTE_ADDRESS_BUFFER && IsImageBinding(type);
-      const bool uav = type == BINDING_RW_STRUCTURED_BUFFER || type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-                       (image_binding && IsStorageImageBinding(type));
+      if (type == BINDING_SAMPLER)
+        continue;
+      const bool buffer_binding = type <= BINDING_RW_BYTE_ADDRESS_BUFFER;
+      const bool uav = WritableBinding(type);
       for (uint32_t j = 0; j < binding.count; ++j) {
         ID3D12Resource *resource = nullptr;
+        auto object = references[binding_index][j].Get();
         if (type == BINDING_ACCELERATION_STRUCTURE) {
-          auto top = rhi::QueryInterfacePtr<ID3D12TopLevelAccelerationStructure>(
-                         version->GetReferences()[binding_index][j].Get())
-                         .Get();
+          auto top = rhi::QueryInterfacePtr<ID3D12TopLevelAccelerationStructure>(object).Get();
           for (const auto &blas : top->BottomLevels())
             if (!RetainResource(blas.Get()))
               return false;
-        }
-        if (type <= BINDING_RW_BYTE_ADDRESS_BUFFER) {
-          auto buffer = rhi::QueryInterfacePtr<ID3D12Buffer>(version->GetReferences()[binding_index][j].Get()).Get();
+        } else if (buffer_binding) {
+          auto buffer = rhi::QueryInterfacePtr<ID3D12Buffer>(object).Get();
           assert(!buffer || buffer->Owner() == device_);
           resource = buffer->NativeBuffer();
           if (!TransitionResource(
@@ -1077,8 +1072,8 @@ bool D3D12CommandContextImpl::PrepareGroups() {
                                    : D3D12_RESOURCE_STATE_GENERIC_READ,
                   buffer->DefaultState()))
             return false;
-        } else if (image_binding) {
-          auto image = rhi::QueryInterfacePtr<ID3D12Image>(version->GetReferences()[binding_index][j].Get()).Get();
+        } else {
+          auto image = rhi::QueryInterfacePtr<ID3D12Image>(object).Get();
           const auto &view = version->GetImageView(binding_index, j);
 #if !defined(NDEBUG)
           if (view.image == rendering_.depth_stencil.image && !view.base_mip) {

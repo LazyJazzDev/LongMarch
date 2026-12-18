@@ -29,7 +29,7 @@ class VulkanSwapChainImageImpl final : public Object<rhi::IImage, IVulkanSwapCha
                           uint32_t mip_count,
                           uint32_t base_layer,
                           uint32_t layer_count,
-                          bool array) override;
+                          VkImageViewType type) override;
   IVulkanWindow *Owner() const;
 
  private:

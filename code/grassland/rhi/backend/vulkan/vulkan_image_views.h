@@ -28,7 +28,7 @@ class VulkanImageViews final {
                       uint32_t mip_count = 0,
                       uint32_t base_layer = 0,
                       uint32_t layer_count = 0,
-                      bool array = false);
+                      VkImageViewType type = VK_IMAGE_VIEW_TYPE_MAX_ENUM);
 
  private:
   VkImageView CreateBindingView(VkImageViewType type,

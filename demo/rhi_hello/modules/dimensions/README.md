@@ -6,18 +6,34 @@
 
 ## 前端约定
 
-`ImageDesc` 在原有 width、height、format、mip_levels 后增加 `type` 和 `depth_or_layers`，默认仍是单层二维图。形状独立于图像大小，所以长度为 1 的数组仍保留数组视图。旧的源代码调用可继续使用，命令接口签名和结构体大小有变化，使用方应重新编译。
+`ImageDesc{type, format, width, height, depth_or_layers, mip_levels}` 只区分二维和三维存储。二维层数在各级 mip 保持不变，三维深度随 mip 缩小。层数或深度与 mip 级数均默认为 1。旧版聚合初始化需要按新顺序改写并重新编译。
 
-| 图像类型 | depth_or_layers | C++ BindingType | Slang 宏 | 第三个坐标 |
+`BindingType` 决定如何解释选中的范围。示例左侧与中间共用一张六层二维图，一份上传数据同时用于方向采样和按层采样。
+
+| 资源类型 | 视图要求 | C++ BindingType | Slang 宏 | 采样坐标 |
 | --- | --- | --- | --- | --- |
-| IMAGE_TYPE_CUBE | 6，宽高必须相等 | BINDING_TEXTURECUBE | RHI_TEXTURECUBE | 三个分量共同组成方向向量 |
-| IMAGE_TYPE_2D_ARRAY | 正整数层数 | BINDING_TEXTURE2DARRAY | RHI_TEXTURE2DARRAY | 从 0 开始的整数层号 |
-| IMAGE_TYPE_3D | 正整数深度 | BINDING_TEXTURE3D | RHI_TEXTURE3D | 归一化 W |
+| IMAGE_TYPE_2D | 单层资源 | BINDING_TEXTURE2D | RHI_TEXTURE2D | UV |
+| IMAGE_TYPE_2D | 任意连续层，允许单层资源 | BINDING_TEXTURE2DARRAY | RHI_TEXTURE2DARRAY | UV 和层号 |
+| IMAGE_TYPE_2D | 宽高相等，从第 0 层起选 6 层 | BINDING_TEXTURECUBE | RHI_TEXTURECUBE | 方向向量 |
+| IMAGE_TYPE_2D | 宽高相等，选取连续的 6 × N 层 | BINDING_TEXTURECUBEARRAY | RHI_TEXTURECUBEARRAY | 方向向量和从 0 开始的立方体序号 |
+| IMAGE_TYPE_3D | 整个 mip 的深度范围 | BINDING_TEXTURE3D | RHI_TEXTURE3D | 归一化 UVW |
 
-采样和读写宏使用相同的 `(group, binding, T, name)` 形参。单个 Texture2DArray 仅占一个绑定，`BindingDesc::count` 设为 1。原有的 `RHI_TEXTURE2D_ARRAY` 声明多个独立 Texture2D 描述符，`RHI_TEXTURE2DARRAY_ARRAY` 则声明多个独立 Texture2DArray。编译时按 Slang 反射匹配资源形状，绑定时也检查图像类型。
+一个 `TextureCubeArray` 占用一个绑定，`BindingDesc::count` 为 1。`RHI_TEXTURECUBE_ARRAY` 则声明多个独立的 Cube 描述符。CubeArray 支持非零起始层，选择后续单个立方体时可以用长度为 6 的 CubeArray 视图。以下示例将第 6 到 17 层绑定为两个立方体，着色器以 `float4(direction, 0)` 和 `float4(direction, 1)` 分别采样。
 
 ~~~cpp
-ObjPtr<IImage> volume = device->CreateImage({128, 128, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, IMAGE_TYPE_3D, 6});
+ObjPtr<IImage> faces = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 128, 128, 18});
+if (!faces || !group->BindResource(0, ImageView{faces.Get(), 0, 1, 6, 12}))
+  return false;
+~~~
+
+~~~hlsl
+RHI_TEXTURECUBEARRAY(0, 0, float4, probes);
+~~~
+
+三维纹理按 Z 切片上传，着色器可在相邻切片间连续采样。
+
+~~~cpp
+ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, IMAGE_FORMAT_R8G8B8A8_UNORM, 128, 128, 6});
 if (!volume)
   return false;
 for (uint32_t z = 0; z < 6; ++z)
@@ -29,18 +45,18 @@ if (!group->BindResource(2, volume.Get()))
 
 - `CmdUploadImage(image, data, row_pitch, mip_level, slice)` 每次上传指定 mip 的完整 XY 平面，行跨度以字节计，允许行尾填充。默认 mip 和 slice 都是 0。传入数据必须覆盖所有行，函数会立即复制输入。
 - `CmdDownloadImage(image, {x, y, width, height, mip_level, slice})` 读回一个平面内的矩形。提交成功并等待 GPU 完成后再用 `CopyTo` 取出紧密排列的行。录制失败时放弃该上下文。
-- `mip_levels = 0` 只分配完整链。立方体和数组仅缩小 XY，体纹理还将深度缩小为 `max(1, depth >> mip)`。可用 `ImageMipDesc` 查询当前层级。手动填充所有会被采样的层级，或通过 `ImageView` 限定访问范围。自动生成 mip 和深度附件仍限已有的二维路径。
+- `mip_levels = 0` 只分配完整链。立方体和数组仅缩小 XY，体纹理还将深度缩小为 `max(1, depth >> mip)`。可用 `ImageMipDesc` 查询当前层级。手动填充所有会被采样的层级，或通过 `ImageView` 限定访问范围。自动生成 mip 和深度附件仍限单层二维资源。
 
 ## 读写、视图和清除
 
 | 资源 | 读写绑定 | Slang 宏 | 可选范围 |
 | --- | --- | --- | --- |
-| 二维数组、Cube | `BINDING_RW_TEXTURE2DARRAY` | `RHI_RW_TEXTURE2DARRAY` | 单个 mip，可选连续层或面 |
+| 二维数组、Cube、CubeArray | `BINDING_RW_TEXTURE2DARRAY` | `RHI_RW_TEXTURE2DARRAY` | 单个 mip，可选连续层或面 |
 | 体纹理 | `BINDING_RW_TEXTURE3D` | `RHI_RW_TEXTURE3D` | 单个 mip 的完整体积，着色器按 XYZ 寻址 |
 
-`ImageView{image, base_mip, mip_count, base_layer, layer_count}` 的层号和 LOD 从视图起点重新计数。省略层数或填 0 选到末层。采样时省略 mip 数选到末级，读写和清除默认选一级。清除允许显式指定多级。二维和体纹理只有一个数组层，体纹理的 Z 不受层范围控制。
+`ImageView{image, base_mip, mip_count, base_layer, layer_count}` 的层号和 LOD 从视图起点重新计数。省略层数或填 0 选到末层。采样时省略 mip 数选到末级，读写和清除默认选一级。清除允许显式指定多级。三维纹理只有一个数组层，Z 不受层范围控制。
 
-Cube 按方向采样使用 `TextureCube`，需要完整六面。取单面或连续几面时使用 `Texture2DArray` 或 `RWTexture2DArray`。例如下面的计算着色器向 Cube 的 +Z 面写入红色。C++ 绑定布局中，组 0 的绑定 0 对应 `BINDING_RW_TEXTURE2DARRAY`，设备需支持该格式的存储写入。
+Cube 和 CubeArray 都按 +X、−X、+Y、−Y、+Z、−Z 的顺序排列每组六个面。取单面或连续几面时使用 `Texture2DArray` 或 `RWTexture2DArray`。例如下面的计算着色器向 Cube 的 +Z 面写入红色。C++ 绑定布局中，组 0 的绑定 0 对应 `BINDING_RW_TEXTURE2DARRAY`，设备需支持该格式的存储写入。
 
 ~~~cpp
 // cube 是 128×128、至少两个 mip 的 RGBA8_UNORM 纹理。
@@ -83,8 +99,8 @@ return commands->CmdEndRendering();
 
 | 操作 | D3D12 | Vulkan | Metal |
 | --- | --- | --- | --- |
-| 创建 | 立方体和数组用 TEXTURE2D，体用 TEXTURE3D，DepthOrArraySize 按类型解释 | 立方体须在 2D 图像创建时设置 CUBE_COMPATIBLE，并有 6 个 arrayLayers。3D 用 extent.depth 和单个 array layer | TextureTypeCube 本身含六个面，TextureType2DArray 设置 arrayLength，TextureType3D 设置 depth |
-| 采样视图 | SRV 的 TextureCube、Texture2DArray 或 Texture3D，共用 t 寄存器类 | 视图分别为 CUBE、2D_ARRAY、3D，共用 SAMPLED_IMAGE 描述符 | 按绑定类型、mip 和层范围创建纹理视图 |
+| 创建 | 立方体和数组用 TEXTURE2D，体用 TEXTURE3D，DepthOrArraySize 按类型解释 | 正方形且至少六层的图像优先启用 CUBE_COMPATIBLE。若设备只支持普通数组，仍保留普通数组用法。CubeArray 需要 imageCubeArray | 多层二维图使用 TextureType2DArray，体纹理使用 TextureType3D |
+| 采样视图 | TextureCube、TextureCubeArray、Texture2DArray 和 Texture3D 共用 SRV 寄存器类 | 视图分别为 CUBE、CUBE_ARRAY、2D_ARRAY、3D，共用 SAMPLED_IMAGE 描述符 | 按绑定类型、mip 和层范围创建纹理视图 |
 | 上传和回读 | 对颜色数组和立方体用 mip + slice × mipLevels，体用 mip 与 CopyTextureRegion 的 Z 坐标或源盒。暂存行按 256 字节对齐 | VkBufferImageCopy 选择 baseArrayLayer 或 imageOffset.z，单次复制深度为 1 | blit 编码器使用 slice 或 origin.z，另一项固定为 0 |
 | 同步 | 数组和立方体传输只转换指定 mip 的单层，采样与写入按视图选定层转换，体纹理按 mip 跟踪 | 按 mip 跟踪布局，递增上传不同切片时共用传输布局，覆盖写或换向时重新同步 | 由带依赖追踪的纹理与命令编码器排序 |
 

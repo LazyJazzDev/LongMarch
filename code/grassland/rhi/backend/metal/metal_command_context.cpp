@@ -146,7 +146,7 @@ bool MetalCommandContextImpl::CmdClearImage(const ImageView &requested, const Cl
     for (uint32_t i = 0; i < (layered ? 1u : slices); ++i) {
       if (volume && !layered)
         color->setDepthPlane(i);
-      else if (!volume && desc.type != IMAGE_TYPE_2D)
+      else if (!volume && desc.depth_or_layers > 1)
         color->setSlice(view.base_layer + i);
       if (!encode())
         return false;
@@ -397,13 +397,13 @@ bool MetalCommandContextImpl::CmdUploadImage(IImage *image,
 
 bool MetalCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group) {
   auto native = rhi::QueryInterfacePtr<IMetalBindingGroup>(group).Get();
-  if (sealed_ || !native_program_ || !native || native->Owner() != device_ || index >= groups_.size() ||
+  auto version = native ? native->CurrentVersion() : nullptr;
+  if (sealed_ || !native_program_ || !version || native->Owner() != device_ || index >= groups_.size() ||
       !SameBindingLayout(group->GetLayout(), native_program_->BindingLayout().groups[index]) ||
-      !native->CurrentVersion()->IsComplete()) {
+      !version->IsComplete()) {
     recording_failed_ = true;
     return false;
   }
-  auto version = native->CurrentVersion();
 #if !defined(NDEBUG)
   for (size_t binding = 0; binding < version->GetLayout().bindings.size(); ++binding) {
     const auto type = version->GetLayout().bindings[binding].type;

@@ -160,7 +160,7 @@ bool WindowImGui::Initialize(GLFWwindow *window, const char *font_file_path, flo
   unsigned char *pixels;
   int width, height;
   io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
-  font_ = device_->CreateImage({uint32_t(width), uint32_t(height), IMAGE_FORMAT_R8G8B8A8_UNORM});
+  font_ = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, uint32_t(width), uint32_t(height)});
   sampler_ =
       device_->CreateSampler({SAMPLER_FILTER_LINEAR, SAMPLER_ADDRESS_CLAMP_TO_EDGE, SAMPLER_ADDRESS_CLAMP_TO_EDGE});
   if (!font_ || !sampler_)

@@ -505,8 +505,6 @@ TEST_P(RhiWindow, ImGuiButtonReceivesWindowInputCallbacks) {
 TEST_P(RhiWindow, SwapchainImagesCannotBeBoundAsTextures) {
   if (!std::getenv("LONGMARCH_RHI_WINDOW_TESTS"))
     GTEST_SKIP() << "Set LONGMARCH_RHI_WINDOW_TESTS=1 on a desktop.";
-  if (GetParam() != BACKEND_API_VULKAN && GetParam() != BACKEND_API_D3D12)
-    GTEST_SKIP();
   ObjPtr<ICore> core = rhi::CreateCore(GetParam());
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -515,13 +513,15 @@ TEST_P(RhiWindow, SwapchainImagesCannotBeBoundAsTextures) {
   ASSERT_TRUE(window);
   ObjPtr<IImage> frame = window->GetNextImage();
   ASSERT_TRUE(frame);
-  ObjPtr<IImage> texture = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4});
   ASSERT_TRUE(texture);
-  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURE2D, 2}}});
-  ASSERT_TRUE(group);
-  EXPECT_FALSE(group->BindResource(0, std::vector<IImage *>{texture.Get(), frame.Get()}));
-  EXPECT_TRUE(group->BindResource(0, std::vector<IImage *>{texture.Get(), texture.Get()}));
-  EXPECT_FALSE(group->BindResource(0, frame.Get()));
+  for (auto type : {BINDING_TEXTURE2D, BINDING_TEXTURE2DARRAY}) {
+    ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, type, 2}}});
+    ASSERT_TRUE(group);
+    EXPECT_FALSE(group->BindResource(0, std::vector<IImage *>{texture.Get(), frame.Get()}));
+    EXPECT_TRUE(group->BindResource(0, std::vector<IImage *>{texture.Get(), texture.Get()}));
+    EXPECT_FALSE(group->BindResource(0, frame.Get()));
+  }
 }
 
 TEST_P(RhiWindow, SwapchainRejectsAssistQueueDuringRecording) {

@@ -45,12 +45,11 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   const bool depth = IsDepthFormat(desc.format);
   const auto attachment_support = depth ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
   const bool volume = desc.type == IMAGE_TYPE_3D;
-  const auto dimension = volume                         ? D3D12_FORMAT_SUPPORT1_TEXTURE3D
-                         : desc.type == IMAGE_TYPE_CUBE ? D3D12_FORMAT_SUPPORT1_TEXTURECUBE
-                                                        : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
-  if (!(support.Support1 & dimension) || (desc.type == IMAGE_TYPE_2D && !(support.Support1 & attachment_support)) ||
+  const bool single_layer = IsSingleLayer2D(desc);
+  if ((single_layer && !(support.Support1 & attachment_support)) ||
       (volume &&
-       (desc.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION || desc.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+       (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D) || desc.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        desc.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
         desc.depth_or_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)) ||
       (!volume && desc.depth_or_layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION))
     return nullptr;
@@ -77,14 +76,14 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
              "Allocate image"))
     return nullptr;
   ObjectPtr<D3D12DescriptorPool::Lease> attachment;
-  if (desc.type == IMAGE_TYPE_2D) {
+  if (single_layer) {
     attachment = CreateAttachmentView(device, image.Get());
     if (!attachment)
       return nullptr;
   }
   auto result = ObjectPtr<D3D12AllocatedImageImpl>::Adopt(
       new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment)));
-  if (desc.type != IMAGE_TYPE_2D) {
+  if (!single_layer) {
     if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
       return result.Detach();
     // A storage-capable target can be discarded on either a direct or a

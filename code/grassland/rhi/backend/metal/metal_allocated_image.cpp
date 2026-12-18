@@ -28,14 +28,12 @@ IImage *MetalAllocatedImageImpl::Create(IMetalDevice *device, const ImageDesc &r
   auto descriptor = MTL::TextureDescriptor::texture2DDescriptor(format, desc.width, desc.height, false);
   if (desc.depth_or_layers > 2048 || (desc.type == IMAGE_TYPE_3D && (desc.width > 2048 || desc.height > 2048)))
     return nullptr;
-  if (desc.type == IMAGE_TYPE_CUBE) {
-    descriptor->setTextureType(MTL::TextureTypeCube);
-  } else if (desc.type == IMAGE_TYPE_2D_ARRAY) {
-    descriptor->setTextureType(MTL::TextureType2DArray);
-    descriptor->setArrayLength(desc.depth_or_layers);
-  } else if (desc.type == IMAGE_TYPE_3D) {
+  if (desc.type == IMAGE_TYPE_3D) {
     descriptor->setTextureType(MTL::TextureType3D);
     descriptor->setDepth(desc.depth_or_layers);
+  } else if (desc.depth_or_layers > 1) {
+    descriptor->setTextureType(MTL::TextureType2DArray);
+    descriptor->setArrayLength(desc.depth_or_layers);
   }
   descriptor->setMipmapLevelCount(desc.mip_levels);
   descriptor->setStorageMode(MTL::StorageModePrivate);

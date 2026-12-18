@@ -22,6 +22,24 @@
 #include "grassland/rhi/rhi_image.h"
 
 namespace grassland::rhi::backend::vulkan {
+namespace {
+VkImageViewType BindingViewType(BindingType type) {
+  switch (type) {
+    case BINDING_TEXTURECUBE:
+      return VK_IMAGE_VIEW_TYPE_CUBE;
+    case BINDING_TEXTURECUBEARRAY:
+      return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    case BINDING_TEXTURE2DARRAY:
+    case BINDING_RW_TEXTURE2DARRAY:
+      return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    case BINDING_TEXTURE3D:
+    case BINDING_RW_TEXTURE3D:
+      return VK_IMAGE_VIEW_TYPE_3D;
+    default:
+      return VK_IMAGE_VIEW_TYPE_2D;
+  }
+}
+}  // namespace
 
 VkDescriptorSetLayout CreateBindingLayout(VkDevice device, const BindingLayoutDesc &layout) {
   std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -64,8 +82,10 @@ VkDescriptorSetLayout CreateBindingLayout(VkDevice device, const BindingLayoutDe
   return result;
 }
 
-VulkanBindingGroupImpl::VulkanBindingGroupImpl(IVulkanDevice *device, ObjectPtr<Version> version) {
-  InitializeBindingGroup(device, std::move(version));
+VulkanBindingGroupImpl::VulkanBindingGroupImpl(IVulkanDevice *device, ObjectPtr<Version> version)
+    : device_(device),
+      layout_(version->GetLayout()),
+      version_(std::move(version)) {
 }
 
 IBindingGroup *VulkanBindingGroupImpl::Create(IVulkanDevice *device, const BindingLayoutDesc &layout) {
@@ -80,12 +100,16 @@ IBindingGroup *VulkanBindingGroupImpl::Create(IVulkanDevice *device, const Bindi
 }
 
 VulkanBindingVersionImpl::VulkanBindingVersionImpl(IVulkanDevice *device, const BindingLayoutDesc &layout)
-    : device_(device) {
-  InitializeBindingVersion(layout);
-
+    : device_(device),
+      layout_(layout) {
+  std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
+  references_.resize(layout_.bindings.size());
+  image_views_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i) {
     const auto &binding = layout_.bindings[i];
-    initialized_.emplace_back(binding.count, false);
+    references_[i].resize(binding.count);
+    if (IsImageBinding(binding.type))
+      image_views_[i].resize(binding.count);
   }
 }
 
@@ -117,18 +141,18 @@ ObjectPtr<IVulkanBindingVersion> VulkanBindingVersionImpl::Clone() const {
     return {};
   copy->references_ = references_;
   copy->image_views_ = image_views_;
-  copy->initialized_ = initialized_;
+  // Only populated slots have descriptors that may be copied.
   std::vector<VkCopyDescriptorSet> copies;
   for (size_t i = 0; i < layout_.bindings.size(); ++i) {
     const auto &binding = layout_.bindings[i];
     uint32_t element = 0;
     while (element < binding.count) {
-      if (!initialized_[i][element]) {
+      if (!references_[i][element]) {
         ++element;
         continue;
       }
       const auto first = element;
-      while (element < binding.count && initialized_[i][element])
+      while (element < binding.count && references_[i][element])
         ++element;
       VkCopyDescriptorSet range{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
       range.srcSet = Set();
@@ -143,13 +167,9 @@ ObjectPtr<IVulkanBindingVersion> VulkanBindingVersionImpl::Clone() const {
   return copy;
 }
 
-bool VulkanBindingVersionImpl::IsInitialized(size_t binding_index, uint32_t element) const {
-  return initialized_[binding_index][element];
-}
-
-bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
-                                                uint32_t first_element,
-                                                const std::vector<BufferView> &buffers) {
+bool VulkanBindingVersionImpl::Write(size_t binding_index,
+                                     uint32_t first_element,
+                                     const std::vector<BufferView> &buffers) {
   const auto &binding = layout_.bindings[binding_index];
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(device_->NativePhysicalDevice(), &properties);
@@ -172,19 +192,18 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   write.descriptorType = uniform ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   write.pBufferInfo = infos.data();
   vkUpdateDescriptorSets(device_->NativeDevice(), 1, &write, 0, nullptr);
-  for (size_t i = 0; i < buffers.size(); ++i)
-    initialized_[binding_index][first_element + i] = true;
+  UpdateBindingReferences(references_[binding_index], first_element, buffers);
   return true;
 }
 
-bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
-                                                uint32_t first_element,
-                                                const std::vector<ImageView> &images) {
+bool VulkanBindingVersionImpl::Write(size_t binding_index,
+                                     uint32_t first_element,
+                                     const std::vector<ImageView> &images) {
   const auto &binding = layout_.bindings[binding_index];
   auto device = device_->NativeDevice();
   std::vector<VkDescriptorImageInfo> infos;
   infos.reserve(images.size());
-  const bool array = binding.type == BINDING_TEXTURE2DARRAY || binding.type == BINDING_RW_TEXTURE2DARRAY;
+  const auto type = BindingViewType(binding.type);
   const bool storage = IsStorageImageBinding(binding.type);
   for (const auto &view : images) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
@@ -194,7 +213,7 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
 #endif
     if (storage && !image->SupportsStorage())
       return false;
-    auto handle = image->BindingView(view.base_mip, view.mip_count, view.base_layer, view.layer_count, array);
+    auto handle = image->BindingView(view.base_mip, view.mip_count, view.base_layer, view.layer_count, type);
     if (!handle)
       return false;
     infos.push_back({VK_NULL_HANDLE, handle, VK_IMAGE_LAYOUT_GENERAL});
@@ -207,14 +226,14 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   write.descriptorType = NativeDescriptorType(binding.type);
   write.pImageInfo = infos.data();
   vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
-  for (size_t i = 0; i < images.size(); ++i)
-    initialized_[binding_index][first_element + i] = true;
+  UpdateBindingReferences(references_[binding_index], first_element, images);
+  std::copy(images.begin(), images.end(), image_views_[binding_index].begin() + first_element);
   return true;
 }
 
-bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
-                                                uint32_t first_element,
-                                                const std::vector<ISampler *> &samplers) {
+bool VulkanBindingVersionImpl::Write(size_t binding_index,
+                                     uint32_t first_element,
+                                     const std::vector<ISampler *> &samplers) {
   const auto &binding = layout_.bindings[binding_index];
   auto native = device_->NativeDevice();
   std::vector<VkDescriptorImageInfo> infos(samplers.size());
@@ -228,25 +247,31 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
   write.pImageInfo = infos.data();
   vkUpdateDescriptorSets(native, 1, &write, 0, nullptr);
-  for (size_t i = 0; i < infos.size(); ++i) {
-    initialized_[binding_index][first_element + i] = true;
-  }
+  UpdateBindingReferences(references_[binding_index], first_element, samplers);
   return true;
 }
 
 bool ValidatePipelineBindings(VkPhysicalDevice device, const PipelineLayoutDesc &layout) {
-  VkPhysicalDeviceProperties properties{};
-  vkGetPhysicalDeviceProperties(device, &properties);
-  const auto &limits = properties.limits;
-  if (layout.groups.size() > limits.maxBoundDescriptorSets)
-    return false;
   VkPhysicalDeviceAccelerationStructurePropertiesKHR as{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
   VkPhysicalDeviceProperties2 extended{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &as};
   vkGetPhysicalDeviceProperties2(device, &extended);
+  const auto &limits = extended.properties.limits;
+  if (layout.groups.size() > limits.maxBoundDescriptorSets)
+    return false;
+  VkPhysicalDeviceFeatures features{};
+  vkGetPhysicalDeviceFeatures(device, &features);
   uint64_t totals[6]{}, stages[9][6]{};
   for (const auto &group : layout.groups)
     for (auto b : group.bindings) {
+      if (b.type == BINDING_TEXTURECUBEARRAY && !features.imageCubeArray)
+        return false;
+      if (WritableBinding(b.type)) {
+        if ((b.visibility & SHADER_VISIBILITY_VERTEX) && !features.vertexPipelineStoresAndAtomics)
+          return false;
+        if ((b.visibility & SHADER_VISIBILITY_FRAGMENT) && !features.fragmentStoresAndAtomics)
+          return false;
+      }
       auto kind = DescriptorTypeIndex(b.type);
       totals[kind] += b.count;
       for (int i = 0; i < 9; ++i)
@@ -270,23 +295,12 @@ bool ValidatePipelineBindings(VkPhysicalDevice device, const PipelineLayoutDesc 
   for (int i = 0; i < 9; ++i)
     if (stages[i][0] + stages[i][1] + stages[i][2] + stages[i][3] + stages[i][5] > limits.maxPerStageResources)
       return false;
-  VkPhysicalDeviceFeatures features{};
-  vkGetPhysicalDeviceFeatures(device, &features);
-  for (const auto &group : layout.groups)
-    for (auto b : group.bindings)
-      if (b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-          IsStorageImageBinding(b.type)) {
-        if ((b.visibility & SHADER_VISIBILITY_VERTEX) && !features.vertexPipelineStoresAndAtomics)
-          return false;
-        if ((b.visibility & SHADER_VISIBILITY_FRAGMENT) && !features.fragmentStoresAndAtomics)
-          return false;
-      }
   return true;
 }
 
-bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
-                                                uint32_t first_element,
-                                                const std::vector<ITopLevelAccelerationStructure *> &values) {
+bool VulkanBindingVersionImpl::Write(size_t binding_index,
+                                     uint32_t first_element,
+                                     const std::vector<ITopLevelAccelerationStructure *> &values) {
   std::vector<VkAccelerationStructureKHR> handles;
   handles.reserve(values.size());
   for (auto value : values) {
@@ -305,8 +319,7 @@ bool VulkanBindingVersionImpl::WriteDescriptors(size_t binding_index,
   write.descriptorCount = uint32_t(handles.size());
   write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
   vkUpdateDescriptorSets(device_->NativeDevice(), 1, &write, 0, nullptr);
-  for (size_t i = 0; i < values.size(); ++i)
-    initialized_[binding_index][first_element + i] = true;
+  UpdateBindingReferences(references_[binding_index], first_element, values);
   return true;
 }
 
@@ -316,19 +329,6 @@ IVulkanBindingVersion *IVulkanBindingVersion::Create(IVulkanDevice *device, cons
 
 IBindingGroup *CreateVulkanBindingGroup(IVulkanDevice *device, const BindingLayoutDesc &layout) {
   return VulkanBindingGroupImpl::Create(device, layout);
-}
-
-void VulkanBindingVersionImpl::InitializeBindingVersion(const BindingLayoutDesc &layout) {
-  layout_ = layout;
-
-  std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
-  image_views_.resize(layout_.bindings.size());
-  for (size_t i = 0; i < layout_.bindings.size(); ++i)
-    if (IsImageBinding(layout_.bindings[i].type))
-      image_views_[i].resize(layout_.bindings[i].count);
-  references_.resize(layout_.bindings.size());
-  for (size_t i = 0; i < layout_.bindings.size(); ++i)
-    references_[i].resize(layout_.bindings[i].count);
 }
 
 const BindingLayoutDesc &VulkanBindingVersionImpl::GetLayout() const {
@@ -344,77 +344,7 @@ const ImageView &VulkanBindingVersionImpl::GetImageView(size_t binding, uint32_t
 }
 
 bool VulkanBindingVersionImpl::IsComplete() const {
-  for (size_t i = 0; i < layout_.bindings.size(); ++i)
-    for (uint32_t j = 0; j < layout_.bindings[i].count; ++j)
-      if (!IsInitialized(i, j))
-        return false;
-  return true;
-}
-
-bool VulkanBindingVersionImpl::Write(size_t binding_index,
-                                     uint32_t first_element,
-                                     const std::vector<BufferView> &values) {
-  // Retain the entire update before releasing old slots, including resource swaps.
-  std::vector<ObjectPtr<IObject>> references;
-  references.reserve(values.size());
-  for (const auto &value : values)
-    references.push_back(ObjectPtr<IObject>::Retain(value.buffer));
-  if (!WriteDescriptors(binding_index, first_element, values))
-    return false;
-  for (size_t i = 0; i < values.size(); ++i)
-    references_[binding_index][first_element + i] = std::move(references[i]);
-  return true;
-}
-
-bool VulkanBindingVersionImpl::Write(size_t binding_index,
-                                     uint32_t first_element,
-                                     const std::vector<ImageView> &values) {
-  // Retain the entire update before releasing old slots, including resource swaps.
-  std::vector<ObjectPtr<IObject>> references;
-  references.reserve(values.size());
-  for (const auto &value : values)
-    references.push_back(ObjectPtr<IObject>::Retain(value.image));
-  if (!WriteDescriptors(binding_index, first_element, values))
-    return false;
-  for (size_t i = 0; i < values.size(); ++i)
-    references_[binding_index][first_element + i] = std::move(references[i]);
-  for (size_t i = 0; i < values.size(); ++i)
-    image_views_[binding_index][first_element + i] = values[i];
-  return true;
-}
-
-bool VulkanBindingVersionImpl::Write(size_t binding_index,
-                                     uint32_t first_element,
-                                     const std::vector<ISampler *> &values) {
-  std::vector<ObjectPtr<IObject>> references;
-  references.reserve(values.size());
-  for (auto value : values)
-    references.push_back(ObjectPtr<IObject>::Retain(value));
-  if (!WriteDescriptors(binding_index, first_element, values))
-    return false;
-  for (size_t i = 0; i < values.size(); ++i)
-    references_[binding_index][first_element + i] = std::move(references[i]);
-  return true;
-}
-
-bool VulkanBindingVersionImpl::Write(size_t binding_index,
-                                     uint32_t first_element,
-                                     const std::vector<ITopLevelAccelerationStructure *> &values) {
-  std::vector<ObjectPtr<IObject>> references;
-  references.reserve(values.size());
-  for (auto value : values)
-    references.push_back(ObjectPtr<IObject>::Retain(value));
-  if (!WriteDescriptors(binding_index, first_element, values))
-    return false;
-  for (size_t i = 0; i < values.size(); ++i)
-    references_[binding_index][first_element + i] = std::move(references[i]);
-  return true;
-}
-
-void VulkanBindingGroupImpl::InitializeBindingGroup(IVulkanDevice *device, ObjectPtr<IVulkanBindingVersion> version) {
-  device_ = device;
-  layout_ = version->GetLayout();
-  version_ = std::move(version);
+  return IsBindingComplete(references_);
 }
 
 const BindingLayoutDesc &VulkanBindingGroupImpl::GetLayout() const {
@@ -429,26 +359,11 @@ IVulkanBindingVersion *VulkanBindingGroupImpl::CurrentVersion() const {
   return version_.Get();
 }
 
-const BindingDesc *VulkanBindingGroupImpl::FindBinding(uint32_t binding,
-                                                       uint32_t first_element,
-                                                       size_t count,
-                                                       size_t &binding_index) const {
-  for (binding_index = 0; binding_index < layout_.bindings.size(); ++binding_index) {
-    const auto &desc = layout_.bindings[binding_index];
-    if (desc.binding != binding)
-      continue;
-    if (!count || first_element > desc.count || count > desc.count - first_element)
-      return nullptr;
-    return &desc;
-  }
-  return nullptr;
-}
-
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
                                           const std::vector<BufferView> &buffers,
                                           uint32_t first_element) {
   size_t binding_index;
-  const auto *desc = FindBinding(binding, first_element, buffers.size(), binding_index);
+  const auto *desc = FindBinding(layout_, binding, first_element, buffers.size(), binding_index);
   if (!desc)
     return false;
   if (desc->type > BINDING_RW_BYTE_ADDRESS_BUFFER)
@@ -473,39 +388,27 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
         return false;
     }
   }
-  auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
-  if (!next)
-    return false;
-  if (!next->Write(binding_index, first_element, values))
-    return false;
-  version_ = std::move(next);
-  return true;
+  return WriteBinding(version_, binding_index, first_element, values);
 }
 
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
                                           const std::vector<ImageView> &images,
                                           uint32_t first_element) {
   size_t binding_index;
-  const auto *desc = FindBinding(binding, first_element, images.size(), binding_index);
+  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
   if (!desc)
     return false;
   auto values = images;
   if (!NormalizeImageViews(values, desc->type))
     return false;
-  auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
-  if (!next)
-    return false;
-  if (!next->Write(binding_index, first_element, values))
-    return false;
-  version_ = std::move(next);
-  return true;
+  return WriteBinding(version_, binding_index, first_element, values);
 }
 
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
                                           const std::vector<ISampler *> &samplers,
                                           uint32_t first_element) {
   size_t binding_index;
-  const auto *desc = FindBinding(binding, first_element, samplers.size(), binding_index);
+  const auto *desc = FindBinding(layout_, binding, first_element, samplers.size(), binding_index);
   if (!desc)
     return false;
   if (desc->type != BINDING_SAMPLER)
@@ -515,31 +418,19 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
     if (!native || native->DeviceIdentity() != device_)
       return false;
   }
-  auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
-  if (!next)
-    return false;
-  if (!next->Write(binding_index, first_element, samplers))
-    return false;
-  version_ = std::move(next);
-  return true;
+  return WriteBinding(version_, binding_index, first_element, samplers);
 }
 
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
                                           const std::vector<ITopLevelAccelerationStructure *> &structures,
                                           uint32_t first_element) {
   size_t binding_index;
-  auto desc = FindBinding(binding, first_element, structures.size(), binding_index);
+  auto desc = FindBinding(layout_, binding, first_element, structures.size(), binding_index);
   if (!desc || desc->type != BINDING_ACCELERATION_STRUCTURE)
     return false;
   for (auto structure : structures)
     if (!structure)
       return false;
-  auto next = version_->IsUniquelyOwned() ? version_ : version_->Clone();
-  if (!next)
-    return false;
-  if (!next->Write(binding_index, first_element, structures))
-    return false;
-  version_ = std::move(next);
-  return true;
+  return WriteBinding(version_, binding_index, first_element, structures);
 }
 }  // namespace grassland::rhi::backend::vulkan

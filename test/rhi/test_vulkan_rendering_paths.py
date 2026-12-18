@@ -63,6 +63,7 @@ def check_path(executable, mode, directory):
     result = subprocess.run(
         [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
          ":Backends/RhiPCF.BindsNonOverlappingDepthMipBeforeAndDuringRendering/*"
+         ":Backends/RhiMip.DimensionsDrawCapturesCubeArrayFaceRange/*"
          ":Backends/RhiMip.DimensionsDrawToSelectedMipAndLayers/*"
          ":Backends/RhiMip.DimensionsClearUntouchedMipAfterLateBinding/*"
          ":Backends/RhiMip.DimensionsValidateAttachmentAndClearRanges/*"],

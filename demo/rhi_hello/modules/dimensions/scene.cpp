@@ -57,19 +57,17 @@ bool Scene::Initialize(IDevice *device, ImageFormat format) {
   ObjPtr<ICommandContext> upload = queue->CreateCommandContext();
   if (!upload)
     return false;
-  const ImageType types[] = {IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D};
-  ObjPtr<IImage> textures[3];
-  for (uint32_t i = 0; i < 3; ++i) {
-    textures[i] = device->CreateImage({size, size, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, types[i], 6});
-    if (!textures[i] || !group_->BindResource(i, textures[i].Get()))
-      return false;
-  }
+  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, size, size, 6});
+  ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, IMAGE_FORMAT_R8G8B8A8_UNORM, size, size, 6});
+  if (!layers || !volume || !group_->BindResource(0, layers.Get()) || !group_->BindResource(1, layers.Get()) ||
+      !group_->BindResource(2, volume.Get()))
+    return false;
   std::array<Pixel, size * size> pixels;
   for (uint32_t slice = 0; slice < 6; ++slice) {
     MakePlate(slice, pixels);
-    for (auto &texture : textures)
-      if (!upload->CmdUploadImage(texture.Get(), pixels.data(), size * sizeof(Pixel), 0, slice))
-        return false;
+    if (!upload->CmdUploadImage(layers.Get(), pixels.data(), size * sizeof(Pixel), 0, slice) ||
+        !upload->CmdUploadImage(volume.Get(), pixels.data(), size * sizeof(Pixel), 0, slice))
+      return false;
   }
   ObjPtr<ISubmissionToken> submitted = upload->Submit();
   return bool(submitted);

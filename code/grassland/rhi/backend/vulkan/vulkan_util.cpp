@@ -5,6 +5,8 @@
 #include <windows.h>
 #endif
 
+#include <iterator>
+
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
 #if defined(LONGMARCH_CUDA_RUNTIME) && defined(_WIN32)
 #include <vulkan/vulkan_win32.h>
@@ -37,7 +39,8 @@ VkBlendOp NativeBlendOp(BlendOp op) {
 }
 
 size_t DescriptorTypeIndex(BindingType type) {
-  constexpr size_t indices[] = {0, 1, 1, 1, 1, 2, 3, 4, 5, 2, 2, 2, 3, 3};
+  constexpr size_t indices[] = {0, 1, 1, 1, 1, 2, 3, 4, 5, 2, 2, 2, 2, 3, 3};
+  static_assert(std::size(indices) == BINDING_RW_TEXTURE3D + 1);
   return indices[type];
 }
 

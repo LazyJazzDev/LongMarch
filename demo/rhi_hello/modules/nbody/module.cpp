@@ -408,13 +408,13 @@ int RunNBody(grassland::rhi::IDevice *device) {
     }
     auto extent = image->GetDesc();
     if (!radiance || radiance->GetDesc().width != extent.width || radiance->GetDesc().height != extent.height) {
-      radiance = device->CreateImage({extent.width, extent.height, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+      radiance = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, extent.width, extent.height});
       if (!radiance || !output_group->BindResource(1, radiance.Get()))
         return 1;
     }
     if (!frame_image || frame_image->GetDesc().width != extent.width ||
         frame_image->GetDesc().height != extent.height) {
-      frame_image = device->CreateImage({extent.width, extent.height, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+      frame_image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, extent.width, extent.height});
       if (!frame_image)
         return 1;
     }

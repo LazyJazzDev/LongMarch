@@ -18,9 +18,13 @@ bool IsStorageImageBinding(BindingType type) {
   return type == BINDING_RW_TEXTURE2D || type == BINDING_RW_TEXTURE2DARRAY || type == BINDING_RW_TEXTURE3D;
 }
 
+bool WritableBinding(BindingType type) {
+  return type == BINDING_RW_STRUCTURED_BUFFER || type == BINDING_RW_BYTE_ADDRESS_BUFFER || IsStorageImageBinding(type);
+}
+
 bool IsImageBinding(BindingType type) {
-  return type == BINDING_TEXTURE2D || type == BINDING_TEXTURECUBE || type == BINDING_TEXTURE2DARRAY ||
-         type == BINDING_TEXTURE3D || IsStorageImageBinding(type);
+  return type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D ||
+         (type >= BINDING_TEXTURECUBE && type <= BINDING_RW_TEXTURE3D);
 }
 
 namespace {
@@ -47,19 +51,21 @@ bool NormalizeImageViews(std::vector<ImageView> &views, BindingType type) {
   if (!IsImageBinding(type))
     return false;
   const bool storage = IsStorageImageBinding(type);
-  const auto expected = type == BINDING_TEXTURECUBE                                           ? IMAGE_TYPE_CUBE
-                        : type == BINDING_TEXTURE2DARRAY || type == BINDING_RW_TEXTURE2DARRAY ? IMAGE_TYPE_2D_ARRAY
-                        : type == BINDING_TEXTURE3D || type == BINDING_RW_TEXTURE3D           ? IMAGE_TYPE_3D
-                                                                                              : IMAGE_TYPE_2D;
+  const bool volume = type == BINDING_TEXTURE3D || type == BINDING_RW_TEXTURE3D;
   for (auto &view : views) {
     if (!view.image || !view.image->IsValid())
       return false;
     const auto &desc = view.image->GetDesc();
-    if (desc.type != expected && !(desc.type == IMAGE_TYPE_CUBE && expected == IMAGE_TYPE_2D_ARRAY))
-      return false;
-    if (!NormalizeRange(view, desc, !storage) || (storage && view.mip_count != 1) ||
-        (expected == IMAGE_TYPE_CUBE && view.layer_count != 6) ||
+    if ((desc.type == IMAGE_TYPE_3D) != volume || !NormalizeRange(view, desc, !storage) ||
+        (storage && view.mip_count != 1) ||
         (IsDepthFormat(desc.format) && (storage || desc.format != IMAGE_FORMAT_D32_SFLOAT)))
+      return false;
+    if ((type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D) && desc.depth_or_layers != 1)
+      return false;
+    // A D3D12 TextureCube SRV has no first-face offset. Use a cube array for a later group of faces.
+    if (type == BINDING_TEXTURECUBE && (desc.width != desc.height || view.base_layer || view.layer_count != 6))
+      return false;
+    if (type == BINDING_TEXTURECUBEARRAY && (desc.width != desc.height || view.layer_count % 6))
       return false;
   }
   return true;
@@ -115,10 +121,8 @@ std::vector<MappedBinding> MapBindings(const PipelineLayoutDesc &layout, Backend
     for (auto b : bindings) {
       uint32_t kind = b.type == BINDING_UNIFORM_BUFFER ? 0
                       : b.type == BINDING_SAMPLER      ? 3
-                      : (b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-                         IsStorageImageBinding(b.type))
-                          ? 2
-                          : 1;
+                      : WritableBinding(b.type)        ? 2
+                                                       : 1;
       uint32_t reg = registers[kind];
       registers[kind] += b.count;
       if (api == BACKEND_API_VULKAN)
@@ -140,6 +144,27 @@ bool ValidateBindingLayout(const BindingLayoutDesc &layout) {
     if ((b.type == BINDING_STRUCTURED_BUFFER || b.type == BINDING_RW_STRUCTURED_BUFFER) && !b.stride)
       return false;
   }
+  return true;
+}
+
+const BindingDesc *FindBinding(const BindingLayoutDesc &layout,
+                               uint32_t binding,
+                               uint32_t first,
+                               size_t count,
+                               size_t &index) {
+  for (index = 0; index < layout.bindings.size(); ++index) {
+    const auto &desc = layout.bindings[index];
+    if (desc.binding == binding)
+      return count && first < desc.count && count <= desc.count - first ? &desc : nullptr;
+  }
+  return nullptr;
+}
+
+bool IsBindingComplete(const std::vector<std::vector<ObjectPtr<IObject>>> &references) {
+  for (const auto &binding : references)
+    for (const auto &resource : binding)
+      if (!resource)
+        return false;
   return true;
 }
 

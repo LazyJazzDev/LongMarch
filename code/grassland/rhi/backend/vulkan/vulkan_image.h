@@ -19,7 +19,7 @@ class IVulkanImage : public IObject {
                                   uint32_t mip_count = 0,
                                   uint32_t base_layer = 0,
                                   uint32_t layer_count = 0,
-                                  bool array = false) = 0;
+                                  VkImageViewType type = VK_IMAGE_VIEW_TYPE_MAX_ENUM) = 0;
   virtual VkImage NativeImage() const = 0;
   virtual VkImageAspectFlags Aspect() const = 0;
   virtual VkImageLayout DefaultLayout() const = 0;

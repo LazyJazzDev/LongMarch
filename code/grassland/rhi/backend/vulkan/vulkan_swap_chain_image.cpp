@@ -24,7 +24,7 @@ VkImageView VulkanSwapChainImageImpl::AttachmentView(uint32_t, uint32_t) {
   return attachment_;
 }
 
-VkImageView VulkanSwapChainImageImpl::BindingView(uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+VkImageView VulkanSwapChainImageImpl::BindingView(uint32_t, uint32_t, uint32_t, uint32_t, VkImageViewType) {
   return VK_NULL_HANDLE;
 }
 

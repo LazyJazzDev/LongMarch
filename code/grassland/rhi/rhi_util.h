@@ -333,18 +333,17 @@ struct WindowDesc {
   ColorSpace color_space{COLOR_SPACE_SRGB_NONLINEAR};
 };
 
-typedef enum { IMAGE_TYPE_2D, IMAGE_TYPE_CUBE, IMAGE_TYPE_2D_ARRAY, IMAGE_TYPE_3D } ImageType;
+typedef enum { IMAGE_TYPE_2D, IMAGE_TYPE_3D } ImageType;
 
 struct ImageDesc {
+  ImageType type{IMAGE_TYPE_2D};
+  ImageFormat format{IMAGE_FORMAT_UNKNOWN};
   uint32_t width{};
   uint32_t height{};
-  ImageFormat format{IMAGE_FORMAT_UNKNOWN};
+  // Fixed layer count for 2D or base mip depth for 3D. Depth/stencil requires a single 2D layer.
+  uint32_t depth_or_layers{1};
   // 0 requests the complete chain; GetDesc() always returns the resolved count.
   uint32_t mip_levels{1};
-  // Depth/stencil images must be 2D.
-  ImageType type{IMAGE_TYPE_2D};
-  // 1 for 2D, 6 for cube (+X,-X,+Y,-Y,+Z,-Z), array length, or base volume depth.
-  uint32_t depth_or_layers{1};
 };
 
 uint32_t ImageMipLevelCount(uint32_t width, uint32_t height, uint32_t depth = 1);

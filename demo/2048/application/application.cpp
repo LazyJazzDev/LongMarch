@@ -350,12 +350,13 @@ bool Application::BuildScreenFrameObjects() {
   framebuffer_size_ = glm::max(size, glm::ivec2{1});
   supersample_scale_ = ChooseSupersampleScale(framebuffer_size_);
   const auto sample_size = framebuffer_size_ * supersample_scale_;
-  const rhi::ImageDesc color{uint32_t(sample_size.x), uint32_t(sample_size.y), rhi::IMAGE_FORMAT_R8G8B8A8_UNORM};
+  const rhi::ImageDesc color{rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM, uint32_t(sample_size.x),
+                             uint32_t(sample_size.y)};
   main_frame_.color_image = device_->CreateImage(color);
   second_frame_.color_image = device_->CreateImage(color);
-  depth_image_ = device_->CreateImage({color.width, color.height, rhi::IMAGE_FORMAT_D32_SFLOAT});
-  present_image_ = device_->CreateImage(
-      {uint32_t(framebuffer_size_.x), uint32_t(framebuffer_size_.y), rhi::IMAGE_FORMAT_R8G8B8A8_UNORM});
+  depth_image_ = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_D32_SFLOAT, color.width, color.height});
+  present_image_ = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM,
+                                         uint32_t(framebuffer_size_.x), uint32_t(framebuffer_size_.y)});
   if (!Check(main_frame_.color_image && second_frame_.color_image && depth_image_ && present_image_,
              "Create frame targets"))
     return false;

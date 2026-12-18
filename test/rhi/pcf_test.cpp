@@ -80,7 +80,7 @@ class RhiPCF : public testing::TestWithParam<BackendAPI> {
 };
 
 TEST_P(RhiPCF, ComparisonOperatorsUseReferenceAgainstDepth) {
-  ObjPtr<IImage> depth = device_->CreateImage({2, 2, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> depth = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 2, 2});
   ObjPtr<IBuffer> output = device_->CreateBuffer({3 * 4 * sizeof(float)});
   ASSERT_TRUE(depth && output);
   ObjPtr<IShader> shader = device_->CreateShaderFromSource(R"(
@@ -160,7 +160,7 @@ TEST_P(RhiPCF, ComparisonOperatorsUseReferenceAgainstDepth) {
 TEST_P(RhiPCF, BindsNonOverlappingDepthMipBeforeAndDuringRendering) {
   if (device_->GetPhysicalDevice().format_features[IMAGE_FORMAT_D32_SFLOAT].max_mip_levels < 2)
     GTEST_SKIP() << "D32 mip chains are unavailable.";
-  ObjPtr<IImage> depth = device_->CreateImage({4, 2, IMAGE_FORMAT_D32_SFLOAT, 2});
+  ObjPtr<IImage> depth = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 2, 1, 2});
   ObjPtr<IQueue> queue = device_->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(depth && queue);
   // Query the view extent without reading uninitialized texels from mip 1.
@@ -219,7 +219,7 @@ TEST_P(RhiPCF, RejectsSamplingTheActiveDepthAttachment) {
 #if defined(NDEBUG)
   GTEST_SKIP() << "Attachment feedback diagnostics require a Debug build.";
 #endif
-  ObjPtr<IImage> depth = device_->CreateImage({16, 16, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> depth = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 16, 16});
   ASSERT_TRUE(depth);
   const std::string source = R"(
     RHI_TEXTURE2D(0,0,float,depth);
@@ -273,7 +273,7 @@ TEST_P(RhiPCF, DemoRendersHardAndFilteredShadows) {
   // Render the same scene normally, then at a second size with visibility shown.
   for (bool visibility : {false, true}) {
     const uint32_t width = visibility ? 960 : 1440, height = visibility ? 640 : 900;
-    ObjPtr<IImage> target = device_->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+    ObjPtr<IImage> target = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, width, height});
     ASSERT_TRUE(target);
     ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
     ASSERT_TRUE(commands && scene.Draw(commands.Get(), target.Get(), visibility));

@@ -226,7 +226,7 @@ bool D3D12WindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
     if (!attachments_[i])
       return false;
   }
-  desc_ = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), image_format};
+  desc_ = {IMAGE_TYPE_2D, image_format, static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
   valid_ = true;
   return true;
 }

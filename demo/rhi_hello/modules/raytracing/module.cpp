@@ -225,7 +225,7 @@ int RunRayTracing(grassland::rhi::IDevice *device) {
     if (!context)
       return 1;
     if (!output || output->GetDesc().width != extent.width || output->GetDesc().height != extent.height) {
-      output = device->CreateImage({extent.width, extent.height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+      output = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, extent.width, extent.height});
       if (!output)
         return 1;
       if (!trace_group->BindResource(1, output.Get()))

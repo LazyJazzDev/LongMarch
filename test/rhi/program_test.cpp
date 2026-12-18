@@ -394,9 +394,9 @@ TEST_P(RhiProgram, IntegerTextureLoadWorksAlongsideFloatSampling) {
                             {3, BINDING_RW_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
   ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
-  ObjPtr<IImage> integers = device->CreateImage({1, 1, IMAGE_FORMAT_R32G32B32A32_INT});
-  ObjPtr<IImage> colors = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> output = device->CreateImage({1, 1, IMAGE_FORMAT_R32G32B32A32_INT});
+  ObjPtr<IImage> integers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_INT, 1, 1});
+  ObjPtr<IImage> colors = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
+  ObjPtr<IImage> output = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_INT, 1, 1});
   ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
   ASSERT_TRUE(program && group && integers && colors && output && sampler);
   ASSERT_TRUE(group->BindResource(0, integers.Get()));
@@ -678,7 +678,7 @@ TEST_P(RhiProgram, BindingUpdatesAreTransactionalAndForkOnlyCapturedVersions) {
   ASSERT_TRUE(device);
   ObjPtr<IBuffer> a = device->CreateBuffer({512});
   ObjPtr<IBuffer> b = device->CreateBuffer({256});
-  ObjPtr<IImage> image = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
   ASSERT_TRUE(image);
@@ -756,8 +756,8 @@ TEST_P(RhiProgram, TypedBindingArraysPreserveSparseVersionsAndPartialUpdates) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   ObjPtr<IBuffer> buffer = device->CreateBuffer({512});
-  ObjPtr<IImage> first = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> second = device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> first = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
+  ObjPtr<IImage> second = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, 2});
   ASSERT_TRUE(buffer);
   ASSERT_TRUE(first);
   ASSERT_TRUE(second);

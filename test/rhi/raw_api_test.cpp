@@ -98,7 +98,7 @@ TEST_P(RhiRaw, ComputeQueueClearsAndDispatchesAcrossMainQueueDependencies) {
   ASSERT_TRUE(compute);
   ObjPtr<IBuffer> values = device->CreateBuffer({16});
   ObjPtr<IBuffer> parameters = device->CreateBuffer({256});
-  ObjPtr<IImage> source = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  ObjPtr<IImage> source = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 2, 2});
   ASSERT_TRUE(values);
   ASSERT_TRUE(parameters);
   ASSERT_TRUE(source);
@@ -180,7 +180,7 @@ TEST_P(RhiRaw, ComputeQueueRejectsGraphicsAndDepthClears) {
   ASSERT_TRUE(graphics);
   EXPECT_FALSE(graphics->CmdBeginRendering({}));
   EXPECT_EQ(graphics->Submit(), nullptr);
-  ObjPtr<IImage> depth = device->CreateImage({2, 2, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 2, 2});
   ASSERT_TRUE(depth);
   ObjPtr<ICommandContext> clear = compute->CreateCommandContext();
   ASSERT_TRUE(clear);

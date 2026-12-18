@@ -58,7 +58,7 @@ VkImageView VulkanImageViews::Binding(uint32_t base_mip,
                                       uint32_t mip_count,
                                       uint32_t base_layer,
                                       uint32_t layer_count,
-                                      bool array) {
+                                      VkImageViewType type) {
   if (!attachment_ || !sampled_)
     return VK_NULL_HANDLE;
 #if !defined(NDEBUG)
@@ -73,7 +73,8 @@ VkImageView VulkanImageViews::Binding(uint32_t base_mip,
   if (mip_count > mip_levels_ - base_mip || layer_count > layers_ - base_layer)
     return VK_NULL_HANDLE;
 #endif
-  const auto type = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : type_;
+  if (type == VK_IMAGE_VIEW_TYPE_MAX_ENUM)
+    type = type_;
   if (type == type_ && layer_count == layers_) {
     if (!base_mip && mip_count == 1 && !(ImageAspect(format_) & VK_IMAGE_ASPECT_STENCIL_BIT))
       return attachment_;
@@ -85,7 +86,7 @@ VkImageView VulkanImageViews::Binding(uint32_t base_mip,
       return view;
     }
   }
-  // All six faces viewed as an array are distinct from a cube with the same range.
+  // A 2D array, a cube and a cube array can all refer to the same six layers.
   const auto key = std::make_tuple(type, base_mip, mip_count, base_layer, layer_count);
   if (auto found = binding_views_.find(key); found != binding_views_.end())
     return found->second;

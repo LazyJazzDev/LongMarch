@@ -10,6 +10,8 @@
 #endif
 
 namespace grassland::rhi::backend {
+bool IsSingleLayer2D(const ImageDesc &desc);
+
 #if defined(LONGMARCH_CUDA_RUNTIME)
 bool CheckCUDA(cudaError_t error, const char *operation);
 
