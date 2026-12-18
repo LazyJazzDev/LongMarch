@@ -184,8 +184,15 @@ bool D3D12BindingVersionImpl::Write(size_t binding_index,
       desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
       switch (binding.type) {
         case BINDING_TEXTURE2D:
-          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-          desc.Texture2D = {view.base_mip, view.mip_count};
+        case BINDING_TEXTURE2DARRAY:
+          // Only an array descriptor can select a slice, even for a Texture2D shader.
+          if (binding.type == BINDING_TEXTURE2DARRAY || image_desc.depth_or_layers > 1) {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Texture2DArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
+          } else {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Texture2D = {view.base_mip, view.mip_count};
+          }
           break;
         case BINDING_TEXTURECUBE:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
@@ -194,10 +201,6 @@ bool D3D12BindingVersionImpl::Write(size_t binding_index,
         case BINDING_TEXTURECUBEARRAY:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
           desc.TextureCubeArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count / 6};
-          break;
-        case BINDING_TEXTURE2DARRAY:
-          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-          desc.Texture2DArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
           break;
         case BINDING_TEXTURE3D:
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
@@ -208,7 +211,8 @@ bool D3D12BindingVersionImpl::Write(size_t binding_index,
       }
       native->CreateShaderResourceView(image->NativeImage(), &desc, target);
     } else {
-      const auto desc = StorageImageView(image_desc, view, binding.type == BINDING_RW_TEXTURE2DARRAY);
+      const auto desc = StorageImageView(image_desc, view,
+                                         binding.type == BINDING_RW_TEXTURE2DARRAY || image_desc.depth_or_layers > 1);
       native->CreateUnorderedAccessView(image->NativeImage(), nullptr, &desc, target);
     }
   }

@@ -69,7 +69,8 @@ struct BufferView {
 // Borrowed subresources. A zero mip_count selects the remaining sampled levels
 // or one level for storage and clear. A zero layer_count selects the remaining
 // array layers or cube faces. Shader LOD and layer indices are view-relative.
-// BindingType selects the view. A cube uses the first six square 2D layers,
+// Texture2D and RWTexture2D select any single 2D layer without a shader layer index.
+// A cube uses the first six square 2D layers,
 // a cube array uses groups of six (+X,-X,+Y,-Y,+Z,-Z). Volume Z is not an array layer.
 struct ImageView {
   IImage *image{};

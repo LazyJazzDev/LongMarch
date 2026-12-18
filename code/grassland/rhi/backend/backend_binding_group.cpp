@@ -60,7 +60,7 @@ bool NormalizeImageViews(std::vector<ImageView> &views, BindingType type) {
         (storage && view.mip_count != 1) ||
         (IsDepthFormat(desc.format) && (storage || desc.format != IMAGE_FORMAT_D32_SFLOAT)))
       return false;
-    if ((type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D) && desc.depth_or_layers != 1)
+    if ((type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D) && view.layer_count != 1)
       return false;
     // A D3D12 TextureCube SRV has no first-face offset. Use a cube array for a later group of faces.
     if (type == BINDING_TEXTURECUBE && (desc.width != desc.height || view.base_layer || view.layer_count != 6))

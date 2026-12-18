@@ -12,7 +12,7 @@
 
 | 资源类型 | 视图要求 | C++ BindingType | Slang 宏 | 采样坐标 |
 | --- | --- | --- | --- | --- |
-| IMAGE_TYPE_2D | 单层资源 | BINDING_TEXTURE2D | RHI_TEXTURE2D | UV |
+| IMAGE_TYPE_2D | 任意单层或单个立方体面 | BINDING_TEXTURE2D | RHI_TEXTURE2D | UV |
 | IMAGE_TYPE_2D | 任意连续层，允许单层资源 | BINDING_TEXTURE2DARRAY | RHI_TEXTURE2DARRAY | UV 和层号 |
 | IMAGE_TYPE_2D | 宽高相等，从第 0 层起选 6 层 | BINDING_TEXTURECUBE | RHI_TEXTURECUBE | 方向向量 |
 | IMAGE_TYPE_2D | 宽高相等，选取连续的 6 × N 层 | BINDING_TEXTURECUBEARRAY | RHI_TEXTURECUBEARRAY | 方向向量和从 0 开始的立方体序号 |
@@ -51,12 +51,15 @@ if (!group->BindResource(2, volume.Get()))
 
 | 资源 | 读写绑定 | Slang 宏 | 可选范围 |
 | --- | --- | --- | --- |
+| 二维纹理、数组层或立方体面 | `BINDING_RW_TEXTURE2D` | `RHI_RW_TEXTURE2D` | 单个 mip 的任意一层或一面 |
 | 二维数组、Cube、CubeArray | `BINDING_RW_TEXTURE2DARRAY` | `RHI_RW_TEXTURE2DARRAY` | 单个 mip，可选连续层或面 |
 | 体纹理 | `BINDING_RW_TEXTURE3D` | `RHI_RW_TEXTURE3D` | 单个 mip 的完整体积，着色器按 XYZ 寻址 |
 
 `ImageView{image, base_mip, mip_count, base_layer, layer_count}` 的层号和 LOD 从视图起点重新计数。省略层数或填 0 选到末层。采样时省略 mip 数选到末级，读写和清除默认选一级。清除允许显式指定多级。三维纹理只有一个数组层，Z 不受层范围控制。
 
-Cube 和 CubeArray 都按 +X、−X、+Y、−Y、+Z、−Z 的顺序排列每组六个面。取单面或连续几面时使用 `Texture2DArray` 或 `RWTexture2DArray`。例如下面的计算着色器向 Cube 的 +Z 面写入红色。C++ 绑定布局中，组 0 的绑定 0 对应 `BINDING_RW_TEXTURE2DARRAY`，设备需支持该格式的存储写入。
+Cube 和 CubeArray 都按 +X、−X、+Y、−Y、+Z、−Z 的顺序排列每组六个面。绑定任意单层或单面时可使用 `Texture2D` 或 `RWTexture2D`，着色器直接使用二维坐标。显式指定 `layer_count = 1`，只有最后一层可以省略层数。要在着色器中按层号寻址，使用 `Texture2DArray` 或 `RWTexture2DArray`。
+
+下面的计算着色器向 Cube 的 +Z 面写入红色。C++ 绑定布局中，组 0 的绑定 0 对应 `BINDING_RW_TEXTURE2D`，设备需支持该格式的存储写入。
 
 ~~~cpp
 // cube 是 128×128、至少两个 mip 的 RGBA8_UNORM 纹理。
@@ -67,10 +70,10 @@ if (!group->BindResource(0, face) || !commands->CmdBindComputeProgram(program) |
 ~~~
 
 ~~~hlsl
-RHI_RW_TEXTURE2DARRAY(0, 0, float4, faces);
+RHI_RW_TEXTURE2D(0, 0, float4, face);
 [numthreads(8, 8, 1)]
 void Main(uint3 id : SV_DispatchThreadID) {
-  faces[uint3(id.xy, 0)] = float4(1, 0, 0, 1);
+  face[id.xy] = float4(1, 0, 0, 1);
 }
 ~~~
 
