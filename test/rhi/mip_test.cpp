@@ -1113,6 +1113,74 @@ TEST_P(RhiMip, DimensionsDrawToSelectedMipAndLayers) {
   }
 }
 
+TEST_P(RhiMip, DimensionsClearUntouchedMipAfterLateBinding) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  constexpr auto format = IMAGE_FORMAT_R8G8B8A8_UNORM;
+  ObjPtr<IImage> image = device->CreateImage({2, 2, format, 2});
+  ObjPtr<IImage> layers = device->CreateImage({2, 2, format, 2, IMAGE_TYPE_2D_ARRAY, 2});
+  ObjPtr<IImage> frame = device->CreateImage({1, 1, format});
+  ASSERT_TRUE(queue && image && layers && frame);
+  // Initialize in a separate context so the first use during rendering only touches mip 1.
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && commands->CmdClearImage({image.Get(), 1}, {1.f, 0.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage({layers.Get(), 1}, {0.f, 1.f, 0.f, 1.f}));
+  ObjPtr<ISubmissionToken> ready = commands->Submit();
+  ASSERT_TRUE(ready && ready->WaitHost());
+
+  ObjPtr<IShader> vs = device->CreateShaderFromSource(R"(
+    float4 Main(uint id : SV_VertexID) : SV_Position {
+      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
+    }
+  )",
+                                                      "Main", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
+    RHI_TEXTURE2D(0,0,float4,plane);
+    RHI_TEXTURE2DARRAY(0,1,float4,planes);
+    float4 Main() : SV_Target0 {
+      return float4(plane.Load(int3(0,0,0)).r, planes.Load(int4(0,0,1,0)).g, 0, 1);
+    }
+  )",
+                                                      "Main", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  BindingLayoutDesc layout{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT},
+                            {1, BINDING_TEXTURE2DARRAY, 1, SHADER_VISIBILITY_FRAGMENT}}};
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.pipeline_layout = {{layout}};
+  ObjPtr<IProgram> program = device->CreateProgram(desc);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ASSERT_TRUE(program && group && group->BindResource(0, ImageView{image.Get(), 1, 1}));
+  ASSERT_TRUE(group->BindResource(1, ImageView{layers.Get(), 1, 1}));
+  commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 1, 1, 0, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 1, 1}));
+  ASSERT_TRUE(commands->CmdBeginRendering({{{frame.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdDraw(3));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ASSERT_TRUE(commands->CmdClearImage(image.Get(), {0.f, 0.f, 1.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage({layers.Get(), 0, 1, 1, 1}, {0.f, 0.f, 1.f, 1.f}));
+  ObjPtr<IDownloadToken> drawn = commands->CmdDownloadImage(frame.Get());
+  ObjPtr<IDownloadToken> plane = commands->CmdDownloadImage(image.Get(), {0, 0, 1, 1});
+  ObjPtr<IDownloadToken> layer = commands->CmdDownloadImage(layers.Get(), {0, 0, 1, 1, 0, 1});
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(drawn && plane && layer && done && done->WaitHost());
+  uint32_t pixel{};
+  ASSERT_TRUE(drawn->CopyTo(&pixel, sizeof(pixel)));
+  EXPECT_EQ(pixel, 0xff00ffffu);
+  for (auto read : {plane.Get(), layer.Get()}) {
+    ASSERT_TRUE(read->CopyTo(&pixel, sizeof(pixel)));
+    EXPECT_EQ(pixel, 0xffff0000u);
+  }
+}
+
 TEST_P(RhiMip, DimensionsValidateAttachmentAndClearRanges) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);

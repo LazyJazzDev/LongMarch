@@ -1057,8 +1057,11 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
             return false;
           }
           const auto levels = rhi::QueryInterfacePtr<IImage>(image)->GetDesc().mip_levels;
+          // Untouched mips still need a valid source stage for their first layout transition.
           auto &states =
-              image_states_.try_emplace(image, levels, ImageState{VK_IMAGE_LAYOUT_GENERAL, 0, 0}).first->second;
+              image_states_
+                  .try_emplace(image, levels, ImageState{VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0})
+                  .first->second;
           for (uint32_t mip = view.base_mip; mip < view.base_mip + view.mip_count; ++mip) {
             auto &state = states[mip];
             if (state.layout != VK_IMAGE_LAYOUT_GENERAL) {
