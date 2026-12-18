@@ -828,7 +828,7 @@ TEST_P(RhiMip, DimensionsComputeSamplesEveryFaceAndLayerAtMipOne) {
   ASSERT_TRUE(commands->CmdBindGroup(0, fill_group.Get()));
   ASSERT_TRUE(commands->CmdDispatch(18));
 
-  // View the same mip as one cube, six ordinary layers and two cubes starting at face 6.
+  // The three views start at different layers and all include layer 10.
   const bool cube_arrays = SupportsCubeArrays(device.Get());
   std::string source = cube_arrays ? "#define TEST_CUBE_ARRAY 1\n" : "";
   source += R"(
@@ -866,19 +866,19 @@ TEST_P(RhiMip, DimensionsComputeSamplesEveryFaceAndLayerAtMipOne) {
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
   ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
   ASSERT_TRUE(program && group && sampler);
-  ASSERT_TRUE(group->BindResource(0, ImageView{faces.Get(), 1, 1, 0, 6}));
+  ASSERT_TRUE(group->BindResource(0, ImageView{faces.Get(), 1, 1, 5, 6}));
   ASSERT_TRUE(group->BindResource(1, ImageView{faces.Get(), 1, 1, 6, 6}));
   ASSERT_TRUE(group->BindResource(2, ImageView{volume.Get(), 1, 1}));
   ASSERT_TRUE(group->BindResource(3, sampler.Get()));
   ASSERT_TRUE(group->BindResource(4, output.Get()));
   if (cube_arrays)
-    ASSERT_TRUE(group->BindResource(5, ImageView{faces.Get(), 1, 1, 6}));
+    ASSERT_TRUE(group->BindResource(5, ImageView{faces.Get(), 1, 1, 1, 12}));
   ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
   ASSERT_TRUE(commands->CmdDispatch(12));
   ObjPtr<IDownloadToken> read = commands->CmdDownloadImage(output.Get());
   ASSERT_TRUE(read);
-  // A single slice write must invalidate both overlapping sampled views without rebinding.
+  // A single slice write must invalidate all overlapping sampled views without rebinding.
   const uint32_t replacement = 217;
   ASSERT_TRUE(commands->CmdUploadImage(faces.Get(), &replacement, sizeof(replacement), 1, 10));
   ASSERT_TRUE(commands->CmdDispatch(12));
@@ -894,10 +894,10 @@ TEST_P(RhiMip, DimensionsComputeSamplesEveryFaceAndLayerAtMipOne) {
     ASSERT_TRUE(result->CopyTo(samples, sizeof(samples)));
     for (uint32_t i = 0; i < 12; ++i) {
       SCOPED_TRACE(i);
-      EXPECT_EQ(samples[i][0], pixels[i % 6]);
+      EXPECT_EQ(samples[i][0], pixels[5 + i % 6]);
       EXPECT_EQ(samples[i][1], pixels[6 + i % 6]);
       EXPECT_EQ(samples[i][2], 200 + i % 6);
-      EXPECT_EQ(samples[i][3], cube_arrays ? pixels[6 + i] : 255u);
+      EXPECT_EQ(samples[i][3], cube_arrays ? pixels[1 + i] : 255u);
     }
   }
 }
@@ -1159,14 +1159,18 @@ TEST_P(RhiMip, DimensionsDrawCapturesCubeArrayFaceRange) {
   ObjPtr<IShader> ps = device->CreateShaderFromSource(R"(
     RHI_TEXTURECUBEARRAY(0,0,float4,probes);
     RHI_SAMPLER(0,1,sampling);
+    RHI_TEXTURECUBE(0,2,float4,probe);
     float4 Main() : SV_Target0 {
-      return probes.SampleLevel(sampling, float4(0,0,1,1), 0);
+      float3 direction = float3(0,0,1);
+      return (probes.SampleLevel(sampling, float4(direction,1), 0) +
+              probe.SampleLevel(sampling, direction, 0)) * .5;
     }
   )",
                                                       "Main", SHADER_STAGE_FRAGMENT);
   ASSERT_TRUE(vs && ps);
   BindingLayoutDesc layout{{{0, BINDING_TEXTURECUBEARRAY, 1, SHADER_VISIBILITY_FRAGMENT},
-                            {1, BINDING_SAMPLER, 1, SHADER_VISIBILITY_FRAGMENT}}};
+                            {1, BINDING_SAMPLER, 1, SHADER_VISIBILITY_FRAGMENT},
+                            {2, BINDING_TEXTURECUBE, 1, SHADER_VISIBILITY_FRAGMENT}}};
   ProgramDesc desc;
   desc.vertex_shader = vs.Get();
   desc.fragment_shader = ps.Get();
@@ -1181,15 +1185,18 @@ TEST_P(RhiMip, DimensionsDrawCapturesCubeArrayFaceRange) {
   ASSERT_TRUE(program && group && sampler && faces && result && queue);
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
   ASSERT_TRUE(commands && group->BindResource(1, sampler.Get()));
-  // +Z of the second cube is face 10 relative to each captured view.
-  ASSERT_TRUE(commands->CmdClearImage({faces.Get(), 0, 1, 10, 1}, {1.f, 0.f, 0.f, 1.f}));
-  ASSERT_TRUE(commands->CmdClearImage({faces.Get(), 0, 1, 16, 1}, {0.f, 1.f, 0.f, 1.f}));
+  // +Z of the second cube is face 10 relative to each array view.
+  ASSERT_TRUE(commands->CmdClearImage(faces.Get(), {}));
+  ASSERT_TRUE(commands->CmdClearImage({faces.Get(), 0, 1, 11, 1}, {1.f, 0.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdClearImage({faces.Get(), 0, 1, 15, 1}, {0.f, 1.f, 0.f, 1.f}));
   ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
   ASSERT_TRUE(commands->CmdSetViewport({0, 0, 1, 1, 0, 1}));
   ASSERT_TRUE(commands->CmdSetScissor({0, 0, 1, 1}));
   std::array<ObjPtr<IDownloadToken>, 2> reads;
   for (uint32_t i = 0; i < reads.size(); ++i) {
-    ASSERT_TRUE(group->BindResource(0, ImageView{faces.Get(), 0, 1, 6 * i, 12}));
+    const uint32_t base = i ? 5 : 1;
+    ASSERT_TRUE(group->BindResource(0, ImageView{faces.Get(), 0, 1, base, 12}));
+    ASSERT_TRUE(group->BindResource(2, ImageView{faces.Get(), 0, 1, base + 6, 6}));
     ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
     ASSERT_TRUE(commands->CmdBeginRendering(
         {{{result.Get(), ATTACHMENT_LOAD_OP_DISCARD, ATTACHMENT_STORE_OP_STORE, {}, 0, i}}}));
@@ -1372,16 +1379,21 @@ TEST_P(RhiMip, DimensionsValidateAttachmentAndClearRanges) {
   ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, format, 4, 4, 13});
   ASSERT_TRUE(layers);
   EXPECT_FALSE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 0, 12}));
-  EXPECT_FALSE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 6}));
+  EXPECT_FALSE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 8, 6}));
+  EXPECT_FALSE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 6}));
+  EXPECT_TRUE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 6}));
+  EXPECT_TRUE(group->BindResource(0, ImageView{layers.Get(), 0, 1, 7}));
   ObjPtr<IBindingGroup> arrays = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBEARRAY}}});
   ASSERT_EQ(bool(arrays), SupportsCubeArrays(device.Get()));
   if (arrays) {
     EXPECT_FALSE(arrays->BindResource(0, rectangle.Get()));
     EXPECT_FALSE(arrays->BindResource(0, layers.Get()));
+    EXPECT_FALSE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 2}));
     EXPECT_FALSE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 12}));
     EXPECT_TRUE(arrays->BindResource(0, cube.Get()));
     EXPECT_TRUE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 0, 12}));
     EXPECT_TRUE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 6, 6}));
+    EXPECT_TRUE(arrays->BindResource(0, ImageView{layers.Get(), 0, 1, 1}));
   }
   auto invalid = [&](const RenderingInfo &info) {
     ObjPtr<ICommandContext> context = queue->CreateCommandContext();

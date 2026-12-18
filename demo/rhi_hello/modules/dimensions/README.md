@@ -14,20 +14,24 @@
 | --- | --- | --- | --- | --- |
 | IMAGE_TYPE_2D | 任意单层或单个立方体面 | BINDING_TEXTURE2D | RHI_TEXTURE2D | UV |
 | IMAGE_TYPE_2D | 任意连续层，允许单层资源 | BINDING_TEXTURE2DARRAY | RHI_TEXTURE2DARRAY | UV 和层号 |
-| IMAGE_TYPE_2D | 宽高相等，从第 0 层起选 6 层 | BINDING_TEXTURECUBE | RHI_TEXTURECUBE | 方向向量 |
+| IMAGE_TYPE_2D | 宽高相等，从任意层起选连续 6 层 | BINDING_TEXTURECUBE | RHI_TEXTURECUBE | 方向向量 |
 | IMAGE_TYPE_2D | 宽高相等，选取连续的 6 × N 层 | BINDING_TEXTURECUBEARRAY | RHI_TEXTURECUBEARRAY | 方向向量和从 0 开始的立方体序号 |
 | IMAGE_TYPE_3D | 整个 mip 的深度范围 | BINDING_TEXTURE3D | RHI_TEXTURE3D | 归一化 UVW |
 
-一个 `TextureCubeArray` 占用一个绑定，`BindingDesc::count` 为 1。`RHI_TEXTURECUBE_ARRAY` 则声明多个独立的 Cube 描述符。CubeArray 支持非零起始层，选择后续单个立方体时可以用长度为 6 的 CubeArray 视图。以下示例将第 6 到 17 层绑定为两个立方体，着色器以 `float4(direction, 0)` 和 `float4(direction, 1)` 分别采样。
+一个 `TextureCubeArray` 占用一个绑定，`BindingDesc::count` 为 1。`RHI_TEXTURECUBE_ARRAY` 则声明多个独立的 Cube 描述符。
+
+Cube 和 CubeArray 的 `base_layer` 均可从任意有效层开始，无需按 6 对齐。Cube 必须选中 6 层，CubeArray 选中的层数必须是 6 的正整数倍。以下示例将第 1 到 12 层绑定为两个立方体，再将第 7 到 12 层单独绑定为 Cube。用 `float4(direction, 1)` 采样 `probes` 与用 `direction` 采样 `probe` 访问相同的六个面。
 
 ~~~cpp
-ObjPtr<IImage> faces = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 128, 128, 18});
-if (!faces || !group->BindResource(0, ImageView{faces.Get(), 0, 1, 6, 12}))
+ObjPtr<IImage> faces = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 128, 128, 13});
+if (!faces || !group->BindResource(0, ImageView{faces.Get(), 0, 1, 1, 12}) ||
+    !group->BindResource(1, ImageView{faces.Get(), 0, 1, 7, 6}))
   return false;
 ~~~
 
 ~~~hlsl
 RHI_TEXTURECUBEARRAY(0, 0, float4, probes);
+RHI_TEXTURECUBE(0, 1, float4, probe);
 ~~~
 
 三维纹理按 Z 切片上传，着色器可在相邻切片间连续采样。

@@ -70,8 +70,8 @@ struct BufferView {
 // or one level for storage and clear. A zero layer_count selects the remaining
 // array layers or cube faces. Shader LOD and layer indices are view-relative.
 // Texture2D and RWTexture2D select any single 2D layer without a shader layer index.
-// A cube uses the first six square 2D layers,
-// a cube array uses groups of six (+X,-X,+Y,-Y,+Z,-Z). Volume Z is not an array layer.
+// Cube and cube array views start at any layer of a square 2D image. Each cube
+// uses six consecutive layers (+X,-X,+Y,-Y,+Z,-Z). Volume Z is not an array layer.
 struct ImageView {
   IImage *image{};
   uint32_t base_mip{};

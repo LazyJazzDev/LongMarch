@@ -195,10 +195,8 @@ bool D3D12BindingVersionImpl::Write(size_t binding_index,
           }
           break;
         case BINDING_TEXTURECUBE:
-          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-          desc.TextureCube = {view.base_mip, view.mip_count};
-          break;
         case BINDING_TEXTURECUBEARRAY:
+          // A one-cube array SRV lets TextureCube select its first face.
           desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
           desc.TextureCubeArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count / 6};
           break;
