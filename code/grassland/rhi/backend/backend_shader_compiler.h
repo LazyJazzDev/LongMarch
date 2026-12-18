@@ -6,6 +6,8 @@
 
 namespace grassland::rhi::backend {
 bool PreprocessShader(const ShaderDesc &desc, BackendAPI api, std::string &source);
+// Runtime caches also distinguish compiler-library updates between launches.
+std::string RuntimeShaderCompilerIdentity();
 
 // The C++ input layout owns locations. Slang expands this prefix; no source parsing.
 std::string ShaderMacroHeader(const PipelineLayoutDesc &layout,

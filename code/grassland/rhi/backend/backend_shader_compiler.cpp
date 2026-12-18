@@ -241,7 +241,7 @@ class TextWriter final : public ISlangWriter {
 bool PreprocessShader(const ShaderDesc &desc, BackendAPI api, std::string &source) {
   std::vector<uint8_t> original;
   std::string key;
-  if (!GetShaderCacheSettings().directory.empty()) {
+  if (!GetShaderCacheSettings().directory.empty() && !GetShaderCacheSettings().runtime_cache) {
     // Bundle keys identify source requests; regenerate the bundle after changing includes.
     if (desc.file_system) {
       if (desc.file_system->ReadFile(desc.filename, original))
@@ -425,19 +425,31 @@ std::string ShaderBindingLayoutKey(const PipelineLayoutDesc &layout) {
   return ShaderCacheKey(parts);
 }
 
+std::string RuntimeShaderCompilerIdentity() {
+#ifdef LONGMARCH_OFFLINE_SHADERS
+  return {};
+#else
+  // The build identity invalidates statically linked translator upgrades; the
+  // Slang tag covers replacing the dynamic compiler without rebuilding RHI.
+  return ShaderCacheKey({__DATE__, __TIME__, spGetBuildTagString()});
+#endif
+}
+
 bool CompileSlang(const IShader *shader_object,
                   const std::string &prefix,
                   BackendAPI api,
                   std::vector<uint8_t> &code,
                   const PipelineLayoutDesc *binding_layout,
                   std::array<uint32_t, 3> *thread_group_size) {
-  const std::string key =
+  std::string key =
       "slang-" + ShaderCacheKey({"rhi-spirv-v3", LONGMARCH_SHADER_CACHE_ABI, prefix,
                                  ShaderBindingLayoutKey(binding_layout ? *binding_layout : PipelineLayoutDesc{}),
                                  shader_object->GetPreprocessedCode(), shader_object->GetEntry(),
                                  std::to_string(shader_object->GetStage()), std::to_string(api),
                                  std::to_string(static_cast<int>(GetShaderCacheSettings().target_platform))});
-  if (GetShaderCacheSettings().read_only && ReadShaderCache(key, code)) {
+  if (GetShaderCacheSettings().runtime_cache)
+    key = "slang-" + ShaderCacheKey({key, RuntimeShaderCompilerIdentity()});
+  if ((GetShaderCacheSettings().read_only || GetShaderCacheSettings().runtime_cache) && ReadShaderCache(key, code)) {
     if (!thread_group_size || ReadShaderThreadGroup(key, *thread_group_size))
       return true;
   }

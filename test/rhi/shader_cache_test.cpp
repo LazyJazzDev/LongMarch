@@ -87,6 +87,106 @@ TEST_F(ShaderCacheTest, ConfigurationIsThreadLocal) {
   EXPECT_EQ(GetShaderCacheSettings().directory, directory_);
 }
 
+TEST_F(ShaderCacheTest, RuntimeCacheConcurrentWritesAndCorruptionRecovery) {
+  ShaderCacheSettings config{directory_, false};
+  config.runtime_cache = true;
+  ASSERT_TRUE(ConfigureShaderCache(config));
+  const std::vector<uint8_t> expected(16384, 42);
+  std::vector<std::thread> writers;
+  for (int i = 0; i < 8; ++i)
+    writers.emplace_back([&] {
+      EXPECT_TRUE(ConfigureShaderCache(config));
+      EXPECT_TRUE(WriteShaderCache("shared", expected));
+    });
+  for (auto &writer : writers)
+    writer.join();
+  std::vector<uint8_t> actual;
+  ASSERT_TRUE(ReadShaderCache("shared", actual));
+  EXPECT_EQ(actual, expected);
+  {
+    std::ofstream corrupt(directory_ / "shared", std::ios::trunc);
+    corrupt << "broken";
+  }
+  EXPECT_FALSE(ReadShaderCache("shared", actual));
+  EXPECT_TRUE(actual.empty());
+  ASSERT_TRUE(WriteShaderCache("shared", expected));
+  ASSERT_TRUE(ReadShaderCache("shared", actual));
+  EXPECT_EQ(actual, expected);
+  // Losing write access must not invalidate successfully compiled shader code.
+  config.directory = directory_ / "disappeared";
+  ASSERT_TRUE(ConfigureShaderCache(config));
+  ASSERT_TRUE(std::filesystem::remove(config.directory));
+  EXPECT_TRUE(WriteShaderCache("shared", expected));
+}
+
+TEST_F(ShaderCacheTest, RuntimePreprocessingObservesIncludeChanges) {
+  ShaderCacheSettings config{directory_, false};
+  config.runtime_cache = true;
+  ASSERT_TRUE(ConfigureShaderCache(config));
+  VirtualFileSystem files;
+  ASSERT_EQ(files.WriteFile("value.slang", "#define VALUE 1\n"), 0);
+  ASSERT_EQ(files.WriteFile("test.slang", "#include \"value.slang\"\nfloat4 VSMain():SV_Position{return VALUE;}"), 0);
+  ShaderDesc desc;
+  desc.filename = "test.slang";
+  desc.entry_point = "VSMain";
+  desc.stage = SHADER_STAGE_VERTEX;
+  desc.file_system = &files;
+  std::string first, second;
+  ASSERT_TRUE(PreprocessShader(desc, BACKEND_API_VULKAN, first));
+  ASSERT_EQ(files.WriteFile("value.slang", "#define VALUE 2\n"), 0);
+  ASSERT_TRUE(PreprocessShader(desc, BACKEND_API_VULKAN, second));
+  EXPECT_NE(first, second);
+}
+
+TEST_F(ShaderCacheTest, RuntimeCompilationReusesAndRepairsComputePayloads) {
+  const std::vector<BackendAPI> apis{
+#ifdef LONGMARCH_VULKAN_ENABLED
+      BACKEND_API_VULKAN,
+#endif
+#ifdef LONGMARCH_D3D12_ENABLED
+      BACKEND_API_D3D12,
+#endif
+  };
+  for (auto api : apis) {
+    SCOPED_TRACE(std::to_string(api));
+    ShaderCacheSettings config{directory_ / std::to_string(api), false};
+    config.runtime_cache = true;
+    ASSERT_TRUE(ConfigureShaderCache(config));
+    ObjPtr<ICore> core = CreateCore(api);
+    ASSERT_TRUE(core);
+    ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+    ASSERT_TRUE(device);
+    ObjPtr<IShader> shader = device->CreateShaderFromSource(
+        "[numthreads(4,2,1)] void CSMain(uint3 id:SV_DispatchThreadID) {}", "CSMain", SHADER_STAGE_COMPUTE);
+    ASSERT_TRUE(shader);
+    std::vector<uint8_t> first, replay;
+    std::array<uint32_t, 3> threads{};
+    ASSERT_TRUE(CompileSlang(shader.Get(), "", api, first, nullptr, &threads));
+    EXPECT_EQ(threads, (std::array<uint32_t, 3>{4, 2, 1}));
+    std::filesystem::path payload;
+    for (const auto &file : std::filesystem::directory_iterator(config.directory))
+      if (file.path().filename().string().rfind("slang-", 0) == 0)
+        payload = file.path();
+    ASSERT_FALSE(payload.empty());
+    const auto stamp = std::filesystem::last_write_time(payload);
+    ASSERT_TRUE(CompileSlang(shader.Get(), "", api, replay, nullptr, &threads));
+    EXPECT_EQ(first, replay);
+    EXPECT_EQ(stamp, std::filesystem::last_write_time(payload));
+    {
+      std::ofstream corrupt(payload, std::ios::trunc);
+      corrupt << "broken";
+    }
+    ASSERT_TRUE(CompileSlang(shader.Get(), "", api, replay, nullptr, &threads));
+    EXPECT_EQ(first, replay);
+    ASSERT_TRUE(ReadShaderCache(payload.filename().string(), replay));
+    EXPECT_EQ(first, replay);
+    // A missing compute-workgroup sidecar also falls back to compilation.
+    ASSERT_TRUE(std::filesystem::remove(config.directory / ("threads-" + payload.filename().string())));
+    ASSERT_TRUE(CompileSlang(shader.Get(), "", api, replay, nullptr, &threads));
+    EXPECT_EQ(threads, (std::array<uint32_t, 3>{4, 2, 1}));
+  }
+}
+
 TEST_F(ShaderCacheTest, PreprocessingReplaysTheTargetPlatformAndRejectsChangedRequests) {
   VirtualFileSystem files;
   ASSERT_EQ(files.WriteFile("test.slang", R"(
