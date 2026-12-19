@@ -10,6 +10,8 @@
 #endif
 
 namespace grassland::rhi::backend {
+bool ValidIndirectRange(uint64_t size, uint64_t offset, uint64_t stride);
+
 #if defined(LONGMARCH_CUDA_RUNTIME)
 bool CheckCUDA(cudaError_t error, const char *operation);
 

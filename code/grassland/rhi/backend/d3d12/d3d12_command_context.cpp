@@ -707,17 +707,14 @@ bool D3D12CommandContextImpl::CmdSetScissor(const Scissor &scissor) {
   return true;
 }
 
-bool D3D12CommandContextImpl::CmdDraw(uint32_t vertex_count,
-                                      uint32_t instance_count,
-                                      uint32_t first_vertex,
-                                      uint32_t first_instance) {
+bool D3D12CommandContextImpl::PrepareDraw(bool indexed) {
   if (!RequireGraphicsQueue())
     return false;
-#if !defined(NDEBUG)
-  if (sealed_ || !program_ || !rendering_active_ || !viewport_set_ || !scissor_set_) {
+  if (sealed_ || !program_ || !rendering_active_ || !viewport_set_ || !scissor_set_ || (indexed && !index_bound_)) {
     recording_failed_ = true;
     return false;
   }
+#if !defined(NDEBUG)
   if (!RenderingMatches(program_)) {
     recording_failed_ = true;
     return false;
@@ -725,9 +722,56 @@ bool D3D12CommandContextImpl::CmdDraw(uint32_t vertex_count,
 #endif
   if (recording_failed_)
     return false;
-  if (!PrepareDrawBuffers(false))
+  if (!PrepareDrawBuffers(indexed))
     return false;
   if (!PrepareGroups())
+    return false;
+  return true;
+}
+
+bool D3D12CommandContextImpl::ExecuteIndirect(IBuffer *arguments,
+                                              uint64_t offset,
+                                              D3D12_INDIRECT_ARGUMENT_TYPE type,
+                                              uint64_t stride) {
+  auto native = rhi::QueryInterfacePtr<ID3D12Buffer>(arguments).Get();
+  if (!native || native->Owner() != device_ || !ValidIndirectRange(arguments->GetDesc().size, offset, stride) ||
+      !RetainResource(native)) {
+    recording_failed_ = true;
+    return false;
+  }
+  if (!TransitionResource(native->NativeBuffer(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, native->DefaultState()))
+    return false;
+  list_->ExecuteIndirect(device_->IndirectSignature(type), 1, native->NativeBuffer(), offset, nullptr, 0);
+  return true;
+}
+
+bool D3D12CommandContextImpl::CmdDrawIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!PrepareDraw(false))
+    return false;
+  return ExecuteIndirect(arguments, offset, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(DrawIndirectArgs));
+}
+
+bool D3D12CommandContextImpl::CmdDrawIndexedIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!PrepareDraw(true))
+    return false;
+  return ExecuteIndirect(arguments, offset, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(DrawIndexedIndirectArgs));
+}
+
+bool D3D12CommandContextImpl::CmdDispatchIndirect(IBuffer *arguments, uint64_t offset) {
+  if (sealed_ || rendering_active_ || !compute_active_ || ray_program_ || recording_failed_) {
+    recording_failed_ = true;
+    return false;
+  }
+  if (!PrepareGroups())
+    return false;
+  return ExecuteIndirect(arguments, offset, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(DispatchIndirectArgs));
+}
+
+bool D3D12CommandContextImpl::CmdDraw(uint32_t vertex_count,
+                                      uint32_t instance_count,
+                                      uint32_t first_vertex,
+                                      uint32_t first_instance) {
+  if (!PrepareDraw(false))
     return false;
   list_->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
   return true;
@@ -738,23 +782,7 @@ bool D3D12CommandContextImpl::CmdDrawIndexed(uint32_t index_count,
                                              uint32_t first_index,
                                              int32_t vertex_offset,
                                              uint32_t first_instance) {
-  if (!RequireGraphicsQueue())
-    return false;
-#if !defined(NDEBUG)
-  if (sealed_ || !program_ || !rendering_active_ || !viewport_set_ || !scissor_set_ || !index_bound_) {
-    recording_failed_ = true;
-    return false;
-  }
-  if (!RenderingMatches(program_)) {
-    recording_failed_ = true;
-    return false;
-  }
-#endif
-  if (recording_failed_)
-    return false;
-  if (!PrepareDrawBuffers(true))
-    return false;
-  if (!PrepareGroups())
+  if (!PrepareDraw(true))
     return false;
   list_->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
   return true;

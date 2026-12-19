@@ -24,6 +24,7 @@ int main(int argc, char **argv) {
       {{"texture", "Sampled XOR texture triangle"}, RunTexture},
       {{"blend", "Source-alpha blended triangles"}, RunBlend},
       {{"nbody", "Compute simulation and particle rendering"}, RunNBody},
+      {{"indirect", "GPU-generated draw and indexed draw arguments"}, RunIndirect},
       {{"raytracing", "Ray tracing pipeline (requires device support)"}, RunRayTracing},
       {{"ray_query", "Inline ray queries (requires device support)"}, RunRayQuery},
       {{"hdr", "HDR color spaces and reference white"}, RunHDR},

@@ -24,6 +24,27 @@ class IComputeProgram;
 class IBindingGroup;
 class IImage;
 
+// Binary records read by the GPU. The field order matches the corresponding
+// direct calls. first_index is in elements, vertex_offset is signed, and
+// first_instance must be zero (drawIndirectFirstInstance is optional on Vulkan).
+struct DrawIndirectArgs {
+  uint32_t vertex_count{}, instance_count{1}, first_vertex{}, first_instance{};
+};
+
+struct DrawIndexedIndirectArgs {
+  uint32_t index_count{}, instance_count{1}, first_index{};
+  int32_t vertex_offset{};
+  uint32_t first_instance{};
+};
+
+struct DispatchIndirectArgs {
+  uint32_t x{}, y{1}, z{1};
+};
+
+static_assert(sizeof(DrawIndirectArgs) == 16);
+static_assert(sizeof(DrawIndexedIndirectArgs) == 20);
+static_assert(sizeof(DispatchIndirectArgs) == 12);
+
 struct ColorAttachmentInfo {
   IImage *color_attachment{};
   AttachmentLoadOp load_op{ATTACHMENT_LOAD_OP_LOAD};
@@ -129,6 +150,14 @@ class ICommandContext : public IObject {
                               uint32_t first_index = 0,
                               int32_t vertex_offset = 0,
                               uint32_t first_instance = 0) = 0;
+  // Read one matching Args record at a 4-byte aligned byte offset at GPU execution.
+  // Same bindings and rendering scope as the direct call. Use a separate argument
+  // buffer, not also bound as an input or output of this command. Finish writes
+  // before the rendering scope. The producer must ensure valid counts, buffer
+  // indices and dispatch group limits; record contents are never read by the CPU.
+  virtual bool CmdDrawIndirect(IBuffer *arguments, uint64_t offset = 0) = 0;
+  virtual bool CmdDrawIndexedIndirect(IBuffer *arguments, uint64_t offset = 0) = 0;
+  virtual bool CmdDispatchIndirect(IBuffer *arguments, uint64_t offset = 0) = 0;
   // Clears color, or depth and stencil (if present), according to the image format.
   // Compute queues reject depth/stencil clears; color clears may be unavailable
   // for formats without native storage support. Main/Assist retain graphics clears.

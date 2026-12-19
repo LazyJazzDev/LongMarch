@@ -1,5 +1,8 @@
 add_executable(test_rhi rasterizer_test.cpp format_test.cpp download_test.cpp core_test.cpp rhi_test.cpp object_ptr_test.cpp obj_ptr_test.cpp raw_api_test.cpp window_test.cpp program_test.cpp buffer_test.cpp image_test.cpp descriptor_pool_test.cpp ray_tracing_test.cpp)
 target_link_libraries(test_rhi PRIVATE grassland_rhi GTest::gtest_main)
+target_sources(test_rhi PRIVATE indirect_test.cpp ${PROJECT_SOURCE_DIR}/demo/rhi_hello/modules/indirect/scene.cpp)
+target_include_directories(test_rhi PRIVATE ${PROJECT_BINARY_DIR}/demo/rhi_hello/modules/indirect)
+add_dependencies(test_rhi rhi_indirect_shader_headers)
 target_sources(test_rhi PRIVATE timeline_test.cpp query_interface_test.cpp)
 target_sources(test_rhi PRIVATE mip_test.cpp shader_cache_test.cpp)
 include(GoogleTest)
