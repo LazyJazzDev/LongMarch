@@ -66,11 +66,14 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
     return nullptr;
   auto result =
       new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
-  // The default allocator zeroes committed resources. Only placed targets need a GPU operation.
-  if (result->allocation_->GetHeap())
-    result->initialization_ = ImageInitialization::PlacedTarget;
-  else if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-    result->initialization_ = ImageInitialization::DirectOnly;
+  // D3D12MA returns no explicit heap for a committed resource. Only placed RT/DS
+  // textures need metadata initialization under the legacy barrier model.
+  if (result->allocation_->GetHeap() &&
+      (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) {
+    static_assert(2 * D3D12_REQ_MIP_LEVELS < 32);
+    const uint32_t count = desc.mip_levels * (HasStencil(desc.format) ? 2u : 1u);
+    result->pending_initialization_ = (1u << count) - 1;
+  }
   return result;
 }
 
@@ -111,12 +114,12 @@ bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
-ImageInitialization D3D12AllocatedImageImpl::PendingInitialization() const {
-  return initialization_;
+uint32_t D3D12AllocatedImageImpl::PendingInitializationMask() const {
+  return pending_initialization_;
 }
 
-void D3D12AllocatedImageImpl::MarkInitialized() {
-  initialization_ = ImageInitialization::None;
+void D3D12AllocatedImageImpl::MarkInitialized(uint32_t subresources) {
+  pending_initialization_ &= ~subresources;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {

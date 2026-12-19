@@ -34,16 +34,27 @@ Any returns false. Timeline waits may precede the corresponding signal submissio
 ## First use of D3D12 images
 
 Creating an image submits no commands and never waits for GPU initialization.
-The first submission checks which mips and planes begin with a full upload,
-clear or discard. When necessary, a single extra command list initializes the
-placed targets before the recorded work. Discard initializes GPU metadata and
-leaves texel values undefined. Write contents before reading them.
+With the legacy resource barriers used here, [placed render targets and depth
+textures](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#notes-on-the-required-resource-initialization)
+need metadata initialization. Committed textures and swapchain frames skip this
+step. Initial texel values are unspecified. Write contents before reading them.
 
-Submit the first use of an image without UAV support on Main or Assist. This
-includes a full upload. Compute can use a UAV-capable image first. You can record
-a Compute consumer of a depth image before submitting its producer on Assist,
-then submit the consumer with the producer's event in `SubmitInfo::waits`.
-Submitting the consumer first fails and leaves initialization pending.
+The backend tracks each mip and format plane separately. A full subresource
+copy, clear or discard as the first operation satisfies initialization. A shader
+write or a later overwrite does not. Untouched subresources remain pending.
+When needed, one extra command list in the same submission issues
+[`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
+only for the remaining accessed subresources.
+
+Compute can upload a complete color mip even without UAV support. Compute
+requires UAV support to discard, so a submission needing a discard on a
+non-UAV target fails before execution. Initialize that subresource on Main or
+Assist first. Depth clears always require Main or Assist.
+
+Recording order is independent of submission order. Submit the first producer
+of each placed subresource before its consumers, even with timeline waits.
+Pass its event to consumers on other queues via `SubmitInfo::waits`. A wait on a
+future signal cannot undo a discard already scheduled by the first submission.
 
 ## Completion and presentation
 

@@ -61,8 +61,8 @@ class D3D12SwapChainImageImpl final : public Object<rhi::IImage, ID3D12SwapChain
   D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
 
   bool SupportsStorage() const override;
-  ImageInitialization PendingInitialization() const override;
-  void MarkInitialized() override;
+  uint32_t PendingInitializationMask() const override;
+  void MarkInitialized(uint32_t subresources) override;
 
   const void *DeviceIdentity() const override;
 

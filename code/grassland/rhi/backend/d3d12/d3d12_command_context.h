@@ -142,11 +142,12 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                           uint32_t first_mip = 0,
                           uint32_t mip_count = 0,
                           ID3D12Image *image = nullptr,
-                          bool initializes_view = false);
+                          uint32_t initialized_planes = 0);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
     D3D12_RESOURCE_STATES default_state;
+    uint32_t used_subresources{};
     uint32_t initialized_subresources{};
   };
 
