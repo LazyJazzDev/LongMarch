@@ -10,6 +10,24 @@ available, Main and Assist share the native queue and its submission mutex but
 keep separate timelines. D3D12 uses two DIRECT queues; Metal uses two command
 queues. Logical queue identity does not guarantee independent GPU execution.
 
+## First use of D3D12 images
+
+Submit the first use of a render target or depth/stencil image without UAV
+support on Main or Assist. This includes a full upload. A Compute submission
+that would use such an image first fails and leaves it pending. You can record
+the Compute commands earlier and submit them after the Direct work, passing
+its completion event in `SubmitInfo::waits`. UAV-capable targets and textures
+without render-target or depth/stencil flags can start on Compute.
+
+Image creation issues no D3D12 queue work. A discard initializes GPU metadata
+but leaves texel values undefined. Write the contents before reading them.
+
+## Depth readback on Vulkan
+
+Use Main or Assist for `CmdDownloadImage` on depth images. Compute can perform
+this copy only when it shares the graphics queue family. Sampling a D32 image
+in a compute shader works on both queue families.
+
 ## Events and dependencies
 
 `ITimeline` exposes completion queries and CPU waits. `Event { timeline, value }`

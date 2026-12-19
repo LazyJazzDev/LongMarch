@@ -49,6 +49,7 @@ class MetalDeviceImpl final : public Object<rhi::IDevice, IMetalDevice> {
   rhi::ICUDATimeline *CreateCUDATimeline() override;
 #endif
   rhi::IImage *CreateImage(const ImageDesc &desc) override;
+  rhi::IImageView *CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) override;
   IComputeProgram *CreateComputeProgram(const ComputeProgramDesc &desc) override;
   rhi::IProgram *CreateProgram(const ProgramDesc &desc) override;
   rhi::IBindingGroup *CreateBindingGroup(const BindingLayoutDesc &layout) override;

@@ -6,7 +6,32 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::vulkan::IVulkanImage,
                         grassland::rhi::IObject,
                         "bab85247-2604-44fe-b152-1ea15663177a")
 
+LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::vulkan::IVulkanImageView,
+                        grassland::rhi::IObject,
+                        "b6cfd95b-672e-4cfe-afdd-8098ea7fc253")
+
 namespace grassland::rhi::backend::vulkan {
+
+class IVulkanImageView : public IObject {
+ public:
+  virtual VkImageView NativeView() const = 0;
+};
+
+class VulkanImageViewImpl final : public Object<rhi::IImageView, IVulkanImageView> {
+ public:
+  static IImageView *Create(IVulkanDevice *device, IImage *image, ImageViewDesc desc);
+  ~VulkanImageViewImpl() override;
+  IImage *BorrowedImage() const override;
+  const ImageViewDesc &GetDesc() const override;
+  VkImageView NativeView() const override;
+
+ private:
+  VulkanImageViewImpl(IVulkanDevice *device, IImage *image, const ImageViewDesc &desc);
+  IVulkanDevice *device_;
+  ObjectPtr<IImage> image_;
+  ImageViewDesc desc_;
+  VkImageView view_{};
+};
 
 // Common resource access; derived classes define ownership and validity.
 class IVulkanImage : public IObject {
@@ -14,7 +39,9 @@ class IVulkanImage : public IObject {
   virtual bool SupportsQueue(const IVulkanQueue *queue) const = 0;
   virtual bool SupportsStorage() const = 0;
   virtual const void *DeviceIdentity() const = 0;
-  virtual VkImageView AttachmentView() const = 0;
+  virtual bool SupportsView(const ImageViewDesc &desc) const = 0;
+  // Borrowed default views for legacy all-layer bindings and single-layer attachments.
+  virtual VkImageView AttachmentView(uint32_t mip = 0) = 0;
   virtual VkImageView BindingView(uint32_t base_mip = 0, uint32_t mip_count = 0) = 0;
   virtual VkImage NativeImage() const = 0;
   virtual VkImageAspectFlags Aspect() const = 0;

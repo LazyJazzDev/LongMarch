@@ -194,11 +194,11 @@ bool Core::LoadPublicImages() {
   float hdr_pixel[] = {1.0f, 1.0f, 1.0f, 1.0f};
 
   rhi::ObjPtr<rhi::IImage> image;
-  image = device_->CreateImage({1, 1, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM});
+  image = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   QueueUpload(image.Get(), &pixel);
   SetPublicResource("white", std::move(image));
 
-  image = device_->CreateImage({1, 1, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  image = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, 1, 1});
   QueueUpload(image.Get(), hdr_pixel);
   SetPublicResource("white_hdr", std::move(image));
 
@@ -208,16 +208,16 @@ bool Core::LoadPublicImages() {
   hdr_pixel[2] = 0.0f;
   hdr_pixel[3] = 1.0f;
 
-  image = device_->CreateImage({1, 1, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM});
+  image = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   QueueUpload(image.Get(), &pixel);
   SetPublicResource("black", std::move(image));
 
-  image = device_->CreateImage({1, 1, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  image = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, 1, 1});
   QueueUpload(image.Get(), hdr_pixel);
   SetPublicResource("black_hdr", std::move(image));
 
   pixel = 0xFFFF8080;  // Normal map default value (0.5, 0.5, 1.0)
-  image = device_->CreateImage({1, 1, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM});
+  image = device_->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   QueueUpload(image.Get(), &pixel);
   return SetPublicResource("normal_default", std::move(image)) && valid_;
 }

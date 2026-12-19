@@ -8,9 +8,9 @@ Film::Film(Core *core, int width, int height) : core_(core), extent_(width, heig
   if (!core || !core->IsValid() || width <= 0 || height <= 0)
     return;
   auto *device = core->GetDevice();
-  raw_image_ = device->CreateImage({extent_.x, extent_.y, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  depth_image_ = device->CreateImage({extent_.x, extent_.y, rhi::IMAGE_FORMAT_D32_SFLOAT});
-  stencil_image_ = device->CreateImage({extent_.x, extent_.y, rhi::IMAGE_FORMAT_R32_INT});
+  raw_image_ = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, extent_.x, extent_.y});
+  depth_image_ = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_D32_SFLOAT, extent_.x, extent_.y});
+  stencil_image_ = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32_INT, extent_.x, extent_.y});
   tone_mapping_buffer_ = device->CreateBuffer({256});
   auto *program = core->GetComputeProgram("tone_mapping");
   if (program)
@@ -33,7 +33,7 @@ std::shared_ptr<const Film::Output> Film::AcquireOutput(bool linear_hdr) {
       continue;
     if (!output || output->image_->GetDesc().format != format) {
       auto replacement = std::shared_ptr<Output>(new Output);
-      replacement->image_ = core_->GetDevice()->CreateImage({extent_.x, extent_.y, format});
+      replacement->image_ = core_->GetDevice()->CreateImage({rhi::IMAGE_TYPE_2D, format, extent_.x, extent_.y});
       if (!replacement->image_) {
         core_->ReportFailure("Cannot create Film output image");
         return {};
@@ -51,8 +51,10 @@ bool Film::PrepareAccumulation() {
   if (!IsValid())
     return false;
   auto *device = core_->GetDevice();
-  rhi::ObjPtr<rhi::IImage> color = device->CreateImage({extent_.x, extent_.y, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  rhi::ObjPtr<rhi::IImage> samples = device->CreateImage({extent_.x, extent_.y, rhi::IMAGE_FORMAT_R32_SFLOAT});
+  rhi::ObjPtr<rhi::IImage> color =
+      device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, extent_.x, extent_.y});
+  rhi::ObjPtr<rhi::IImage> samples =
+      device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32_SFLOAT, extent_.x, extent_.y});
   rhi::ObjPtr<rhi::IBindingGroup> group =
       device->CreateBindingGroup(RayTracingLayout(false, 1, 1, 1).groups[SPARKIUM_GROUP_FILM]);
   if (!color || !samples || !group || !group->BindResource(SPARKIUM_FILM_COLOR, color.Get()) ||

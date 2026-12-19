@@ -70,8 +70,8 @@ TEST(RhiMetal, ImagePagesAlignMixedPixelSizesAndRetainSnapshots) {
   auto owner = QueryInterfacePtr<backend::metal::IMetalDevice>(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(owner && queue);
-  ObjPtr<IImage> bytes = device->CreateImage({3, 1, IMAGE_FORMAT_R8_UNORM});
-  ObjPtr<IImage> wide = device->CreateImage({1, 1, IMAGE_FORMAT_R32G32B32A32_UINT});
+  ObjPtr<IImage> bytes = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8_UNORM, 3, 1});
+  ObjPtr<IImage> wide = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_UINT, 1, 1});
   ASSERT_TRUE(bytes && wide);
   ObjPtr<IDownloadToken> retained;
   for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -117,7 +117,7 @@ TEST(RhiMetal, TierOneStorageBindingWritesSelectedMip) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
-  ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, 2});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 2});
   ASSERT_TRUE(image);
   ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
     RHI_RW_TEXTURE2D(0,0,float4,target);
@@ -165,7 +165,7 @@ TEST(RhiMetal, FrontendAndNativeImageUsesShareOneRetentionEntry) {
   ASSERT_TRUE(window);
   bool destroyed = false;
   auto native = rhi::QueryInterfacePtr<backend::metal::IMetalDevice>(device.Get());
-  ObjPtr<IImage> backing = device.Get()->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> backing = device.Get()->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4});
   ASSERT_TRUE(backing);
   auto probe = new RetentionProbeImage(native.Get(), backing.Detach(), destroyed);
   ObjPtr<IImage> image = probe;
@@ -192,7 +192,7 @@ TEST(RhiMetal, ExplicitWindowDrawingRejectsAnActiveRenderPass) {
   ASSERT_TRUE(device);
   ObjPtr<IWindow> window = device->CreateGLFWWindow({160, 120, "Metal render-pass diagnostics"});
   ASSERT_TRUE(window);
-  ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4});
   ASSERT_TRUE(image);
   for (bool present : {false, true}) {
     ObjPtr<ICommandContext> context = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
@@ -284,7 +284,7 @@ TEST(RhiMetal, EveryAdvertisedColorFormatTransfersMipsAndGeneratesWhenSupported)
       if (!IsColorFormat(format) || !feature.sampled)
         continue;
       SCOPED_TRACE(testing::Message() << "adapter " << adapter << " format " << index);
-      ObjPtr<IImage> image = device->CreateImage({8, 8, format, 4});
+      ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 8, 8, 1, 4});
       ASSERT_TRUE(image);
       const size_t pixel_size = ImageFormatSize(format);
       std::vector<uint8_t> pixel(pixel_size, 64);

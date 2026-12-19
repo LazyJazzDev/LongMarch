@@ -1,12 +1,11 @@
 ﻿#pragma once
-#include "grassland/rhi/rhi_object.h"
+#include "grassland/rhi/rhi_image.h"
 #include "grassland/rhi/rhi_sampler.h"
 
 LONGMARCH_RHI_INTERFACE(grassland::rhi::IBindingGroup, grassland::rhi::IObject, "a243da26-9b4a-49c3-8ec5-b00ed6ff1b79")
 
 namespace grassland::rhi {
 class IBuffer;
-class IImage;
 class ITopLevelAccelerationStructure;
 
 typedef enum {
@@ -16,7 +15,13 @@ typedef enum {
   BINDING_BYTE_ADDRESS_BUFFER,
   BINDING_RW_BYTE_ADDRESS_BUFFER,
   BINDING_TEXTURE2D,
+  BINDING_TEXTURE2DARRAY,
+  BINDING_TEXTURE3D,
+  BINDING_TEXTURECUBE,
+  BINDING_TEXTURECUBEARRAY,
   BINDING_RW_TEXTURE2D,
+  BINDING_RW_TEXTURE2DARRAY,
+  BINDING_RW_TEXTURE3D,
   BINDING_SAMPLER,
   BINDING_ACCELERATION_STRUCTURE
 } BindingType;
@@ -60,19 +65,25 @@ struct BufferView {
   uint64_t offset{}, size{};
 };
 
-// A borrowed mip range. mip_count == 0 selects the remaining levels for sampled
-// textures, or one level for storage textures. Shader LOD zero is base_mip.
+// Borrowed subresources. A zero mip_count selects the remaining sampled levels
+// or one level for storage and clear. A zero layer_count selects the remaining
+// array layers or cube faces. Shader LOD and layer indices are view-relative.
+// Texture2D and RWTexture2D select any single 2D layer without a shader layer index.
+// Cube and cube array views start at any layer of a square 2D image. Each cube
+// uses six consecutive layers (+X,-X,+Y,-Y,+Z,-Z). Volume Z is not an array layer.
 struct ImageView {
   IImage *image{};
   uint32_t base_mip{};
   uint32_t mip_count{};
+  uint32_t base_layer{};
+  uint32_t layer_count{};
 };
 
 // Creation allocates the layout without populating resources. BindResource writes
 // slots and retains resources. CmdBindGroup captures the current version; later
 // writes never change recorded commands. CPU access to a group is externally synchronized.
-// BindResource calls using the same image must also be serialized across groups,
-// because obtaining a binding view may update the image's view cache.
+// Serialize BindResource and CmdBeginRendering calls using the same image
+// across groups and contexts. Both operations may update the image's view cache.
 class IBindingGroup : public IObject {
  public:
   virtual const BindingLayoutDesc &GetLayout() const = 0;
@@ -80,6 +91,8 @@ class IBindingGroup : public IObject {
                             const std::vector<ITopLevelAccelerationStructure *> &structures,
                             uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) = 0;
+  // Explicit views must match both the slot's shape and its sampled/storage usage.
+  virtual bool BindResource(uint32_t binding, const std::vector<IImageView *> &views, uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) = 0;
 
@@ -87,6 +100,7 @@ class IBindingGroup : public IObject {
   bool BindResource(uint32_t binding, IBuffer *buffer);
   bool BindResource(uint32_t binding, const BufferView &buffer);
   bool BindResource(uint32_t binding, IImage *image);
+  bool BindResource(uint32_t binding, IImageView *view);
   bool BindResource(uint32_t binding, const ImageView &image);
   bool BindResource(uint32_t binding, ISampler *sampler);
   bool BindResource(uint32_t binding, ITopLevelAccelerationStructure *structure);

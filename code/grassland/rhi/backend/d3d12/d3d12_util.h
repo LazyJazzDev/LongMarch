@@ -19,6 +19,7 @@ class ID3D12Device;
 class ID3D12CommandContext;
 class ID3D12DownloadToken;
 class ID3D12Image;
+class ID3D12ImageView;
 class ID3D12Program;
 class ID3D12ProgramBase;
 class ID3D12Queue;

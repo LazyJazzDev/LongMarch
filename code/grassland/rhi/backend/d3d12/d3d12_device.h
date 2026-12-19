@@ -74,6 +74,7 @@ class D3D12DeviceImpl final : public Object<rhi::IDevice, ID3D12Device> {
   rhi::IComputeProgram *CreateComputeProgram(const ComputeProgramDesc &desc) override;
   rhi::IProgram *CreateProgram(const ProgramDesc &desc) override;
   rhi::IImage *CreateImage(const ImageDesc &desc) override;
+  rhi::IImageView *CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) override;
   ISampler *CreateSampler(const SamplerDesc &desc = {}) override;
   rhi::IBindingGroup *CreateBindingGroup(const BindingLayoutDesc &layout) override;
   rhi::IBuffer *CreateBuffer(const BufferDesc &desc) override;

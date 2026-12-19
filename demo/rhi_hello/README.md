@@ -16,6 +16,7 @@ demo_rhi_hello --backend vulkan --module cube --device 1
 | window | 创建窗口、获取帧图像、清屏、提交和呈现 |
 | triangle | 顶点/索引缓冲、shader、图形 Program、绘制 |
 | cube | Uniform、旋转变换、深度附件及窗口缩放 |
+| [dimensions](modules/dimensions/README.md) | TextureCube, Texture2DArray, Texture3D |
 | texture | 上传图片、纹理和采样器绑定 |
 | mip | GPU MIP 链、三线性和各向异性过滤、九个旋转纹理立方体 |
 | pcf | 同一场景左半屏硬阴影、右半屏 PCF；深度纹理和比较采样 |
@@ -52,7 +53,7 @@ D3D12/Vulkan 的 `PhysicalDevice::mip_feature` 提供图像尺寸、各向异性
 
 ```cpp
 // 省略 mip_levels 时仍只创建一级；0 表示按尺寸创建完整链。
-ObjPtr<IImage> texture = device->CreateImage({1024, 512, IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1024, 512, 1, 0});
 // 以下调用均应检查返回值。
 commands->CmdUploadImage(texture.Get(), pixels, row_pitch);           // 第 0 级
 commands->CmdUploadImage(texture.Get(), level2, level2_pitch, 2);     // 单级
@@ -71,7 +72,7 @@ group->BindResource(0, ImageView{texture.Get(), 2, 3});                 // 采�
 
 GPU 生成采用逐级线性缩小，支持非二次幂尺寸；它不是离线纹理压缩器，也不执行 gamma 转换。格式须支持 `mip_compute_generation`，源级必须已有有效数据。生成命令使用自己的计算程序和绑定，调用后应重新绑定应用程序的 Program/Group；只能在渲染作用域之外调用。Metal 已接入相同的逐级 GPU 生成流程。
 
-上下文按 mip 追踪资源状态和访问依赖，允许同一 dispatch 读取一个 mip 并写入另一个 mip；不再检查不同绑定之间的 mip 读写范围重叠，调用方负责保证访问合法且不存在数据竞争。提交时恢复各级默认状态；跨队列仍须使用 `SubmitInfo::waits`，不能同时无依赖地访问同一资源。上传和读回的尺寸、行间距及区域均相对于所选 mip。现有渲染附件和 standalone clear 仍针对第 0 级。本轮不增加 TextureArray。
+上下文按 mip 追踪资源状态和访问依赖，允许同一 dispatch 读取一个 mip 并写入另一个 mip。调用方负责保证不同绑定的读写范围不冲突。提交时恢复各级默认状态。跨队列仍须使用 `SubmitInfo::waits`，不能同时无依赖地访问同一资源。上传和读回的尺寸、行间距及区域均相对于所选 mip。深度附件和深度清除固定使用第 0 级。颜色附件和颜色清除可以指定 mip，详见[多维纹理示例](modules/dimensions/README.md)。
 
 ## PCF 阴影示例
 
@@ -96,8 +97,8 @@ sampling.compare_op = COMPARE_LESS_EQUAL;
 
 `compare_enable` 默认为 false；`compare_op` 默认为 LESS_EQUAL。比较方向为 shader 参考值与纹理深度的比较，八种运算（包括 NEVER / ALWAYS）均可显式选择。Shader 使用 `RHI_COMPARISON_SAMPLER(group, binding, name)` 或其 `_ARRAY` 版本声明 `SamplerComparisonState`，配合 `SampleCmpLevelZero`；C++ 绑定仍为 `BINDING_SAMPLER`。普通 `RHI_SAMPLER` 配合关闭比较的采样器，比较声明配合开启比较的采样器，调用方应保持一致。
 
-本次深度采样路径支持 `IMAGE_FORMAT_D32_SFLOAT` 作为 `BINDING_TEXTURE2D`。它仍不能作为存储纹理，也不能在作为当前深度附件写入时同时采样。先结束深度 pass，再绑定采样，RHI 处理状态转换。Metal 比较采样要求 Apple3 或 Mac2 GPU family；Windows 构建不能替代 Metal 运行验证。Shader 翻译代码变化会更新离线缓存 ABI，外部移动应用需要重新准备 shader bundle。
+`IMAGE_FORMAT_D32_SFLOAT` 支持作为 `BINDING_TEXTURE2D`，不能作为存储纹理。用作深度附件时，着色器视图不能包含第 0 级。若纹理有多个 mip，可在渲染开始前或渲染中绑定 `ImageView{depth.Get(), 1, 1}`，仅访问第 1 级。采样第 0 级前须先结束深度 pass。Metal 比较采样要求 Apple3 或 Mac2 GPU family，需在 Metal 设备上验证。Shader 翻译代码变化会更新离线缓存 ABI，外部移动应用需要重新准备 shader bundle。
 
-Vulkan 的绑定视图由图像自身缓存：兼容的单层 mip 0 视图复用附件视图；其他单层视图直接按 mip 索引数组，完整 mip 链使用独立槽位，其余连续范围使用 `(base_mip, mip_count)` map。所有原生绑定视图都在首次访问时创建，直到图像销毁时统一释放；无 mip 的普通纹理不额外分配单层视图数组。BindingVersion 保留图像引用，因此已录制命令不会因绑定更新而失去原有视图。同一图像的绑定视图访问由调用方串行化，包括不同 BindingGroup 对该图像的 BindResource 调用；缓存内部不加锁。
+Vulkan 图像缓存自己的绑定视图。原生默认类型覆盖全部层时，兼容的 mip 0 视图复用附件视图，其他单级视图按 mip 索引，完整链使用独立槽位。其余视图按类型、mip 和层范围缓存，同一范围的 Cube、CubeArray 和 2DArray 可以同时使用。BindingVersion 保留图像引用，保证已录制命令继续使用原视图。调用方应串行化同一图像上的 BindResource 和 CmdBeginRendering 操作，缓存内部不加锁。
 
-本 PR 的 mip、图像视图和采样器参数合法性检查，以及附件同时采样的诊断，仅在 Debug 编译。Release 调用方须保证参数、设备归属和调用顺序正确；默认 mip 范围归一化、设备和格式能力限制、原生资源创建失败处理仍在所有配置中执行。
+所有构建都会检查图像形状、传输的 mip 与切片边界、绑定槽位和图像视图的维度及 mip 范围。Debug 还会检查采样器参数、附件同时采样等错误。Release 调用方仍须保证设备归属、行跨度和调用顺序正确。

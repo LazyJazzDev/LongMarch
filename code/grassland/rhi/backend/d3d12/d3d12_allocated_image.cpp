@@ -1,6 +1,5 @@
 #include "grassland/rhi/backend/d3d12/d3d12_allocated_image.h"
 
-#include "grassland/rhi/backend/d3d12/d3d12_command_context.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
 #define D3D12MA_D3D12_HEADERS_ALREADY_INCLUDED
 #include <D3D12MemAlloc.h>
@@ -13,8 +12,10 @@ D3D12AllocatedImageImpl::D3D12AllocatedImageImpl(ID3D12Device *device,
                                                  ComPtr<D3D12MA::Allocation> allocation,
                                                  ObjectPtr<D3D12DescriptorPool::Lease> attachment)
     : allocation_(std::move(allocation)),
-      image_(std::move(image)) {
-  InitializeD3D12Image(desc, device, image_.Get(), std::move(attachment));
+      image_(std::move(image)),
+      desc_(desc),
+      attachment_(std::move(attachment)),
+      device_(device) {
 }
 
 D3D12AllocatedImageImpl::~D3D12AllocatedImageImpl() {
@@ -28,9 +29,11 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   ImageDesc desc;
   if (!NormalizeImageDesc(requested, desc))
     return nullptr;
-  const auto &mip = device->GetPhysicalDevice().mip_feature;
+  const auto &physical = device->GetPhysicalDevice();
+  const auto &mip = physical.mip_feature;
+  const auto &features = physical.format_features[desc.format];
   if (desc.width > mip.max_image_dimension_2d || desc.height > mip.max_image_dimension_2d ||
-      desc.mip_levels > device->GetPhysicalDevice().format_features[desc.format].max_mip_levels)
+      desc.mip_levels > features.max_mip_levels)
     return nullptr;
   const auto format = NativeImageFormat(desc.format);
   if (format == DXGI_FORMAT_UNKNOWN)
@@ -40,19 +43,28 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
     return nullptr;
   const bool depth = IsDepthFormat(desc.format);
   const auto attachment_support = depth ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
-  if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & attachment_support))
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  const bool single_layer = IsSingleLayer2D(desc);
+  if ((single_layer && !(support.Support1 & attachment_support)) ||
+      (volume &&
+       (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D) || desc.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        desc.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        desc.depth_or_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)) ||
+      (!volume && desc.depth_or_layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION))
     return nullptr;
   D3D12_RESOURCE_DESC info{};
-  info.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  info.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   info.Width = desc.width;
   info.Height = desc.height;
-  info.DepthOrArraySize = 1;
+  info.DepthOrArraySize = static_cast<UINT16>(desc.depth_or_layers);
   info.MipLevels = static_cast<UINT16>(desc.mip_levels);
   // D32 shadow maps need both a DSV (D32_FLOAT) and an SRV (R32_FLOAT).
   info.Format = desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_TYPELESS : format;
   info.SampleDesc.Count = 1;
-  info.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  if (!depth && (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
+  // Volumes need an RTV only for clears of formats without typed UAV stores.
+  if ((support.Support1 & attachment_support) && (!volume || !features.storage))
+    info.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  if (!depth && features.storage)
     info.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   D3D12MA::ALLOCATION_DESC memory{};
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -62,57 +74,50 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
                                                  IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
-  auto attachment = CreateAttachmentView(device, image.Get());
-  if (!attachment)
-    return nullptr;
-  auto result = ObjectPtr<D3D12AllocatedImageImpl>::Adopt(
-      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment)));
-  // Placed render/depth textures require Clear/Copy/Discard initialization even
-  // when their first user is a UAV. Initialize every mip once on a direct queue.
-  auto commands = ObjectPtr<ICommandContext>::Adopt(CreateD3D12CommandContext(device->GetNativeQueue(QUEUE_TYPE_MAIN)));
-  if (!commands || !rhi::QueryInterfacePtr<ID3D12CommandContext>(commands.Get())->InitializeImage(result.Get()))
-    return nullptr;
-  auto completion = ObjectPtr<ISubmissionToken>::Adopt(commands->Submit());
-  if (!completion || !completion->WaitHost())
-    return nullptr;
-  return result.Detach();
+  ObjectPtr<D3D12DescriptorPool::Lease> attachment;
+  if (single_layer) {
+    attachment = CreateAttachmentView(device, image.Get());
+    if (!attachment)
+      return nullptr;
+  }
+  auto result =
+      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
+  if (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+    // The default allocator zeroes committed resources. Only placed targets need a GPU operation.
+    if (result->allocation_->GetHeap())
+      result->initialization_ = ImageInitialization::PlacedTarget;
+    else if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+      result->initialization_ = ImageInitialization::DirectOnly;
+  }
+  return result;
 }
 
 IImage *CreateD3D12AllocatedImage(ID3D12Device *device, const ImageDesc &desc) {
   return D3D12AllocatedImageImpl::Create(device, desc);
 }
 
-void D3D12AllocatedImageImpl::InitializeImage(ImageDesc desc, ID3D12Queue *queue) {
-  desc_ = desc;
-  queue_ = queue;
-}
-
-bool D3D12AllocatedImageImpl::SupportsQueue(const ID3D12Queue *queue) const {
-  return !queue_ || queue_ == queue;
+bool D3D12AllocatedImageImpl::SupportsQueue(const ID3D12Queue *) const {
+  return true;
 }
 
 const ImageDesc &D3D12AllocatedImageImpl::GetDesc() const {
   return desc_;
 }
 
-void D3D12AllocatedImageImpl::InitializeD3D12Image(ImageDesc desc,
-                                                   const void *device,
-                                                   ID3D12Resource *image,
-                                                   ObjectPtr<D3D12DescriptorPool::Lease> attachment,
-                                                   D3D12_RESOURCE_STATES default_state,
-                                                   ID3D12Queue *queue) {
-  InitializeImage(desc, queue);
-  attachment_ = std::move(attachment);
-  device_ = device;
-  default_state_ = default_state;
-}
-
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
-  return attachment_->CPU();
+  return attachment_ ? attachment_->CPU() : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
 bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+}
+
+ImageInitialization D3D12AllocatedImageImpl::PendingInitialization() const {
+  return initialization_;
+}
+
+void D3D12AllocatedImageImpl::MarkInitialized() {
+  initialization_ = ImageInitialization::None;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
@@ -124,6 +129,6 @@ ID3D12Resource *D3D12AllocatedImageImpl::NativeImage() const {
 }
 
 D3D12_RESOURCE_STATES D3D12AllocatedImageImpl::DefaultState() const {
-  return default_state_;
+  return D3D12_RESOURCE_STATE_COMMON;
 }
 }  // namespace grassland::rhi::backend::d3d12

@@ -64,7 +64,7 @@ bool Scene::Initialize(IDevice *device, ImageFormat target_format) {
                                                   {2, BINDING_SAMPLER, 1, SHADER_VISIBILITY_FRAGMENT},
                                                   {3, BINDING_SAMPLER, 1, SHADER_VISIBILITY_FRAGMENT}});
   scene_program_ = device->CreateProgram(desc);
-  shadow_ = device->CreateImage({kShadowSize, kShadowSize, IMAGE_FORMAT_D32_SFLOAT});
+  shadow_ = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, kShadowSize, kShadowSize});
   uniforms_ = device->CreateBuffer({256});
   SamplerDesc sampler{SAMPLER_FILTER_NEAREST, SAMPLER_ADDRESS_CLAMP_TO_EDGE, SAMPLER_ADDRESS_CLAMP_TO_EDGE};
   hard_sampler_ = device->CreateSampler(sampler);
@@ -103,7 +103,7 @@ bool Scene::Draw(ICommandContext *commands, IImage *target, bool visibility_only
   if (extent.width < 2 || extent.height < 96)
     return false;
   if (!depth_ || depth_->GetDesc().width != extent.width || depth_->GetDesc().height != extent.height) {
-    depth_ = device_->CreateImage({extent.width, extent.height, IMAGE_FORMAT_D32_SFLOAT});
+    depth_ = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, extent.width, extent.height});
     if (!depth_)
       return false;
   }

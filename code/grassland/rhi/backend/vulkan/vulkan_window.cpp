@@ -296,8 +296,9 @@ PresentMode VulkanWindowImpl::GetPresentMode() const {
 }
 
 void VulkanWindowImpl::DestroySwapchain() {
-  for (auto image : images_)
-    device_->RenderTargets().Retire(image);
+  if (auto pool = device_->RenderTargets())
+    for (const auto &views : image_views_)
+      pool->Retire(views.Attachment());
   image_views_.clear();
   // Main queue idle covers submitted waits; acquisition itself is a presentation-engine operation.
   for (auto &sync : acquire_sync_) {
@@ -430,7 +431,7 @@ bool VulkanWindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
   for (auto &entry : rendered_)
     if (!Check(vkCreateSemaphore(device, &semaphore, nullptr, &entry), "Create present semaphore"))
       return false;
-  desc_ = {create.imageExtent.width, create.imageExtent.height, image_format};
+  desc_ = {IMAGE_TYPE_2D, image_format, create.imageExtent.width, create.imageExtent.height};
   mode_ = mode == VK_PRESENT_MODE_FIFO_KHR ? PRESENT_MODE_VSYNC : PRESENT_MODE_CONTINUOUS;
   return true;
 }

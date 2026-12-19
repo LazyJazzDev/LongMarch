@@ -66,7 +66,7 @@ bool Scene::Initialize(IDevice *device, ImageFormat target_format) {
   indices_ = device->CreateBuffer({sizeof(indices)});
   uniforms_ = device->CreateBuffer({9 * 256});
   constexpr uint32_t size = 2048;
-  texture_ = device->CreateImage({size, size, IMAGE_FORMAT_R8G8B8A8_UNORM, 0});
+  texture_ = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, size, size, 1, 0});
   if (!vertices_ || !indices_ || !uniforms_ || !texture_)
     return false;
   for (uint32_t col = 0; col < 3; ++col) {
@@ -116,7 +116,7 @@ bool Scene::Draw(ICommandContext *commands, IImage *target, float seconds) {
   if (extent.width < 3 || extent.height < 96)
     return false;
   if (!depth_ || depth_->GetDesc().width != extent.width || depth_->GetDesc().height != extent.height) {
-    depth_ = device_->CreateImage({extent.width, extent.height, IMAGE_FORMAT_D32_SFLOAT});
+    depth_ = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, extent.width, extent.height});
     if (!depth_)
       return false;
   }

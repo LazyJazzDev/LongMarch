@@ -13,14 +13,13 @@ class ID3D12BindingVersion : public IObject {
   virtual bool IsComplete() const = 0;
   virtual ObjectPtr<ID3D12BindingVersion> Clone() const = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) = 0;
-  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values) = 0;
+  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) = 0;
   virtual bool Write(size_t binding_index,
                      uint32_t first_element,
                      const std::vector<ITopLevelAccelerationStructure *> &values) = 0;
   static ID3D12BindingVersion *Create(ID3D12Device *device, const BindingLayoutDesc &layout);
 
-  virtual uint32_t ResourceCount() const = 0;
   virtual D3D12DescriptorPool::Lease *ResourceDescriptors() const = 0;
   virtual D3D12DescriptorPool::Lease *SamplerDescriptors() const = 0;
 };
@@ -49,32 +48,18 @@ class D3D12BindingVersionImpl final : public Object<ID3D12BindingVersion> {
  public:
   static D3D12BindingVersionImpl *Create(ID3D12Device *device, const BindingLayoutDesc &layout);
   ObjectPtr<ID3D12BindingVersion> Clone() const override;
-  uint32_t ResourceCount() const;
   D3D12DescriptorPool::Lease *ResourceDescriptors() const;
   D3D12DescriptorPool::Lease *SamplerDescriptors() const;
 
  private:
-  bool IsInitialized(size_t binding_index, uint32_t element) const;
-
   ID3D12Device *device_;
-  bool WriteDescriptors(size_t binding_index,
-                        uint32_t first_element,
-                        const std::vector<ITopLevelAccelerationStructure *> &values);
   D3D12BindingVersionImpl(ID3D12Device *device, const BindingLayoutDesc &layout);
-  bool WriteDescriptors(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values);
-  bool WriteDescriptors(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values);
-  bool WriteDescriptors(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values);
   std::vector<uint32_t> offsets_;
-  std::vector<std::vector<bool>> initialized_;
   ObjectPtr<D3D12DescriptorPool::Lease> resources_, samplers_;
 
  public:
   ~D3D12BindingVersionImpl() override = default;
 
- private:
-  void InitializeBindingVersion(const BindingLayoutDesc &layout);
-
- public:
   const BindingLayoutDesc &GetLayout() const override;
 
   const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const override;
@@ -84,7 +69,7 @@ class D3D12BindingVersionImpl final : public Object<ID3D12BindingVersion> {
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) override;
 
-  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values) override;
+  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) override;
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) override;
 
@@ -104,16 +89,6 @@ class D3D12BindingGroupImpl final : public Object<rhi::IBindingGroup, ID3D12Bind
   using Version = ID3D12BindingVersion;
   static IBindingGroup *Create(ID3D12Device *device, const BindingLayoutDesc &layout);
 
- private:
-  D3D12BindingGroupImpl(ID3D12Device *device, ObjectPtr<Version> version);
-
- public:
-  ~D3D12BindingGroupImpl() override = default;
-
- private:
-  void InitializeBindingGroup(ID3D12Device *device, ObjectPtr<ID3D12BindingVersion> version);
-
- public:
   const BindingLayoutDesc &GetLayout() const override;
 
   ID3D12Device *Owner() const override;
@@ -121,13 +96,10 @@ class D3D12BindingGroupImpl final : public Object<rhi::IBindingGroup, ID3D12Bind
   // Borrowed until the next mutation; the context retains it before recording use.
   ID3D12BindingVersion *CurrentVersion() const override;
 
- private:
-  const BindingDesc *FindBinding(uint32_t binding, uint32_t first_element, size_t count, size_t &binding_index) const;
-
- public:
   bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) override;
+  bool BindResource(uint32_t binding, const std::vector<IImageView *> &images, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) override;
 
@@ -136,6 +108,8 @@ class D3D12BindingGroupImpl final : public Object<rhi::IBindingGroup, ID3D12Bind
                     uint32_t first_element = 0) override;
 
  private:
+  D3D12BindingGroupImpl(ID3D12Device *device, ObjectPtr<Version> version);
+
   ID3D12Device *device_;
   BindingLayoutDesc layout_;
   ObjectPtr<ID3D12BindingVersion> version_;

@@ -65,8 +65,8 @@ TEST(RhiMetalHDR, DrawableBridgeWaitsForAssistQueueRendering) {
     layer.framebufferOnly = NO;
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     ASSERT_NE(drawable, nil);
-    ObjPtr<IImage> source = device->CreateImage(
-        {uint32_t(drawable.texture.width), uint32_t(drawable.texture.height), IMAGE_FORMAT_B8G8R8A8_UNORM});
+    ObjPtr<IImage> source = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_B8G8R8A8_UNORM,
+                                                 uint32_t(drawable.texture.width), uint32_t(drawable.texture.height)});
     ASSERT_TRUE(source);
     ObjPtr<ICommandContext> commands = device->GetQueue(QUEUE_TYPE_ASSIST)->CreateCommandContext();
     ASSERT_TRUE(commands && commands->CmdClearImage(source.Get(), {1, 0, 0, 1}));

@@ -7,50 +7,30 @@ typedef struct VmaAllocation_T *VmaAllocation;
 namespace grassland::rhi::backend::vulkan {
 IImage *CreateVulkanAllocatedImage(IVulkanDevice *device, const ImageDesc &desc);
 
-}  // namespace grassland::rhi::backend::vulkan
-
-namespace grassland::rhi::backend::vulkan {
 class VulkanAllocatedImageImpl final : public Object<rhi::IImage, IVulkanImage> {
  public:
   static IImage *Create(IVulkanDevice *device, const ImageDesc &desc);
   ~VulkanAllocatedImageImpl() override;
   bool IsValid() const override;
+  bool SupportsQueue(const IVulkanQueue *queue) const override;
+  const ImageDesc &GetDesc() const override;
+  VkImageAspectFlags Aspect() const override;
+  VkImageLayout DefaultLayout() const override;
+  const void *DeviceIdentity() const override;
   bool SupportsStorage() const override;
   VkImage NativeImage() const override;
-  VkImageView AttachmentView() const override;
-  VkImageView BindingView(uint32_t base_mip = 0, uint32_t mip_count = 0) override;
+  bool SupportsView(const ImageViewDesc &desc) const override;
+  VkImageView AttachmentView(uint32_t mip) override;
+  VkImageView BindingView(uint32_t base_mip, uint32_t mip_count) override;
 
  private:
   VulkanAllocatedImageImpl(IVulkanDevice *device, ImageDesc desc);
   IVulkanDevice *device_;
+  ImageDesc desc_{};
   VkImage image_{};
   VulkanImageViews views_;
-  bool storage_{};
+  VkImageUsageFlags usage_{};
+  bool cube_compatible_{};
   VmaAllocation allocation_{};
-
-  void InitializeImage(ImageDesc desc, IVulkanQueue *queue = nullptr);
-
- public:
-  bool SupportsQueue(const IVulkanQueue *queue) const override;
-
-  const ImageDesc &GetDesc() const override;
-
- private:
-  ImageDesc desc_{};
-  IVulkanQueue *queue_{};
-
-  void InitializeVulkanImage(ImageDesc desc,
-                             const void *device,
-                             VkImageLayout default_layout,
-                             IVulkanQueue *queue = nullptr);
-
- public:
-  VkImageAspectFlags Aspect() const override;
-  VkImageLayout DefaultLayout() const override;
-
-  const void *DeviceIdentity() const override;
-
- private:
-  VkImageLayout default_layout_{};
 };
 }  // namespace grassland::rhi::backend::vulkan

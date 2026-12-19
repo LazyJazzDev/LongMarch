@@ -3,6 +3,8 @@
 #include <Metal/Metal.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
+#include "grassland/rhi/backend/backend_shader_cache.h"
+
 namespace grassland::rhi::backend::metal {
 MTL::PrimitiveType NativePrimitiveTopology(PrimitiveTopology topology) {
   const MTL::PrimitiveType types[] = {MTL::PrimitiveTypeTriangle, MTL::PrimitiveTypeTriangleStrip,
@@ -38,6 +40,12 @@ bool SupportsImageStorage(ImageFormat format) {
   return IsColorFormat(format) && NativeImageFormat(format) != MTL::PixelFormatInvalid &&
          format != IMAGE_FORMAT_B8G8R8A8_UNORM && format != IMAGE_FORMAT_R10G10B10A2_UNORM &&
          format != IMAGE_FORMAT_B10G10R10A2_UNORM;
+}
+
+bool SupportsWritableTextures(MTL::Device *device) {
+  // The iOS shader target uses discrete texture slots. The macOS target
+  // encodes storage images in argument buffers, which requires Tier 2.
+  return GetShaderCacheSettings().ios || device->argumentBuffersSupport() == MTL::ArgumentBuffersTier2;
 }
 
 MTL::PixelFormat NativeImageFormat(ImageFormat format) {

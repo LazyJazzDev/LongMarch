@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -68,7 +70,11 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                      uint64_t destination_offset,
                      uint64_t size) override;
   bool CmdBindGroup(uint32_t index, IBindingGroup *group) override;
-  bool CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level = 0) override;
+  bool CmdUploadImage(IImage *image,
+                      const void *data,
+                      uint64_t row_pitch,
+                      uint32_t mip_level = 0,
+                      uint32_t slice = 0) override;
   bool CmdGenerateMipmaps(IImage *image, uint32_t base_mip = 0, uint32_t mip_count = 0) override;
   bool CmdBindComputeProgram(IComputeProgram *program) override;
   bool CmdDispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1) override;
@@ -88,7 +94,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
+  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -108,6 +114,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                   uint64_t size);
   VulkanCommandContextImpl(IVulkanQueue *queue);
   bool ValidateGroups();
+  bool BindGroups();
   bool BindGroupVersion(uint32_t index, IVulkanBindingVersion *version);
   std::vector<IVulkanBindingVersion *> groups_;
   IProgram *program_{};
@@ -118,7 +125,8 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   IVulkanRayTracingProgram *ray_program_{};
   const PipelineLayoutDesc *binding_layout_{};
   bool graphics_scope_seen_{};
-  IVulkanImage *render_target_{};
+  bool rendering_active_{};
+  IVulkanImage *previous_sampleable_depth_{};
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
@@ -135,15 +143,25 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        VkPipelineStageFlags stages,
                        VkAccessFlags access,
                        uint32_t first_mip = 0,
-                       uint32_t mip_count = 0);
+                       uint32_t mip_count = 0,
+                       uint32_t upload_slice = UINT32_MAX);
 
   struct ImageState {
     VkImageLayout layout;
     VkPipelineStageFlags stages;
     VkAccessFlags access;
+    // Keep the last slice across intervening shader reads. On graphics queues
+    // a valid slice also means this mip is already in pending_transfers_.
+    uint32_t last_transfer_slice{UINT32_MAX};
+    uint32_t shader_write_scope{};
   };
 
+  uint32_t shader_scope_{};
   std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;
+  // Only for implicit layer attachments. resources_ keeps the referenced views alive.
+  std::map<std::tuple<IVulkanImage *, uint32_t, uint32_t>, VkImageView> layer_attachments_;
+  // Late bindings inside a render pass require sampled textures to be in GENERAL.
+  std::vector<std::pair<IVulkanImage *, uint32_t>> pending_transfers_;
   std::vector<IVulkanWindow *> presents_;
   IVulkanDevice *device_;
   VkCommandPool pool_{};
@@ -160,8 +178,6 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) override;
 
  private:
-  bool PrepareRendering(const RenderingInfo &info);
-
   bool RenderingMatches(const IProgram *program) const;
 
   void InitializeCommandContext(IVulkanQueue *queue);
