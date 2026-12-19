@@ -1,62 +1,13 @@
 #include "grassland/rhi/backend/vulkan/vulkan_render_target_pool.h"
 
-#include <algorithm>
-
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
-
 namespace grassland::rhi::backend::vulkan {
-class VulkanRenderTargetPool::LeaseImpl final : public Object<VulkanRenderTargetPool::ILease> {
- public:
-  LeaseImpl(VulkanRenderTargetPool *pool, Entry *entry, const std::vector<IVulkanImage *> &images);
-  ~LeaseImpl() override;
-  const std::vector<VkImageView> &VulkanImageViews() const;
-  VkFramebuffer Framebuffer() const;
-
- private:
-  VulkanRenderTargetPool *pool_;
-  Entry *entry_;
-  std::vector<ObjectPtr<IVulkanImage>> images_;
-};
-
-VulkanRenderTargetPool::LeaseImpl::LeaseImpl(VulkanRenderTargetPool *pool,
-                                             Entry *entry,
-                                             const std::vector<IVulkanImage *> &images)
-    : pool_(pool),
-      entry_(entry) {
-  images_.reserve(images.size());
-  for (auto image : images)
-    images_.push_back(ObjectPtr<IVulkanImage>::Retain(image));
-}
-
-VulkanRenderTargetPool::LeaseImpl::~LeaseImpl() {
-  pool_->ReleaseEntry(entry_);
-}
-
-const std::vector<VkImageView> &VulkanRenderTargetPool::LeaseImpl::VulkanImageViews() const {
-  return entry_->views;
-}
-
-VkFramebuffer VulkanRenderTargetPool::LeaseImpl::Framebuffer() const {
-  return entry_->framebuffer;
-}
-
-VulkanRenderTargetPool::VulkanRenderTargetPool(VkDevice device, bool dynamic_rendering)
-    : device_(device),
-      dynamic_rendering_(dynamic_rendering) {
-}
-
-void VulkanRenderTargetPool::DestroyEntry(Entry &entry) {
-  if (entry.framebuffer)
-    vkDestroyFramebuffer(device_, entry.framebuffer, nullptr);
-  entry.framebuffer = {};
-  entry.views.clear();
-  entry.images.clear();
+VulkanRenderTargetPool::VulkanRenderTargetPool(VkDevice device) : device_(device) {
 }
 
 VulkanRenderTargetPool::~VulkanRenderTargetPool() {
-  for (auto &entry : entries_)
-    DestroyEntry(*entry);
-  for (auto &pass : passes_)
+  for (const auto &[views, entry] : framebuffers_)
+    vkDestroyFramebuffer(device_, entry.framebuffer, nullptr);
+  for (const auto &pass : passes_)
     vkDestroyRenderPass(device_, pass.second, nullptr);
 }
 
@@ -123,64 +74,60 @@ VkRenderPass VulkanRenderTargetPool::RenderPass(const std::vector<ImageFormat> &
   return it->second;
 }
 
-ObjectPtr<VulkanRenderTargetPool::Lease> VulkanRenderTargetPool::Acquire(const std::vector<IVulkanImage *> &images,
-                                                                         VkRenderPass pass,
-                                                                         VkExtent2D extent) {
+VkFramebuffer VulkanRenderTargetPool::Framebuffer(VkRenderPass pass,
+                                                  VkExtent2D extent,
+                                                  const Views &views,
+                                                  uint32_t count) {
   std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<VkImage> handles;
-  for (auto image : images)
-    handles.push_back(image->NativeImage());
-  Entry *entry = nullptr;
-  for (auto &candidate : entries_)
-    if (candidate->images == handles) {
-      entry = candidate.get();
-      break;
-    }
-  if (!entry) {
-    entries_.reserve(entries_.size() + 1);
-    auto fresh = std::make_unique<Entry>();
-    fresh->images = handles;
-    for (auto image : images)
-      fresh->views.push_back(image->AttachmentView());
-    if (!dynamic_rendering_) {
-      VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-      create.renderPass = pass;
-      create.attachmentCount = uint32_t(fresh->views.size());
-      create.pAttachments = fresh->views.data();
-      create.width = extent.width;
-      create.height = extent.height;
-      create.layers = 1;
-      if (!Check(vkCreateFramebuffer(device_, &create, nullptr, &fresh->framebuffer), "Create framebuffer")) {
-        DestroyEntry(*fresh);
-        return {};
-      }
-    }
-    entry = fresh.get();
-    entries_.push_back(std::move(fresh));
+  // Validated views are distinct, determine the extent, and allow compatible load/store variants.
+  auto [it, inserted] = framebuffers_.try_emplace(views);
+  auto &entry = it->second;
+  if (!inserted)
+    return entry.framebuffer;
+  VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+  create.renderPass = pass;
+  create.attachmentCount = count;
+  create.pAttachments = views.data();
+  create.width = extent.width;
+  create.height = extent.height;
+  create.layers = 1;
+  if (!Check(vkCreateFramebuffer(device_, &create, nullptr, &entry.framebuffer), "Create framebuffer")) {
+    framebuffers_.erase(it);
+    return VK_NULL_HANDLE;
   }
-  auto lease = ObjectPtr<Lease>::Adopt(new LeaseImpl(this, entry, images));
-  ++entry->leases;
-  return lease;
+  for (size_t i = 0; i < count; ++i) {
+    auto &links = by_view_[views[i]];
+    entry.slots[i] = links.size();
+    links.push_back({it, i});
+  }
+  return entry.framebuffer;
 }
 
-void VulkanRenderTargetPool::ReleaseEntry(Entry *entry) {
+void VulkanRenderTargetPool::Retire(VkImageView view) {
   std::lock_guard<std::mutex> lock(mutex_);
-  --entry->leases;
-  if (!entry->leases && entry->images.empty())
-    entries_.erase(std::find_if(entries_.begin(), entries_.end(), [entry](const auto &p) { return p.get() == entry; }));
-}
-
-void VulkanRenderTargetPool::Retire(VkImage image) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  for (auto it = entries_.begin(); it != entries_.end();) {
-    if (std::find((*it)->images.begin(), (*it)->images.end(), image) != (*it)->images.end()) {
-      DestroyEntry(**it);
-      if (!(*it)->leases)
-        it = entries_.erase(it);
-      else
-        ++it;
-    } else
-      ++it;
+  auto retired = by_view_.extract(view);
+  if (retired.empty())
+    return;
+  for (const auto &link : retired.mapped()) {
+    auto &[views, entry] = *link.framebuffer;
+    for (size_t i = 0; i < views.size() && views[i]; ++i) {
+      if (i == link.attachment)
+        continue;
+      // Fill the hole with the last link so even a shared depth view needs no scan.
+      auto it = by_view_.find(views[i]);
+      auto &links = it->second;
+      const auto slot = entry.slots[i];
+      if (slot != links.size() - 1) {
+        auto &moved = links[slot];
+        moved = links.back();
+        moved.framebuffer->second.slots[moved.attachment] = slot;
+      }
+      links.pop_back();
+      if (links.empty())
+        by_view_.erase(it);
+    }
+    vkDestroyFramebuffer(device_, entry.framebuffer, nullptr);
+    framebuffers_.erase(link.framebuffer);
   }
 }
 }  // namespace grassland::rhi::backend::vulkan

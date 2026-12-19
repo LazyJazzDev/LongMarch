@@ -685,6 +685,46 @@ INSTANTIATE_TEST_SUITE_P(Backends, RhiMip, testing::ValuesIn(MipBackends()));
 #if defined(LONGMARCH_VULKAN_ENABLED)
 
 namespace grassland::rhi {
+TEST(RhiVulkanImageView, RetiresOnlyDependentFramebuffers) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get());
+  ASSERT_TRUE(native);
+  EXPECT_EQ(native->RenderTargets() == nullptr, native->Procedures().CmdBeginRendering != nullptr);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  const ImageDesc color{4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM};
+  ObjPtr<IImage> left = device->CreateImage(color);
+  ObjPtr<IImage> middle = device->CreateImage(color);
+  ObjPtr<IImage> right = device->CreateImage(color);
+  ObjPtr<IImage> unused = device->CreateImage(color);
+  ObjPtr<IImage> depth = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
+  ASSERT_TRUE(queue && left && middle && right && unused && depth);
+
+  auto record = [&](IImage *first, IImage *second, AttachmentLoadOp load = ATTACHMENT_LOAD_OP_LOAD) {
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    RenderingInfo info{{{first, load}, {second}}, {depth.Get()}};
+    if (!commands || !commands->CmdBeginRendering(info) || !commands->CmdEndRendering())
+      return ObjPtr<ICommandContext>{};
+    return commands;
+  };
+  // Reversing the attachments changes the framebuffer. Only changing a load op reuses it.
+  ASSERT_TRUE(record(left.Get(), middle.Get()));
+  ASSERT_TRUE(record(middle.Get(), left.Get()));
+  ASSERT_TRUE(record(middle.Get(), right.Get()));
+  auto held = record(left.Get(), middle.Get(), ATTACHMENT_LOAD_OP_CLEAR);
+  ASSERT_TRUE(held);
+  left.Release();
+  unused.Release();
+  // Dropping the recording retires both framebuffers using left. The third remains reusable.
+  held.Release();
+  ASSERT_TRUE(record(middle.Get(), right.Get()));
+  depth.Release();
+  middle.Release();
+  right.Release();
+}
+
 TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
   ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
   ASSERT_TRUE(core);

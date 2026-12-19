@@ -60,8 +60,10 @@ def check_path(executable, mode, directory):
     env["VK_INSTANCE_LAYERS"] = os.pathsep.join(layers)
     env["VK_LAYER_SETTINGS_PATH"] = str(directory)
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
+    retirement = "RhiVulkanImageView.RetiresOnlyDependentFramebuffers"
     result = subprocess.run(
-        [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"],
+        [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
+         f":{retirement}"],
         env=env, capture_output=True, timeout=120,
     )
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
@@ -79,6 +81,12 @@ def check_path(executable, mode, directory):
     for command in ("vkCreateRenderPass(", "vkCreateFramebuffer("):
         if bool(output.count(command)) != (mode == "fallback"):
             raise RuntimeError(f"{executable.name}/{mode}: unexpected {command} usage\n{output}")
+    if mode == "fallback":
+        trace = output.split(f"[ RUN      ] {retirement}", 1)[-1].split(f"[       OK ] {retirement}", 1)[0]
+        # One attachment view per image. Release unused, left, depth, middle and right in order.
+        destroyed = [batch.count("vkDestroyFramebuffer(") for batch in trace.split("vkDestroyImageView(")]
+        if trace.count("vkCreateFramebuffer(") != 3 or destroyed != [0, 2, 1, 0, 0, 0]:
+            raise RuntimeError(f"Unexpected framebuffer reuse or retirement order: {destroyed}\n{trace}")
     for command in ("vkCreateSwapchainKHR(", "vkAcquireNextImageKHR(", "vkQueuePresentKHR(",
                     "vkCreateWin32SurfaceKHR(", "vkCreateXlibSurfaceKHR(", "vkCreateXcbSurfaceKHR(",
                     "vkCreateWaylandSurfaceKHR(", "vkCreateMetalSurfaceEXT("):

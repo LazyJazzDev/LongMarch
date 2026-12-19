@@ -161,7 +161,10 @@ python test/rhi/test_vulkan_rendering_paths.py path/to/test_rhi
 
 The Python check uses the Vulkan SDK API-dump, validation and Profiles layers to
 verify core dynamic rendering, KHR dynamic rendering and render-pass fallback.
-It runs the existing offscreen winding/culling regression and rejects any WSI calls.
+It checks offscreen winding and culling and rejects any WSI calls. Dynamic rendering
+must bypass the framebuffer pool. On the fallback path, the trace verifies reuse for
+compatible load operations, distinct framebuffers for reordered attachments, and
+destruction of dependent framebuffers before the corresponding image views.
 
 The RHI nbody module downloads GPU velocities asynchronously and plots a 100-bin speed
 histogram using the same binning and peak normalization as `nbody_cs`. Only one
