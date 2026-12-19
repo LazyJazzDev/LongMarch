@@ -119,6 +119,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   const PipelineLayoutDesc *binding_layout_{};
   bool graphics_scope_seen_{};
   IVulkanImage *render_target_{};
+  IVulkanImage *previous_sampleable_depth_{};
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();

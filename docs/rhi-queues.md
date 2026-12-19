@@ -10,6 +10,15 @@ available, Main and Assist share the native queue and its submission mutex but
 keep separate timelines. D3D12 uses two DIRECT queues; Metal uses two command
 queues. Logical queue identity does not guarantee independent GPU execution.
 
+## Depth readback on Vulkan
+
+Use Main or Assist for `CmdDownloadImage` on D16 or D32 images. Compute can
+perform this copy only when it shares the graphics queue family. A dedicated
+Compute queue rejects the copy and invalidates the recording. Sampling D32 in
+a compute shader works on both families. For example, an Assist submission can
+write depth, then Compute can wait for its event, sample depth and download a
+color result. D24S8 readback remains unsupported on all queues.
+
 ## Events and dependencies
 
 `ITimeline` exposes completion queries and CPU waits. `Event { timeline, value }`
