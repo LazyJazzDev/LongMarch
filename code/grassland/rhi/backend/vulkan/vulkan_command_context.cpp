@@ -521,12 +521,23 @@ bool VulkanCommandContextImpl::CmdBindComputeProgram(IComputeProgram *program) {
   return true;
 }
 
-bool VulkanCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
-#if !defined(NDEBUG)
+bool VulkanCommandContextImpl::PrepareDispatch() {
   if (sealed_ || render_target_ || !compute_active_ || ray_program_) {
     recording_failed_ = true;
     return false;
   }
+  if (recording_failed_)
+    return false;
+  if (!ValidateGroups())
+    return false;
+  for (uint32_t i = 0; i < groups_.size(); ++i)
+    if (groups_[i] && !BindGroupVersion(i, groups_[i]))
+      return false;
+  return true;
+}
+
+bool VulkanCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
+#if !defined(NDEBUG)
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(device_->NativePhysicalDevice(), &properties);
   const auto limits = properties.limits.maxComputeWorkGroupCount;
@@ -535,13 +546,8 @@ bool VulkanCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
     return false;
   }
 #endif
-  if (recording_failed_)
+  if (!PrepareDispatch())
     return false;
-  if (!ValidateGroups())
-    return false;
-  for (uint32_t i = 0; i < groups_.size(); ++i)
-    if (groups_[i] && !BindGroupVersion(i, groups_[i]))
-      return false;
   vkCmdDispatch(command_, x, y, z);
   return true;
 }
@@ -616,8 +622,9 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   }
   VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-  barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+  barrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                          VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                          VK_ACCESS_SHADER_WRITE_BIT;
   vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &barrier,
                        0, nullptr, 0, nullptr);
   constexpr VkAttachmentLoadOp loads[] = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR,
@@ -764,17 +771,14 @@ bool VulkanCommandContextImpl::CmdSetScissor(const Scissor &scissor) {
   return true;
 }
 
-bool VulkanCommandContextImpl::CmdDraw(uint32_t vertex_count,
-                                       uint32_t instance_count,
-                                       uint32_t first_vertex,
-                                       uint32_t first_instance) {
+bool VulkanCommandContextImpl::PrepareDraw(bool indexed) {
   if (!RequireGraphicsQueue())
     return false;
-#if !defined(NDEBUG)
-  if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_) {
+  if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_ || (indexed && !index_bound_)) {
     recording_failed_ = true;
     return false;
   }
+#if !defined(NDEBUG)
   if (std::find(vertex_buffers_.begin(), vertex_buffers_.end(), nullptr) != vertex_buffers_.end() ||
       !RenderingMatches(program_)) {
     recording_failed_ = true;
@@ -784,6 +788,60 @@ bool VulkanCommandContextImpl::CmdDraw(uint32_t vertex_count,
   if (recording_failed_)
     return false;
   if (!ValidateGroups())
+    return false;
+  return true;
+}
+
+VkBuffer VulkanCommandContextImpl::PrepareIndirect(IBuffer *arguments, uint64_t offset, uint64_t stride) {
+  auto native = rhi::QueryInterfacePtr<IVulkanBuffer>(arguments).Get();
+  if (sealed_ || !native || native->Owner() != device_ ||
+      !ValidIndirectRange(arguments->GetDesc().size, offset, stride) || !RetainResource(native)) {
+    recording_failed_ = true;
+    return VK_NULL_HANDLE;
+  }
+  if (!TransitionBuffer(native, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT))
+    return VK_NULL_HANDLE;
+  return native->NativeBuffer();
+}
+
+bool VulkanCommandContextImpl::CmdDrawIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!PrepareDraw(false))
+    return false;
+  auto buffer = PrepareIndirect(arguments, offset, sizeof(DrawIndirectArgs));
+  if (!buffer)
+    return false;
+  static_assert(sizeof(DrawIndirectArgs) == sizeof(VkDrawIndirectCommand));
+  vkCmdDrawIndirect(command_, buffer, offset, 1, sizeof(DrawIndirectArgs));
+  return true;
+}
+
+bool VulkanCommandContextImpl::CmdDrawIndexedIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!PrepareDraw(true))
+    return false;
+  auto buffer = PrepareIndirect(arguments, offset, sizeof(DrawIndexedIndirectArgs));
+  if (!buffer)
+    return false;
+  static_assert(sizeof(DrawIndexedIndirectArgs) == sizeof(VkDrawIndexedIndirectCommand));
+  vkCmdDrawIndexedIndirect(command_, buffer, offset, 1, sizeof(DrawIndexedIndirectArgs));
+  return true;
+}
+
+bool VulkanCommandContextImpl::CmdDispatchIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!PrepareDispatch())
+    return false;
+  auto buffer = PrepareIndirect(arguments, offset, sizeof(DispatchIndirectArgs));
+  if (!buffer)
+    return false;
+  static_assert(sizeof(DispatchIndirectArgs) == sizeof(VkDispatchIndirectCommand));
+  vkCmdDispatchIndirect(command_, buffer, offset);
+  return true;
+}
+
+bool VulkanCommandContextImpl::CmdDraw(uint32_t vertex_count,
+                                       uint32_t instance_count,
+                                       uint32_t first_vertex,
+                                       uint32_t first_instance) {
+  if (!PrepareDraw(false))
     return false;
   vkCmdDraw(command_, vertex_count, instance_count, first_vertex, first_instance);
   return true;
@@ -794,22 +852,7 @@ bool VulkanCommandContextImpl::CmdDrawIndexed(uint32_t index_count,
                                               uint32_t first_index,
                                               int32_t vertex_offset,
                                               uint32_t first_instance) {
-  if (!RequireGraphicsQueue())
-    return false;
-#if !defined(NDEBUG)
-  if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_ || !index_bound_) {
-    recording_failed_ = true;
-    return false;
-  }
-  if (std::find(vertex_buffers_.begin(), vertex_buffers_.end(), nullptr) != vertex_buffers_.end() ||
-      !RenderingMatches(program_)) {
-    recording_failed_ = true;
-    return false;
-  }
-#endif
-  if (recording_failed_)
-    return false;
-  if (!ValidateGroups())
+  if (!PrepareDraw(true))
     return false;
   vkCmdDrawIndexed(command_, index_count, instance_count, first_index, vertex_offset, first_instance);
   return true;
@@ -870,8 +913,8 @@ bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
     buffer_states_.emplace(buffer, BufferState{stages, access});
     return true;
   }
-  constexpr VkAccessFlags reads =
-      VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+  constexpr VkAccessFlags reads = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
   if (known != buffer_states_.end() && (known->second.access & ~reads) == 0 && (access & ~reads) == 0) {
     if ((access & ~known->second.access) == 0 && (stages & ~known->second.stages) == 0)
       return true;

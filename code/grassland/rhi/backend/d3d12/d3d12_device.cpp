@@ -79,6 +79,10 @@ void D3D12DeviceImpl::WaitForProgress(const std::vector<Event> &next) {
   WaitForMultipleObjects(count, handles.data(), FALSE, INFINITE);
 }
 
+ID3D12CommandSignature *D3D12DeviceImpl::IndirectSignature(D3D12_INDIRECT_ARGUMENT_TYPE type) const {
+  return size_t(type) < signatures_.size() ? signatures_[type].Get() : nullptr;
+}
+
 bool D3D12DeviceImpl::AcquireCommandResources(ComPtr<ID3D12CommandAllocator> &allocator,
                                               ComPtr<ID3D12GraphicsCommandList> &list,
                                               D3D12_COMMAND_LIST_TYPE type) {
@@ -142,6 +146,21 @@ rhi::IDevice *D3D12DeviceImpl::Create(PhysicalDevice info, ICore *core, ComPtr<:
   memory.pDevice = object->device_.Get();
   memory.pAdapter = adapter.Get();
   if (!Check(D3D12MA::CreateAllocator(&memory, &object->allocator_), "Create D3D12MA allocator"))
+    return nullptr;
+  // Single-operation signatures do not change root parameters and work with every program.
+  static_assert(sizeof(DrawIndirectArgs) == sizeof(D3D12_DRAW_ARGUMENTS));
+  static_assert(sizeof(DrawIndexedIndirectArgs) == sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
+  static_assert(sizeof(DispatchIndirectArgs) == sizeof(D3D12_DISPATCH_ARGUMENTS));
+  auto create_signature = [&](D3D12_INDIRECT_ARGUMENT_TYPE type, UINT stride) {
+    D3D12_INDIRECT_ARGUMENT_DESC argument{};
+    argument.Type = type;
+    D3D12_COMMAND_SIGNATURE_DESC desc{stride, 1, &argument, 0};
+    return Check(object->device_->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&object->signatures_[type])),
+                 "Create indirect command signature");
+  };
+  if (!create_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(DrawIndirectArgs)) ||
+      !create_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, sizeof(DrawIndexedIndirectArgs)) ||
+      !create_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(DispatchIndirectArgs)))
     return nullptr;
   ComPtr<IDXGIFactory5> factory5;
   BOOL tearing = FALSE;

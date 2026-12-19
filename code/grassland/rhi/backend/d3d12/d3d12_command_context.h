@@ -92,6 +92,9 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
+  bool CmdDrawIndirect(IBuffer *arguments, uint64_t offset = 0) override;
+  bool CmdDrawIndexedIndirect(IBuffer *arguments, uint64_t offset = 0) override;
+  bool CmdDispatchIndirect(IBuffer *arguments, uint64_t offset = 0) override;
   bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
@@ -99,6 +102,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) override;
 
  private:
+  bool PrepareDraw(bool indexed);
+  bool ExecuteIndirect(IBuffer *arguments, uint64_t offset, D3D12_INDIRECT_ARGUMENT_TYPE type, uint64_t stride);
   bool RequireGraphicsQueue();
   bool compute_queue_{};
   const void *DeviceIdentity() const;

@@ -21,6 +21,7 @@ demo_rhi_hello --backend vulkan --module cube --device 1
 | pcf | 同一场景左半屏硬阴影、右半屏 PCF；深度纹理和比较采样 |
 | blend | Alpha 混合 |
 | nbody | Compute、粒子绘制、异步速度读回和交互 |
+| [indirect](modules/indirect/README.md) | 间接派发生成两条绘制记录，比较普通和索引间接绘制 |
 | raytracing | BLAS/TLAS、压缩、更新及光追管线 |
 | ray_query | Compute shader 中的 inline ray query |
 | hdr | HDR 颜色空间、参考白及呈现模式切换 |
