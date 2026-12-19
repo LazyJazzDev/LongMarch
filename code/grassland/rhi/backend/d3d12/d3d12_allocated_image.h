@@ -36,6 +36,7 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
 
  private:
   ImageDesc desc_{};
+  uint32_t pending_initialization_{};
   ID3D12Queue *queue_{};
 
   void InitializeD3D12Image(ImageDesc desc,
@@ -49,6 +50,8 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
 
   bool SupportsStorage() const override;
+  uint32_t PendingInitializationMask() const override;
+  void MarkInitialized(uint32_t subresources) override;
 
   const void *DeviceIdentity() const override;
 

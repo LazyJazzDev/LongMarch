@@ -14,6 +14,9 @@ class ID3D12Image : public IObject {
  public:
   virtual bool SupportsQueue(const ID3D12Queue *queue) const = 0;
   virtual bool SupportsStorage() const = 0;
+  // One bit per D3D12 subresource (mip + plane * mip count), cleared only after submission.
+  virtual uint32_t PendingInitializationMask() const = 0;
+  virtual void MarkInitialized(uint32_t subresources) = 0;
   virtual const void *DeviceIdentity() const = 0;
   static ObjectPtr<D3D12DescriptorPool::Lease> CreateAttachmentView(ID3D12Device *device, ID3D12Resource *image);
   virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const = 0;

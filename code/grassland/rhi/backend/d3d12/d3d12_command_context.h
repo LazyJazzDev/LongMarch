@@ -22,8 +22,6 @@ class ID3D12CommandContext : public IObject {
   } SubmitResult;
 
  public:
-  // Initialize compression metadata before exposing a newly allocated image.
-  virtual bool InitializeImage(IImage *image) = 0;
   virtual void BindDownloads(rhi::ISubmissionToken *submission) = 0;
   virtual void ReleaseDownloads() = 0;
   virtual bool Seal() = 0;
@@ -45,7 +43,6 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::d3d12::ID3D12CommandContext,
 namespace grassland::rhi::backend::d3d12 {
 class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12CommandContext> {
  public:
-  bool InitializeImage(IImage *image) override;
   bool CmdBindRayTracingProgram(IRayTracingProgram *program) override;
   bool CmdDispatchRays(uint32_t width,
                        uint32_t height,
@@ -138,15 +135,20 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
+  bool PrepareImageInitialization();
   bool TransitionResource(ID3D12Resource *resource,
                           D3D12_RESOURCE_STATES state,
                           D3D12_RESOURCE_STATES default_state,
                           uint32_t first_mip = 0,
-                          uint32_t mip_count = 0);
+                          uint32_t mip_count = 0,
+                          ID3D12Image *image = nullptr,
+                          uint32_t initialized_planes = 0);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
     D3D12_RESOURCE_STATES default_state;
+    uint32_t used_subresources{};
+    uint32_t initialized_subresources{};
   };
 
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
@@ -154,6 +156,15 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   ID3D12Device *device_;
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
+
+  struct PendingImage {
+    ID3D12Image *image;
+    const ResourceState *state;
+  };
+
+  std::vector<PendingImage> pending_images_;
+  ComPtr<ID3D12CommandAllocator> init_allocator_;
+  ComPtr<ID3D12GraphicsCommandList> init_list_;
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
   bool reusable_{};

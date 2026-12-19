@@ -1,6 +1,5 @@
 #include "grassland/rhi/backend/d3d12/d3d12_allocated_image.h"
 
-#include "grassland/rhi/backend/d3d12/d3d12_command_context.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
 #define D3D12MA_D3D12_HEADERS_ALREADY_INCLUDED
 #include <D3D12MemAlloc.h>
@@ -65,17 +64,17 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   auto attachment = CreateAttachmentView(device, image.Get());
   if (!attachment)
     return nullptr;
-  auto result = ObjectPtr<D3D12AllocatedImageImpl>::Adopt(
-      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment)));
-  // Placed render/depth textures require Clear/Copy/Discard initialization even
-  // when their first user is a UAV. Initialize every mip once on a direct queue.
-  auto commands = ObjectPtr<ICommandContext>::Adopt(CreateD3D12CommandContext(device->GetNativeQueue(QUEUE_TYPE_MAIN)));
-  if (!commands || !rhi::QueryInterfacePtr<ID3D12CommandContext>(commands.Get())->InitializeImage(result.Get()))
-    return nullptr;
-  auto completion = ObjectPtr<ISubmissionToken>::Adopt(commands->Submit());
-  if (!completion || !completion->WaitHost())
-    return nullptr;
-  return result.Detach();
+  auto result =
+      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
+  // D3D12MA returns no explicit heap for a committed resource. Only placed RT/DS
+  // textures need metadata initialization under the legacy barrier model.
+  if (result->allocation_->GetHeap() &&
+      (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) {
+    static_assert(2 * D3D12_REQ_MIP_LEVELS < 32);
+    const uint32_t count = desc.mip_levels * (HasStencil(desc.format) ? 2u : 1u);
+    result->pending_initialization_ = (1u << count) - 1;
+  }
+  return result;
 }
 
 IImage *CreateD3D12AllocatedImage(ID3D12Device *device, const ImageDesc &desc) {
@@ -113,6 +112,14 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
 
 bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+}
+
+uint32_t D3D12AllocatedImageImpl::PendingInitializationMask() const {
+  return pending_initialization_;
+}
+
+void D3D12AllocatedImageImpl::MarkInitialized(uint32_t subresources) {
+  pending_initialization_ &= ~subresources;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
