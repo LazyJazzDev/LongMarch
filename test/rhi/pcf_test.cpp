@@ -157,6 +157,125 @@ TEST_P(RhiPCF, ComparisonOperatorsUseReferenceAgainstDepth) {
   }
 }
 
+TEST_P(RhiPCF, LateBindingSamplesPreviousDepthAndPreservesUntouchedMip) {
+  ObjPtr<IQueue> queue = device_->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> depth = device_->CreateImage({1, 1, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> texture = device_->CreateImage({2, 2, IMAGE_FORMAT_R32_SFLOAT, 2});
+  ObjPtr<IImage> target = device_->CreateImage({1, 1, IMAGE_FORMAT_R32_SFLOAT});
+  ASSERT_TRUE(queue && depth && texture && target);
+  // Populate both mips in another recording. The first binding below only sees mip 1.
+  const float base[]{.125f, 0.f, 0.f, 0.f}, mip = .25f;
+  ObjPtr<ICommandContext> upload = queue->CreateCommandContext();
+  ASSERT_TRUE(upload && upload->CmdUploadImage(texture.Get(), base, 2 * sizeof(float)));
+  ASSERT_TRUE(upload->CmdUploadImage(texture.Get(), &mip, sizeof(float), 1));
+  ObjPtr<ISubmissionToken> ready = upload->Submit();
+  ASSERT_TRUE(ready && ready->WaitHost());
+
+  const std::string source = R"(
+    RHI_TEXTURE2D(0,0,float,depth);
+    RHI_TEXTURE2D(0,1,float,plane);
+    float4 VSMain(uint id:SV_VertexID):SV_Position {
+      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
+    }
+    float PSMain():SV_Target0 { return depth.Load(int3(0,0,0)) + plane.Load(int3(0,0,0)); }
+  )";
+  ObjPtr<IShader> vs = device_->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device_->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  BindingLayoutDesc layout{
+      {{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}, {1, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}}};
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.color_formats = {IMAGE_FORMAT_R32_SFLOAT};
+  desc.pipeline_layout = {{layout}};
+  ObjPtr<IProgram> program = device_->CreateProgram(desc);
+  ObjPtr<IBindingGroup> group = device_->CreateBindingGroup(layout);
+  ASSERT_TRUE(program && group && group->BindResource(0, depth.Get()));
+  ASSERT_TRUE(group->BindResource(1, ImageView{texture.Get(), 1, 1}));
+
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  RenderingInfo clear;
+  clear.depth_stencil.image = depth.Get();
+  clear.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  clear.depth_stencil.clear_value.depth = .5f;
+  ASSERT_TRUE(commands && commands->CmdBeginRendering(clear));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBeginRendering({{{target.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 1, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 1, 1}));
+  ASSERT_TRUE(commands->CmdDraw(3));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  // Transition mip 0 by itself so no other mip can contribute a source stage.
+  ObjPtr<IDownloadToken> untouched = commands->CmdDownloadImage(texture.Get(), {0, 0, 1, 1});
+  ObjPtr<IDownloadToken> drawn = commands->CmdDownloadImage(target.Get());
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(untouched && drawn && done && done->WaitHost());
+  float value{};
+  ASSERT_TRUE(untouched->CopyTo(&value, sizeof(value)));
+  EXPECT_FLOAT_EQ(value, base[0]);
+  ASSERT_TRUE(drawn->CopyTo(&value, sizeof(value)));
+  EXPECT_FLOAT_EQ(value, .75f);
+}
+
+TEST_P(RhiPCF, ComputeQueueSamplesDepthAndChecksReadbackFamily) {
+  ObjPtr<IQueue> assist = device_->GetQueue(QUEUE_TYPE_ASSIST);
+  ObjPtr<IQueue> compute = device_->GetQueue(QUEUE_TYPE_COMPUTE);
+  ObjPtr<IImage> depth = device_->CreateImage({1, 1, IMAGE_FORMAT_D32_SFLOAT});
+  ASSERT_TRUE(assist && compute && depth);
+  ObjPtr<ICommandContext> write = assist->CreateCommandContext();
+  ASSERT_TRUE(write && write->CmdClearImage(depth.Get(), ClearDepthStencilValue{.75f, 0}));
+  ObjPtr<IDownloadToken> graphics_copy = write->CmdDownloadImage(depth.Get());
+  ObjPtr<ISubmissionToken> ready = write->Submit();
+  ASSERT_TRUE(graphics_copy && ready);
+
+  ObjPtr<IShader> shader = device_->CreateShaderFromSource(R"(
+    RHI_TEXTURE2D(0,0,float,depth);
+    RHI_RW_TEXTURE2D(0,1,float,result);
+    [numthreads(1,1,1)] void Main() {
+      result[uint2(0,0)] = depth.Load(int3(0,0,0));
+    }
+  )",
+                                                           "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader);
+  BindingLayoutDesc layout{
+      {{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}, {1, BINDING_RW_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
+  ObjPtr<IComputeProgram> program = device_->CreateComputeProgram({shader.Get(), {{layout}}});
+  ObjPtr<IBindingGroup> group = device_->CreateBindingGroup(layout);
+  ObjPtr<IImage> result = device_->CreateImage({1, 1, IMAGE_FORMAT_R32_SFLOAT});
+  ASSERT_TRUE(result && program && group);
+  ASSERT_TRUE(group->BindResource(0, depth.Get()) && group->BindResource(1, result.Get()));
+  ObjPtr<ICommandContext> read = compute->CreateCommandContext();
+  ASSERT_TRUE(read && read->CmdBindComputeProgram(program.Get()));
+  ASSERT_TRUE(read->CmdBindGroup(0, group.Get()) && read->CmdDispatch(1));
+  ObjPtr<IDownloadToken> pixels = read->CmdDownloadImage(result.Get());
+  ObjPtr<ISubmissionToken> done = read->Submit({{ready->GetEvent()}});
+  ASSERT_TRUE(pixels && done && done->WaitHost() && ready->WaitHost());
+  float value{};
+  for (auto copy : {graphics_copy.Get(), pixels.Get()}) {
+    ASSERT_TRUE(copy->CopyTo(&value, sizeof(value)));
+    EXPECT_FLOAT_EQ(value, .75f);
+  }
+#if defined(LONGMARCH_VULKAN_ENABLED)
+  if (auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device_.Get())) {
+    ObjPtr<ICommandContext> copy = compute->CreateCommandContext();
+    ASSERT_TRUE(copy);
+    ObjPtr<IDownloadToken> download = copy->CmdDownloadImage(depth.Get());
+    ObjPtr<ISubmissionToken> submission = copy->Submit();
+    if (native->QueueFamily(QUEUE_TYPE_COMPUTE) != native->QueueFamily(QUEUE_TYPE_MAIN)) {
+      EXPECT_FALSE(download);
+      EXPECT_FALSE(submission);
+    } else {
+      ASSERT_TRUE(download && submission && submission->WaitHost());
+      ASSERT_TRUE(download->CopyTo(&value, sizeof(value)));
+      EXPECT_FLOAT_EQ(value, .75f);
+    }
+  }
+#endif
+}
+
 TEST_P(RhiPCF, RejectsSamplingTheActiveDepthAttachment) {
 #if defined(NDEBUG)
   GTEST_SKIP() << "Attachment feedback diagnostics require a Debug build.";

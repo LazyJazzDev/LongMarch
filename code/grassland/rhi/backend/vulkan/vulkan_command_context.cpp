@@ -594,11 +594,19 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   if (depth) {
     if (!TransitionImage(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                          VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0,
+                         1))
       return false;
     images.push_back(depth);
   }
   const auto depth_format = depth ? rendering_.depth_stencil.image->GetDesc().format : IMAGE_FORMAT_UNKNOWN;
+  // Late bindings cannot transition layouts inside a pass. Restore the previous
+  // D32 attachment only when the next pass no longer uses it as depth.
+  if (previous_sampleable_depth_ && previous_sampleable_depth_ != depth &&
+      !TransitionImage(previous_sampleable_depth_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_SHADER_READ_BIT, 0, 1))
+    return false;
+  previous_sampleable_depth_ = depth_format == IMAGE_FORMAT_D32_SFLOAT ? depth : nullptr;
   auto pass = device_->Procedures().CmdBeginRendering
                   ? VK_NULL_HANDLE
                   : device_->RenderTargets().RenderPass(formats, depth_format, &rendering_);
@@ -996,8 +1004,11 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
             return false;
           }
           const auto levels = rhi::QueryInterfacePtr<IImage>(image)->GetDesc().mip_levels;
+          // Untouched mips still need a valid source stage for their first layout transition.
           auto &states =
-              image_states_.try_emplace(image, levels, ImageState{VK_IMAGE_LAYOUT_GENERAL, 0, 0}).first->second;
+              image_states_
+                  .try_emplace(image, levels, ImageState{VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0})
+                  .first->second;
           for (uint32_t mip = view.base_mip; mip < view.base_mip + view.mip_count; ++mip) {
             auto &state = states[mip];
             if (state.layout != VK_IMAGE_LAYOUT_GENERAL) {
@@ -1160,6 +1171,14 @@ IDownloadToken *VulkanCommandContextImpl::CmdDownloadImage(IImage *image, const 
   if (desc.format == IMAGE_FORMAT_D24_UNORM_S8_UINT) {
     recording_failed_ = true;
     ReportError(-1, "CmdDownloadImage does not support D24S8 readback; use a depth-only or color image.");
+    return nullptr;
+  }
+  // SelectQueues only chooses a separate compute family when it lacks graphics.
+  // Without maintenance10 that family cannot copy a depth aspect to a buffer.
+  if (compute_queue_ && IsDepthFormat(desc.format) &&
+      device_->QueueFamily(QUEUE_TYPE_COMPUTE) != device_->QueueFamily(QUEUE_TYPE_MAIN)) {
+    recording_failed_ = true;
+    ReportError(-1, "Vulkan depth readback requires a graphics-capable queue family.");
     return nullptr;
   }
   if (region.x >= desc.width || region.y >= desc.height) {
