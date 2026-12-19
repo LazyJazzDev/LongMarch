@@ -16,7 +16,8 @@ VulkanAllocatedImageImpl::VulkanAllocatedImageImpl(IVulkanDevice *device, ImageD
 
 VulkanAllocatedImageImpl::~VulkanAllocatedImageImpl() {
   if (image_) {
-    device_->RenderTargets().Retire(image_);
+    if (auto pool = device_->RenderTargets())
+      pool->Retire(views_.Attachment());
     views_.Reset();
     vmaDestroyImage(device_->Allocator(), image_, allocation_);
   }
