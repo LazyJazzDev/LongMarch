@@ -31,6 +31,20 @@ if the caller releases the context or token.
 use the maximum value for All and the minimum for Any. Empty All succeeds; empty
 Any returns false. Timeline waits may precede the corresponding signal submission.
 
+## First use of D3D12 images
+
+Creating an image submits no commands and never waits for GPU initialization.
+The first submission checks which mips and planes begin with a full upload,
+clear or discard. When necessary, a single extra command list initializes the
+placed targets before the recorded work. Discard initializes GPU metadata and
+leaves texel values undefined. Write contents before reading them.
+
+Submit the first use of an image without UAV support on Main or Assist. This
+includes a full upload. Compute can use a UAV-capable image first. You can record
+a Compute consumer of a depth image before submitting its producer on Assist,
+then submit the consumer with the producer's event in `SubmitInfo::waits`.
+Submitting the consumer first fails and leaves initialization pending.
+
 ## Completion and presentation
 
 Each Queue owns its pending submissions. A Device collector retires completed
