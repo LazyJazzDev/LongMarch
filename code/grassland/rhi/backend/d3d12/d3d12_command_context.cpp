@@ -66,6 +66,43 @@ ICommandContext *D3D12CommandContextImpl::Create(ID3D12Queue *queue) {
   return object.release();
 }
 
+bool D3D12CommandContextImpl::ResourceState::Covers(const LayerRange &request) const {
+  if (!ranges)
+    return false;
+  for (const auto &range : *ranges)
+    if (range.state == request.state && range.first <= request.first && range.end >= request.end &&
+        (range.mips & request.mips) == request.mips)
+      return true;
+  return false;
+}
+
+void D3D12CommandContextImpl::ResourceState::TrackLayers(LayerRange request, bool partial) {
+  const bool cache = partial && request.end - request.first > 1;
+  if (!ranges) {
+    if (!cache)
+      return;
+    ranges = std::make_unique<LayerRanges>();
+  }
+  auto *slot = &ranges->front();
+  for (auto &range : *ranges) {
+    // A different state invalidates only intersecting layers and mip levels.
+    if (range.state != request.state && request.first < range.end && range.first < request.end)
+      range.mips &= ~request.mips;
+    // Overlapping read-only views can share one interval, regardless of binding order.
+    if (cache && range.state == request.state && range.mips == request.mips && request.first <= range.end &&
+        range.first <= request.end) {
+      request.first = std::min(request.first, range.first);
+      request.end = std::max(request.end, range.end);
+      range.mips = 0;
+    }
+    if (slot->mips && (!range.mips || range.end - range.first < slot->end - slot->first))
+      slot = &range;
+  }
+  // Prefer retaining wide ranges where an uncached scan costs the most.
+  if (cache && (!slot->mips || request.end - request.first >= slot->end - slot->first))
+    *slot = request;
+}
+
 bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
                                                  D3D12_RESOURCE_STATES state,
                                                  D3D12_RESOURCE_STATES default_state,
@@ -120,36 +157,17 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
       const auto begin = states.begin() + layer * levels + first_mip;
       return std::all_of(begin, begin + mip_count, [state](auto s) { return s == state; });
     };
-    if (layer_count < layers) {
-      auto &[recent, previous] = tracked.ranges;
-      if (layer_count == 1) {
-        // A single upload or attachment preserves every non-overlapping range.
-        for (auto &range : tracked.ranges)
-          if (first_layer - range.first < range.count)
-            range.uniform_mips &= ~mask;
-      } else {
-        auto same_range = [&](const ResourceState::LayerRange &range) {
-          return range.first == first_layer && range.count == layer_count;
-        };
-        if (!same_range(recent)) {
-          if (same_range(previous))
-            std::swap(recent, previous);
-          else {
-            previous = recent;
-            recent = {static_cast<uint16_t>(first_layer), static_cast<uint16_t>(layer_count)};
-          }
-        }
-        if ((recent.uniform_mips & mask) == mask && matches(first_layer))
-          return true;
-        recent.uniform_mips |= mask;
-        if (first_layer < previous.first + previous.count && previous.first < first_layer + layer_count)
-          previous.uniform_mips &= ~mask;
-      }
+    if ((!(tracked.split_mips & mask) && matches(0)) || (layer_count == 1 && matches(first_layer)))
+      return true;
+    const ResourceState::LayerRange request{static_cast<uint16_t>(first_layer),
+                                            static_cast<uint16_t>(first_layer + layer_count), mask, state};
+    const bool partial = layer_count < layers;
+    if (partial && layer_count > 1 && tracked.Covers(request))
+      return true;
+    tracked.TrackLayers(request, partial);
+    if (partial) {
       tracked.split_mips |= mask;
     } else {
-      // Full-layer transitions also preserve uniformity within any cached range.
-      if (!(tracked.split_mips & mask) && matches(0))
-        return true;
       tracked.split_mips &= ~mask;
       // Only an all-mip, all-layer request with one source state can be
       // expressed as a single barrier. Partial transfers never take this path.
@@ -238,18 +256,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12CommandContextImpl::ColorView(ID3D12Image *imag
       return {};
     }
   }
-  D3D12_RENDER_TARGET_VIEW_DESC rtv{};
-  rtv.Format = NativeImageFormat(desc.format);
-  if (single_layer) {
-    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    rtv.Texture2D.MipSlice = view.base_mip;
-  } else if (desc.type == IMAGE_TYPE_3D) {
-    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
-    rtv.Texture3D = {view.base_mip, 0, std::max(1u, desc.depth_or_layers >> view.base_mip)};
-  } else {
-    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-    rtv.Texture2DArray = {view.base_mip, view.base_layer, view.layer_count};
-  }
+  const auto rtv = ColorImageView(desc, view);
   auto handle = color_views_->CPU(slot);
   device_->NativeDevice()->CreateRenderTargetView(image->NativeImage(), &rtv, handle);
   return handle;
@@ -347,7 +354,7 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image,
   }
   if (!transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
     return false;
-  auto level = view;
+  ImageSubresourceRange level{view.base_mip, 1, view.base_layer, view.layer_count};
   for (uint32_t i = 0; i < view.mip_count; ++i, ++level.base_mip) {
     const auto uav = StorageImageView(desc, level, desc.depth_or_layers > 1);
     device_->NativeDevice()->CreateUnorderedAccessView(image->NativeImage(), nullptr, &uav, clear_views_->CPU(i));
@@ -713,18 +720,31 @@ bool D3D12CommandContextImpl::CmdBindProgram(IProgram *program) {
   return true;
 }
 
-bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
+bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
   if (!RequireGraphicsQueue())
     return false;
   uint32_t width, height;
-  if (sealed_ || rendering_active_ || !ValidateRendering(info, width, height)) {
+  RenderingInfo storage;
+  const auto *resolved = ResolveRendering(input, storage, width, height);
+  if (sealed_ || rendering_active_ || !resolved) {
     recording_failed_ = true;
     return false;
   }
-  auto retain = [&](IImage *image) -> ID3D12Image * {
+  const auto &info = *resolved;
+  auto retain = [&](IImage *image, IImageView *view, D3D12_CPU_DESCRIPTOR_HANDLE &descriptor) -> ID3D12Image * {
     auto native = rhi::QueryInterfacePtr<ID3D12Image>(image);
-    if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()) ||
-        !RetainResource(image)) {
+    if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) {
+      recording_failed_ = true;
+      return nullptr;
+    }
+    if (view) {
+      auto attachment = rhi::QueryInterfacePtr<ID3D12ImageView>(view);
+      if (!attachment || !RetainResource(view)) {
+        recording_failed_ = true;
+        return nullptr;
+      }
+      descriptor = attachment->Descriptor();
+    } else if (!RetainResource(image)) {
       recording_failed_ = true;
       return nullptr;
     }
@@ -734,14 +754,15 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   auto count = static_cast<UINT>(info.color_attachments.size());
   for (UINT i = 0; i < count; ++i) {
     const auto &attachment = info.color_attachments[i];
-    auto image = retain(attachment.color_attachment);
+    auto image = retain(attachment.color_attachment, attachment.view, colors[i]);
     const auto &desc = attachment.color_attachment->GetDesc();
     if (!image || !SupportsColorView(image, desc)) {
       recording_failed_ = true;
       return false;
     }
     const ImageView view{attachment.color_attachment, attachment.mip_level, 1, attachment.slice, 1};
-    colors[i] = ColorView(image, desc, view, i);
+    if (!attachment.view)
+      colors[i] = ColorView(image, desc, view, i);
     if (!colors[i].ptr)
       return false;
     if (attachment.load_op == ATTACHMENT_LOAD_OP_CLEAR) {
@@ -759,7 +780,7 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   const auto &ds = info.depth_stencil;
   D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
   if (ds.image) {
-    auto depth = retain(ds.image);
+    auto depth = retain(ds.image, ds.view, dsv);
     const bool stencil = HasStencil(ds.image->GetDesc().format);
     UINT flags = ds.depth_load_op == ATTACHMENT_LOAD_OP_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0;
     if (stencil && ds.stencil_load_op == ATTACHMENT_LOAD_OP_CLEAR)
@@ -768,7 +789,8 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     if (!depth || !TransitionResource(depth->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depth->DefaultState(), 0,
                                       1, 0, 1, depth, clear))
       return false;
-    dsv = depth->AttachmentView();
+    if (!ds.view)
+      dsv = depth->AttachmentView();
     if (flags)
       list_->ClearDepthStencilView(dsv, static_cast<D3D12_CLEAR_FLAGS>(flags), ds.clear_value.depth,
                                    static_cast<UINT8>(ds.clear_value.stencil), 0, nullptr);
@@ -1079,8 +1101,8 @@ bool D3D12CommandContextImpl::PrepareGroups() {
                   buffer->DefaultState()))
             return false;
         } else {
-          auto image = rhi::QueryInterfacePtr<ID3D12Image>(object).Get();
           const auto &view = version->GetImageView(binding_index, j);
+          auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image).Get();
 #if !defined(NDEBUG)
           if (view.image == rendering_.depth_stencil.image && !view.base_mip) {
             recording_failed_ = true;

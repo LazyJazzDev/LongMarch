@@ -14,29 +14,14 @@
 #include "grassland/rhi/backend/backend_shader_cache.h"
 #include "grassland/rhi/backend/metal/metal_acceleration_structure.h"
 #include "grassland/rhi/backend/metal/metal_device.h"
-#include "grassland/rhi/backend/metal/metal_image.h"
+#include "grassland/rhi/backend/metal/metal_image_view.h"
 #include "grassland/rhi/backend/metal/metal_sampler.h"
-#include "grassland/rhi/backend/metal/metal_swap_chain_image.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_buffer.h"
 #include "grassland/rhi/rhi_device.h"
 #include "grassland/rhi/rhi_image.h"
 
 namespace grassland::rhi::backend::metal {
-namespace {
-MTL::TextureType BindingTextureType(BindingType type) {
-  if (type == BINDING_TEXTURECUBE)
-    return MTL::TextureTypeCube;
-  if (type == BINDING_TEXTURECUBEARRAY)
-    return MTL::TextureTypeCubeArray;
-  if (type == BINDING_TEXTURE2DARRAY || type == BINDING_RW_TEXTURE2DARRAY)
-    return MTL::TextureType2DArray;
-  if (type == BINDING_TEXTURE3D || type == BINDING_RW_TEXTURE3D)
-    return MTL::TextureType3D;
-  return MTL::TextureType2D;
-}
-}  // namespace
-
 bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &layout) {
   if (!ValidateBindingLayout(layout))
     return false;
@@ -45,9 +30,12 @@ bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &la
   for (const auto &b : layout.bindings) {
     if (b.type == BINDING_ACCELERATION_STRUCTURE && !device->supportsRaytracing())
       return false;
-    if (b.type == BINDING_TEXTURECUBEARRAY && !device->supportsFamily(MTL::GPUFamilyApple4) &&
-        !device->supportsFamily(MTL::GPUFamilyMac1))
+    if (b.type == BINDING_TEXTURECUBEARRAY && !SupportsCubeArray(device))
       return false;
+    if (IsStorageImageBinding(b.type) && !SupportsWritableTextures(device)) {
+      ReportError(-1, "Writable textures in Metal argument buffers require Tier 2.");
+      return false;
+    }
     if (b.type == BINDING_SAMPLER)
       samplers += b.count;
     else if (IsImageBinding(b.type))
@@ -68,6 +56,7 @@ bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &la
 
 MetalBindingVersionImpl::MetalBindingVersionImpl(IMetalDevice *device, const BindingLayoutDesc &layout)
     : device_(device),
+      discrete_storage_(GetShaderCacheSettings().ios),
       layout_(layout) {
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   offsets_.resize(layout_.bindings.size());
@@ -94,13 +83,15 @@ MetalBindingVersionImpl *MetalBindingVersionImpl::Create(IMetalDevice *device, c
     if (IsImageBinding(b.type)) {
       result->native_views_[i].resize(b.count);
       d->setDataType(MTL::DataTypeTexture);
-      d->setTextureType(BindingTextureType(b.type));
+      d->setTextureType(NativeTextureType(BindingViewDesc(b.type).type));
     } else {
       d->setDataType(b.type == BINDING_ACCELERATION_STRUCTURE ? MTL::DataTypeInstanceAccelerationStructure
                      : b.type == BINDING_SAMPLER              ? MTL::DataTypeSampler
                                                               : MTL::DataTypePointer);
     }
-    d->setAccess(WritableBinding(b.type) ? MTL::ArgumentAccessReadWrite : MTL::ArgumentAccessReadOnly);
+    // Preserve the argument ID for iOS layout padding without declaring a writable Tier 1 texture.
+    const bool discrete = result->discrete_storage_ && IsStorageImageBinding(b.type);
+    d->setAccess(WritableBinding(b.type) && !discrete ? MTL::ArgumentAccessReadWrite : MTL::ArgumentAccessReadOnly);
     descriptors.push_back(d);
     offset += b.count;
   }
@@ -154,32 +145,27 @@ bool MetalBindingVersionImpl::Write(size_t b, uint32_t first, const std::vector<
   return true;
 }
 
-bool MetalBindingVersionImpl::Write(size_t b, uint32_t first, const std::vector<ImageView> &values) {
-  const auto type = BindingTextureType(layout_.bindings[b].type);
-  const bool storage = IsStorageImageBinding(layout_.bindings[b].type);
+bool MetalBindingVersionImpl::Write(size_t b, uint32_t first, const std::vector<ImageBinding> &values) {
+  auto desc = BindingViewDesc(layout_.bindings[b].type);
   std::vector<NS::SharedPtr<MTL::Texture>> views;
   views.reserve(values.size());
   for (const auto &view : values) {
-    auto native = rhi::QueryInterfacePtr<IMetalImage>(view.image);
-#if !defined(NDEBUG)
-    if (!native || native->DeviceIdentity() != device_)
+    if (view.object) {
+      auto native = rhi::QueryInterfacePtr<IMetalImageView>(view.object.Get());
+      if (!native || native->Owner() != device_)
+        return false;
+      views.push_back(NS::RetainPtr(native->NativeTexture()));
+    } else {
+      desc.range = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
+      views.push_back(CreateMetalTextureView(device_, view.image, desc));
+    }
+    if (!views.back())
       return false;
-#endif
-    if (rhi::QueryInterfacePtr<IMetalSwapChainImage>(view.image) || (storage && !native->SupportsStorage()))
-      return false;
-    auto image = native->NativeImage();
-    const bool whole = type == image->textureType() && view.mip_count == image->mipmapLevelCount() &&
-                       view.layer_count == image->arrayLength();
-    auto texture = whole ? NS::RetainPtr(image)
-                         : NS::TransferPtr(image->newTextureView(image->pixelFormat(), type,
-                                                                 NS::Range::Make(view.base_mip, view.mip_count),
-                                                                 NS::Range::Make(view.base_layer, view.layer_count)));
-    if (!texture)
-      return false;
-    views.push_back(std::move(texture));
   }
+  const bool discrete = discrete_storage_ && desc.usage == IMAGE_VIEW_USAGE_STORAGE;
   for (size_t i = 0; i < values.size(); ++i) {
-    encoder_->setTexture(views[i].get(), offsets_[b] + first + i);
+    if (!discrete)
+      encoder_->setTexture(views[i].get(), offsets_[b] + first + i);
     native_views_[b][first + i] = std::move(views[i]);
   }
   UpdateBindingReferences(references_[b], first, values);
@@ -212,10 +198,16 @@ bool MetalBindingVersionImpl::Write(size_t b,
 }
 
 #if !defined(NDEBUG)
+IImage *BoundImage(IObject *reference) {
+  if (auto view = rhi::QueryInterfacePtr<IImageView>(reference))
+    return view->BorrowedImage();
+  return rhi::QueryInterfacePtr<IImage>(reference).Get();
+}
+
 bool MetalBindingVersionImpl::UsesImageMip(IImage *image, uint32_t mip) const {
   for (size_t b = 0; b < native_views_.size(); ++b) {
     for (size_t i = 0; i < native_views_[b].size(); ++i) {
-      if (references_[b][i].Get() != image)
+      if (BoundImage(references_[b][i].Get()) != image)
         continue;
       const auto &view = native_views_[b][i];
       const auto base = view->parentRelativeLevel();
@@ -254,7 +246,7 @@ void MetalBindingVersionImpl::Bind(MTL::RenderCommandEncoder *encoder, uint32_t 
       continue;
     const bool writable = WritableBinding(desc.type);
     // SPIRV-Cross emits discrete writable textures only for our iOS target.
-    if (writable && !native_views_[b].empty() && GetShaderCacheSettings().ios) {
+    if (writable && !native_views_[b].empty() && discrete_storage_) {
       for (uint32_t i = 0; i < desc.count; ++i) {
         auto texture = native_views_[b][i].get();
         if (stages & MTL::RenderStageVertex)
@@ -279,7 +271,7 @@ void MetalBindingVersionImpl::Bind(MTL::ComputeCommandEncoder *encoder, uint32_t
     if (desc.type == BINDING_SAMPLER || !(desc.visibility & SHADER_VISIBILITY_COMPUTE))
       continue;
     const bool writable = WritableBinding(desc.type);
-    if (writable && !native_views_[b].empty() && GetShaderCacheSettings().ios) {
+    if (writable && !native_views_[b].empty() && discrete_storage_) {
       for (uint32_t i = 0; i < desc.count; ++i)
         encoder->setTexture(native_views_[b][i].get(), offsets_[b] + i);
     }
@@ -373,10 +365,19 @@ bool MetalBindingGroupImpl::BindResource(uint32_t binding,
   const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
   if (!desc)
     return false;
-  auto values = images;
-  if (!NormalizeImageViews(values, desc->type))
+  auto values = ResolveImageBindings(images, desc->type);
+  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+}
+
+bool MetalBindingGroupImpl::BindResource(uint32_t binding,
+                                         const std::vector<IImageView *> &images,
+                                         uint32_t first_element) {
+  size_t binding_index;
+  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
+  if (!desc)
     return false;
-  return WriteBinding(version_, binding_index, first_element, values);
+  auto values = ResolveImageBindings(images, desc->type);
+  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
 }
 
 bool MetalBindingGroupImpl::BindResource(uint32_t binding,

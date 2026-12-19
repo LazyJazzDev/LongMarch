@@ -6,6 +6,10 @@
 
 namespace grassland::rhi::backend::metal {
 bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &layout);
+#if !defined(NDEBUG)
+// An image slot retains either the underlying image or an explicit view.
+IImage *BoundImage(IObject *reference);
+#endif
 
 class IMetalBindingVersion : public IObject {
  public:
@@ -18,7 +22,7 @@ class IMetalBindingVersion : public IObject {
   virtual bool IsComplete() const = 0;
   virtual ObjectPtr<IMetalBindingVersion> Clone() const = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) = 0;
-  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values) = 0;
+  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) = 0;
   virtual bool Write(size_t binding_index,
                      uint32_t first_element,
@@ -59,6 +63,7 @@ class MetalBindingVersionImpl final : public Object<IMetalBindingVersion> {
  private:
   MTL::Resource *BoundResource(size_t binding, size_t element) const;
   IMetalDevice *device_;
+  bool discrete_storage_;
   MetalBindingVersionImpl(IMetalDevice *device, const BindingLayoutDesc &layout);
   std::vector<uint32_t> offsets_;
   NS::SharedPtr<MTL::ArgumentEncoder> encoder_;
@@ -78,7 +83,7 @@ class MetalBindingVersionImpl final : public Object<IMetalBindingVersion> {
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) override;
 
-  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values) override;
+  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) override;
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) override;
 
@@ -108,6 +113,7 @@ class MetalBindingGroupImpl final : public Object<rhi::IBindingGroup, IMetalBind
   bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) override;
+  bool BindResource(uint32_t binding, const std::vector<IImageView *> &images, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) override;
 

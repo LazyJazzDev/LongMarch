@@ -69,6 +69,7 @@ class ICore;
 class IDevice;
 class IDownloadToken;
 class IImage;
+class IImageView;
 class IObject;
 class IProgram;
 class IQueue;

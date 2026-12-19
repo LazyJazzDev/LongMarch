@@ -13,6 +13,10 @@ bool IBindingGroup::BindResource(uint32_t binding, IImage *image) {
   return BindResource(binding, ImageView{image});
 }
 
+bool IBindingGroup::BindResource(uint32_t binding, IImageView *view) {
+  return BindResource(binding, std::vector<IImageView *>{view});
+}
+
 bool IBindingGroup::BindResource(uint32_t binding, const ImageView &image) {
   return BindResource(binding, std::vector<ImageView>{image});
 }

@@ -59,8 +59,15 @@ bool Scene::Initialize(IDevice *device, ImageFormat format) {
     return false;
   ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, size, size, 6});
   ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, IMAGE_FORMAT_R8G8B8A8_UNORM, size, size, 6});
-  if (!layers || !volume || !group_->BindResource(0, layers.Get()) || !group_->BindResource(1, layers.Get()) ||
-      !group_->BindResource(2, volume.Get()))
+  if (!layers || !volume)
+    return false;
+  // Two interpretations of the same six layers. The group retains the views
+  // and each view retains its image after these local handles go out of scope.
+  ObjPtr<IImageView> cube = device->CreateImageView(layers.Get(), {IMAGE_VIEW_TYPE_CUBE});
+  ObjPtr<IImageView> array = device->CreateImageView(layers.Get(), {IMAGE_VIEW_TYPE_2D_ARRAY});
+  ObjPtr<IImageView> texture = device->CreateImageView(volume.Get(), {IMAGE_VIEW_TYPE_3D});
+  if (!cube || !array || !texture || !group_->BindResource(0, cube.Get()) || !group_->BindResource(1, array.Get()) ||
+      !group_->BindResource(2, texture.Get()))
     return false;
   std::array<Pixel, size * size> pixels;
   for (uint32_t slice = 0; slice < 6; ++slice) {

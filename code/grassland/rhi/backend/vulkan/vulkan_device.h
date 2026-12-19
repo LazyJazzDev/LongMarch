@@ -41,6 +41,7 @@ class IVulkanDevice : public IObject {
   virtual void ConfigureSharing(VkBufferCreateInfo &info) const = 0;
   virtual void ConfigureSharing(VkImageCreateInfo &info) const = 0;
   virtual bool SupportsSwapchain() const = 0;
+  virtual bool SupportsCubeArray() const = 0;
   virtual VulkanTemporalBufferPool &UploadPool() = 0;
   virtual VulkanTemporalBufferPool &DownloadPool() = 0;
   virtual VulkanScratchPool &ScratchPool() = 0;
@@ -82,7 +83,9 @@ class VulkanDeviceImpl final : public Object<rhi::IDevice, IVulkanDevice> {
   void ConfigureSharing(VkBufferCreateInfo &info) const override;
   void ConfigureSharing(VkImageCreateInfo &info) const override;
   bool SupportsSwapchain() const;
+  bool SupportsCubeArray() const override;
   rhi::IImage *CreateImage(const ImageDesc &desc) override;
+  rhi::IImageView *CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) override;
   rhi::IBuffer *CreateBuffer(const BufferDesc &desc) override;
 
   int GetCUDADeviceIndex() const override {
@@ -119,6 +122,7 @@ class VulkanDeviceImpl final : public Object<rhi::IDevice, IVulkanDevice> {
   VkPhysicalDevice physical_{};
   std::array<uint32_t, 2> queue_families_{};
   bool swapchain_enabled_{};
+  bool cube_array_enabled_{};
   VkSemaphore collector_shutdown_{VK_NULL_HANDLE};
   bool shutdown_consumed_{};
 

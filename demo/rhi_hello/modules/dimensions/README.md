@@ -8,7 +8,15 @@
 
 `ImageDesc{type, format, width, height, depth_or_layers, mip_levels}` 只区分二维和三维存储。二维层数在各级 mip 保持不变，三维深度随 mip 缩小。层数或深度与 mip 级数均默认为 1。旧版聚合初始化需要按新顺序改写并重新编译。
 
-`BindingType` 决定如何解释选中的范围。示例左侧与中间共用一张六层二维图，一份上传数据同时用于方向采样和按层采样。
+通过 `IDevice::CreateImageView` 指定形状、用途和子资源范围。示例左侧与中间共用一张六层二维图，分别创建 Cube 和 2DArray 采样视图，一份上传数据同时用于方向采样和按层采样。绑定时 `BindingType` 必须与视图的形状和用途匹配。
+
+### 视图的所有权
+
+`CreateImageView` 成功时返回一个拥有引用，失败时返回空指针。视图持有原图，`BorrowedImage()` 返回借用指针，`GetDesc()` 返回只读描述，其中 mip 和层数已经展开为非零值。视图用途在创建时固定，分别为采样、存储、颜色附件和深度模板附件。同一范围用于不同操作时可创建多个视图。
+
+绑定组保留所绑定的视图。命令在 `CmdBindGroup` 时捕获当前绑定版本，在 `CmdBeginRendering` 时保留附件。前端可以随后释放句柄或更改绑定。批量绑定失败时原有绑定保持不变。放弃未提交的录制会解除对应引用。已提交的录制会保留资源直到执行完成并退役。设备仍需由调用方保持存活。
+
+旧的 `IImage *` 和 `ImageView{image, base_mip, mip_count, base_layer, layer_count}` 绑定入口仍可使用，形状和用途由绑定槽推断。高频重复使用的非默认范围建议在初始化时创建一次 `IImageView` 并复用。交换链帧仅使用默认颜色附件入口，不接受自定义视图。
 
 | 资源类型 | 视图要求 | C++ BindingType | Slang 宏 | 采样坐标 |
 | --- | --- | --- | --- | --- |
@@ -24,9 +32,20 @@ Cube 和 CubeArray 的 `base_layer` 均可从任意有效层开始，无需按 6
 
 ~~~cpp
 ObjPtr<IImage> faces = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 128, 128, 13});
-if (!faces || !group->BindResource(0, ImageView{faces.Get(), 0, 1, 1, 12}) ||
-    !group->BindResource(1, ImageView{faces.Get(), 0, 1, 7, 6}))
+if (!faces)
   return false;
+// 上传完成后，可将图像的所有权交给两个视图。
+ObjPtr<IImageView> probes = device->CreateImageView(
+    faces.Get(), {IMAGE_VIEW_TYPE_CUBE_ARRAY, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, 1, 12}});
+ObjPtr<IImageView> probe = device->CreateImageView(
+    faces.Get(), {IMAGE_VIEW_TYPE_CUBE, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, 7, 6}});
+if (!probes || !probe)
+  return false;
+faces.Release();
+if (!group->BindResource(0, probes.Get()) || !group->BindResource(1, probe.Get()))
+  return false;
+probes.Release();
+probe.Release();
 ~~~
 
 ~~~hlsl
@@ -67,8 +86,9 @@ Cube 和 CubeArray 都按 +X、−X、+Y、−Y、+Z、−Z 的顺序排列每�
 
 ~~~cpp
 // cube 是 128×128、至少两个 mip 的 RGBA8_UNORM 纹理。
-ImageView face{cube, 1, 1, 4, 1};
-if (!group->BindResource(0, face) || !commands->CmdBindComputeProgram(program) ||
+ObjPtr<IImageView> face = device->CreateImageView(
+    cube, {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_STORAGE, {1, 1, 4, 1}});
+if (!face || !group->BindResource(0, face.Get()) || !commands->CmdBindComputeProgram(program) ||
     !commands->CmdBindGroup(0, group) || !commands->CmdDispatch(8, 8))
   return false;
 ~~~
@@ -87,16 +107,22 @@ void Main(uint3 id : SV_DispatchThreadID) {
 // 只清除第 2、3 层，不会改变其他层。
 if (!commands->CmdClearImage(ImageView{array, 1, 1, 2, 2}, {0.f, 0.f, 0.f, 1.f}))
   return false;
-ColorAttachmentInfo target{cube, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE};
-target.mip_level = 1;
-target.slice = 4;
+ObjPtr<IImageView> output = device->CreateImageView(
+    cube, {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 1, 4, 1}});
+if (!output)
+  return false;
+ColorAttachmentInfo target;
+target.load_op = ATTACHMENT_LOAD_OP_CLEAR;
+target.view = output.Get();
 if (!commands->CmdBeginRendering({{target}}))
   return false;
+output.Release();
 // 在此设置和执行绘制。
 return commands->CmdEndRendering();
 ~~~
 
-- 图像格式及设备能力决定可用的存储写入和颜色附件。检查创建、绑定和录制的返回值。纹理可被采样并不保证它能作为存储图像使用。
+- 颜色附件的 `view` 与 `color_attachment`、额外的 mip 或 slice 偏移互斥。深度模板附件同样从 `view` 或 `image` 二选一，只能使用单层二维图的第 0 级。
+- 图像格式及设备能力决定可用的存储写入和颜色附件。检查创建、绑定和录制的返回值。使用参数缓冲区 Tier 1 的 macOS 设备不支持存储纹理绑定，iOS 目标使用独立的可写纹理槽位。
 - 同一次计算可读取和写入同一 mip 的不同数组层。写视图不得与其他访问范围重叠。图形绘制时不要把活动颜色附件所在的 mip 同时绑定给着色器，即使选择了不同的层。可以采样同一图像的其他 mip。
 - 对同一张图像的 `BindResource` 和 `CmdBeginRendering` 调用要在 CPU 上串行执行，创建视图可能更新图像内部缓存。
 

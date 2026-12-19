@@ -1,5 +1,7 @@
 #pragma once
 #include <array>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -124,6 +126,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   const PipelineLayoutDesc *binding_layout_{};
   bool graphics_scope_seen_{};
   bool rendering_active_{};
+  IVulkanImage *previous_sampleable_depth_{};
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
@@ -155,6 +158,8 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
 
   uint32_t shader_scope_{};
   std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;
+  // Only for implicit layer attachments. resources_ keeps the referenced views alive.
+  std::map<std::tuple<IVulkanImage *, uint32_t, uint32_t>, VkImageView> layer_attachments_;
   // Late bindings inside a render pass require sampled textures to be in GENERAL.
   std::vector<std::pair<IVulkanImage *, uint32_t>> pending_transfers_;
   std::vector<IVulkanWindow *> presents_;

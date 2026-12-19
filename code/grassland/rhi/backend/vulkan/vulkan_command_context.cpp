@@ -600,27 +600,50 @@ bool VulkanCommandContextImpl::CmdBindProgram(IProgram *program) {
   return true;
 }
 
-bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
+bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
   if (!RequireGraphicsQueue())
     return false;
   VkExtent2D extent{};
-  if (sealed_ || rendering_active_ || !ValidateRendering(info, extent.width, extent.height)) {
+  RenderingInfo storage;
+  const auto *resolved = ResolveRendering(input, storage, extent.width, extent.height);
+  if (sealed_ || rendering_active_ || !resolved) {
     recording_failed_ = true;
     return false;
   }
+  const auto &info = *resolved;
   if (program_ && !BindGroups())
     return false;
 
-  auto attachment = [&](IImage *image, VkImageView &view, uint32_t mip = 0, uint32_t slice = 0) -> IVulkanImage * {
+  auto attachment = [&](IImage *image, IImageView *object, VkImageView &view, uint32_t mip = 0,
+                        uint32_t slice = 0) -> IVulkanImage * {
     auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
-    if (native && native->DeviceIdentity() == device_ && native->SupportsQueue(OwnerQueue()) &&
-        RetainResource(native)) {
-      view = native->AttachmentView(mip, slice);
-      if (view)
-        return native;
+    if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) {
+      recording_failed_ = true;
+      return nullptr;
     }
-    recording_failed_ = true;
-    return nullptr;
+    if (!object && IsSingleLayer2D(image->GetDesc())) {
+      if (RetainResource(native))
+        view = native->AttachmentView(mip);
+    } else if (object) {
+      auto attachment_view = rhi::QueryInterfacePtr<IVulkanImageView>(object);
+      if (attachment_view && RetainResource(object))
+        view = attachment_view->NativeView();
+    } else {
+      // Repeated passes on the same implicit slice share a view within this recording.
+      auto &cached = layer_attachments_[{native, mip, slice}];
+      if (!cached) {
+        auto selected = ObjectPtr<IImageView>::Adopt(VulkanImageViewImpl::Create(
+            device_, image, {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {mip, 1, slice, 1}}));
+        if (selected && RetainResource(selected.Get()))
+          cached = rhi::QueryInterfacePtr<IVulkanImageView>(selected.Get())->NativeView();
+      }
+      view = cached;
+    }
+    if (!view) {
+      recording_failed_ = true;
+      return nullptr;
+    }
+    return native;
   };
   constexpr VkAttachmentLoadOp loads[] = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR,
                                           VK_ATTACHMENT_LOAD_OP_DONT_CARE};
@@ -630,7 +653,7 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   for (size_t i = 0; i < count; ++i) {
     const auto &source = info.color_attachments[i];
     auto &color = colors[i];
-    auto image = attachment(source.color_attachment, color.imageView, source.mip_level, source.slice);
+    auto image = attachment(source.color_attachment, source.view, color.imageView, source.mip_level, source.slice);
     if (!image || !TransitionImage(
                       image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, source.mip_level, 1))
@@ -646,8 +669,9 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   const auto depth_format = ds.image ? ds.image->GetDesc().format : IMAGE_FORMAT_UNKNOWN;
   VkRenderingAttachmentInfo depth_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
       stencil_info{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  IVulkanImage *depth = nullptr;
   if (ds.image) {
-    auto depth = attachment(ds.image, depth_info.imageView);
+    depth = attachment(ds.image, ds.view, depth_info.imageView);
     if (!depth || !TransitionImage(
                       depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
@@ -661,6 +685,14 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     stencil_info.loadOp = loads[ds.stencil_load_op];
     stencil_info.storeOp = stores[ds.stencil_store_op];
   }
+  // A later group may first reference the previous depth attachment inside this pass.
+  // Keep its layout when reusing it as depth, otherwise make mip zero readable now.
+  if (previous_sampleable_depth_ && previous_sampleable_depth_ != depth &&
+      !TransitionImage(previous_sampleable_depth_, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_SHADER_READ_BIT, 0, 1))
+    return false;
+  previous_sampleable_depth_ = depth_format == IMAGE_FORMAT_D32_SFLOAT ? depth : nullptr;
+
   // Late bindings need GENERAL, but attachments have already transitioned directly from their previous layout.
   for (const auto &[image, mip] : pending_transfers_) {
     auto &state = image_states_.at(image)[mip];
@@ -702,14 +734,14 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     auto pool = device_->RenderTargets();
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = pool->RenderPass(formats, depth_format, &info);
+    begin.clearValueCount = uint32_t(count + (ds.image != nullptr));
     if (begin.renderPass)
-      begin.framebuffer = pool->Framebuffer(begin.renderPass, extent, views, info);
+      begin.framebuffer = pool->Framebuffer(begin.renderPass, extent, views, begin.clearValueCount);
     if (!begin.framebuffer) {
       recording_failed_ = true;
       return false;
     }
     begin.renderArea.extent = extent;
-    begin.clearValueCount = uint32_t(count + (ds.image != nullptr));
     begin.pClearValues = clear.data();
     vkCmdBeginRenderPass(command_, &begin, VK_SUBPASS_CONTENTS_INLINE);
   }
@@ -1044,8 +1076,8 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
         if (!TransitionBuffer(buffer, stages, b.type == BINDING_UNIFORM_BUFFER ? VK_ACCESS_UNIFORM_READ_BIT : access))
           return false;
       } else {
-        auto image = rhi::QueryInterfacePtr<IVulkanImage>(object).Get();
         const auto &view = native->GetImageView(binding_index, i);
+        auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image).Get();
         if (rendering_active_) {
           if (image->DefaultLayout() != VK_IMAGE_LAYOUT_GENERAL) {
             recording_failed_ = true;

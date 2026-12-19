@@ -13,7 +13,7 @@ class ID3D12BindingVersion : public IObject {
   virtual bool IsComplete() const = 0;
   virtual ObjectPtr<ID3D12BindingVersion> Clone() const = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) = 0;
-  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values) = 0;
+  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) = 0;
   virtual bool Write(size_t binding_index,
                      uint32_t first_element,
@@ -69,7 +69,7 @@ class D3D12BindingVersionImpl final : public Object<ID3D12BindingVersion> {
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) override;
 
-  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageView> &values) override;
+  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) override;
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) override;
 
@@ -99,6 +99,7 @@ class D3D12BindingGroupImpl final : public Object<rhi::IBindingGroup, ID3D12Bind
   bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) override;
+  bool BindResource(uint32_t binding, const std::vector<IImageView *> &images, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) override;
 

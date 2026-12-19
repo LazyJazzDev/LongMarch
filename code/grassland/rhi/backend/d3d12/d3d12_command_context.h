@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -165,11 +166,16 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
     uint16_t split_mips{};
     uint16_t initialized_subresources{};
 
-    // A dispatch can read one layer range and write another in the same image.
     struct LayerRange {
-      uint16_t first{}, count{};
-      uint32_t uniform_mips{};
-    } ranges[2]{};
+      uint16_t first{}, end{}, mips{};
+      D3D12_RESOURCE_STATES state{};
+    };
+
+    // Allocated only for partial multi-layer views. The full state array remains authoritative.
+    using LayerRanges = std::array<LayerRange, 8>;
+    std::unique_ptr<LayerRanges> ranges;
+    bool Covers(const LayerRange &request) const;
+    void TrackLayers(LayerRange request, bool partial);
   };
 
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;

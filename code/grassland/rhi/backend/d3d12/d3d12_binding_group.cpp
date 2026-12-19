@@ -165,53 +165,31 @@ bool D3D12BindingVersionImpl::Write(size_t binding_index,
 
 bool D3D12BindingVersionImpl::Write(size_t binding_index,
                                     uint32_t first_element,
-                                    const std::vector<ImageView> &images) {
-  const auto &binding = layout_.bindings[binding_index];
-  for (const auto &view : images)
-    if (rhi::QueryInterfacePtr<ID3D12SwapChainImage>(view.image))
+                                    const std::vector<ImageBinding> &images) {
+  auto desc = BindingViewDesc(layout_.bindings[binding_index].type);
+  // Validate the whole update before changing any descriptor in a live version.
+  for (const auto &view : images) {
+    auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
+    if (!image || image->DeviceIdentity() != device_ || rhi::QueryInterfacePtr<ID3D12SwapChainImage>(view.image))
       return false;
-  const bool storage = IsStorageImageBinding(binding.type);
-  auto native = device_->NativeDevice();
+    if (view.object) {
+      if (!rhi::QueryInterfacePtr<ID3D12ImageView>(view.object.Get()))
+        return false;
+    } else if (!SupportsShaderImageView(device_, image.Get(), view.image->GetDesc().format, desc.usage)) {
+      return false;
+    }
+  }
   for (size_t i = 0; i < images.size(); ++i) {
     const auto &view = images[i];
-    auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
-    const auto &image_desc = view.image->GetDesc();
     auto target = resources_->CPU(offsets_[binding_index] + first_element + uint32_t(i));
-    if (!storage) {
-      D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-      desc.Format =
-          image_desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_FLOAT : NativeImageFormat(image_desc.format);
-      desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-      switch (binding.type) {
-        case BINDING_TEXTURE2D:
-        case BINDING_TEXTURE2DARRAY:
-          // Only an array descriptor can select a slice, even for a Texture2D shader.
-          if (binding.type == BINDING_TEXTURE2DARRAY || image_desc.depth_or_layers > 1) {
-            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-            desc.Texture2DArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
-          } else {
-            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            desc.Texture2D = {view.base_mip, view.mip_count};
-          }
-          break;
-        case BINDING_TEXTURECUBE:
-        case BINDING_TEXTURECUBEARRAY:
-          // A one-cube array SRV lets TextureCube select its first face.
-          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
-          desc.TextureCubeArray = {view.base_mip, view.mip_count, view.base_layer, view.layer_count / 6};
-          break;
-        case BINDING_TEXTURE3D:
-          desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-          desc.Texture3D = {view.base_mip, view.mip_count};
-          break;
-        default:
-          return false;
-      }
-      native->CreateShaderResourceView(image->NativeImage(), &desc, target);
+    if (view.object) {
+      auto native = rhi::QueryInterfacePtr<ID3D12ImageView>(view.object.Get());
+      device_->NativeDevice()->CopyDescriptorsSimple(1, target, native->Descriptor(),
+                                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     } else {
-      const auto desc = StorageImageView(image_desc, view,
-                                         binding.type == BINDING_RW_TEXTURE2DARRAY || image_desc.depth_or_layers > 1);
-      native->CreateUnorderedAccessView(image->NativeImage(), nullptr, &desc, target);
+      auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
+      desc.range = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
+      WriteShaderImageView(device_, image.Get(), view.image->GetDesc(), desc, target);
     }
   }
   UpdateBindingReferences(references_[binding_index], first_element, images);
@@ -349,23 +327,19 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
   const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
   if (!desc)
     return false;
-  auto values = images;
-  if (!NormalizeImageViews(values, desc->type))
+  auto values = ResolveImageBindings(images, desc->type);
+  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+}
+
+bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
+                                         const std::vector<IImageView *> &images,
+                                         uint32_t first_element) {
+  size_t binding_index;
+  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
+  if (!desc)
     return false;
-  const bool storage = IsStorageImageBinding(desc->type);
-#if defined(NDEBUG)
-  if (storage)
-#endif
-    for (const auto &view : values) {
-      auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
-#if !defined(NDEBUG)
-      if (!image || image->DeviceIdentity() != device_)
-        return false;
-#endif
-      if (storage && !image->SupportsStorage())
-        return false;
-    }
-  return WriteBinding(version_, binding_index, first_element, values);
+  auto values = ResolveImageBindings(images, desc->type);
+  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
 }
 
 bool D3D12BindingGroupImpl::BindResource(uint32_t binding,

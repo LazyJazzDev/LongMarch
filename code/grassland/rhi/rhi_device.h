@@ -39,8 +39,9 @@ class IDevice : public IObject {
   // Compute-stage subgroup vote and basic lane operations; portable code must have a fallback.
   virtual bool SupportComputeSubgroupVote() const = 0;
 
-  // Independent 2D color target, also usable for transfer/clear commands.
   virtual IImage *CreateImage(const ImageDesc &desc) = 0;
+  // Returns an owned view of an independent image. Swapchain frames cannot be viewed.
+  virtual IImageView *CreateImageView(IImage *image, const ImageViewDesc &desc = {}) = 0;
   virtual ISampler *CreateSampler(const SamplerDesc &desc = {}) = 0;
   virtual IBindingGroup *CreateBindingGroup(const BindingLayoutDesc &layout) = 0;
   virtual IBuffer *CreateBuffer(const BufferDesc &desc) = 0;

@@ -1,7 +1,5 @@
 #include "grassland/rhi/backend/vulkan/vulkan_render_target_pool.h"
 
-#include "grassland/rhi/backend/vulkan/vulkan_image.h"
-
 namespace grassland::rhi::backend::vulkan {
 VulkanRenderTargetPool::VulkanRenderTargetPool(VkDevice device) : device_(device) {
 }
@@ -79,15 +77,16 @@ VkRenderPass VulkanRenderTargetPool::RenderPass(const std::vector<ImageFormat> &
 VkFramebuffer VulkanRenderTargetPool::Framebuffer(VkRenderPass pass,
                                                   VkExtent2D extent,
                                                   const Views &views,
-                                                  const RenderingInfo &info) {
+                                                  uint32_t count) {
   std::lock_guard<std::mutex> lock(mutex_);
+  // Validated views are distinct, determine the extent, and allow compatible load/store variants.
   auto [it, inserted] = framebuffers_.try_emplace(views);
   auto &entry = it->second;
   if (!inserted)
     return entry.framebuffer;
   VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
   create.renderPass = pass;
-  create.attachmentCount = uint32_t(info.color_attachments.size()) + (info.depth_stencil.image != nullptr);
+  create.attachmentCount = count;
   create.pAttachments = views.data();
   create.width = extent.width;
   create.height = extent.height;
@@ -96,46 +95,36 @@ VkFramebuffer VulkanRenderTargetPool::Framebuffer(VkRenderPass pass,
     framebuffers_.erase(it);
     return VK_NULL_HANDLE;
   }
-  // Several attachments can select different slices of the same image.
-  size_t count = 0;
-  auto link = [&](IImage *attachment) {
-    auto image = rhi::QueryInterfacePtr<IVulkanImage>(attachment)->NativeImage();
-    auto &links = by_image_[image];
-    if (!links.empty() && links.back().framebuffer == it)
-      return;
-    entry.attachments[count] = {image, links.size()};
-    links.push_back({it, count++});
-  };
-  for (const auto &color : info.color_attachments)
-    link(color.color_attachment);
-  if (info.depth_stencil.image)
-    link(info.depth_stencil.image);
+  for (size_t i = 0; i < count; ++i) {
+    auto &links = by_view_[views[i]];
+    entry.slots[i] = links.size();
+    links.push_back({it, i});
+  }
   return entry.framebuffer;
 }
 
-void VulkanRenderTargetPool::Retire(VkImage image) {
+void VulkanRenderTargetPool::Retire(VkImageView view) {
   std::lock_guard<std::mutex> lock(mutex_);
-  auto retired = by_image_.extract(image);
+  auto retired = by_view_.extract(view);
   if (retired.empty())
     return;
   for (const auto &link : retired.mapped()) {
-    auto &entry = link.framebuffer->second;
-    for (const auto &[other, slot] : entry.attachments) {
-      if (!other)
-        break;
-      if (other == image)
+    auto &[views, entry] = *link.framebuffer;
+    for (size_t i = 0; i < views.size() && views[i]; ++i) {
+      if (i == link.attachment)
         continue;
-      // Fill the hole with the last link so even a shared depth image needs no scan.
-      auto it = by_image_.find(other);
+      // Fill the hole with the last link so even a shared depth view needs no scan.
+      auto it = by_view_.find(views[i]);
       auto &links = it->second;
+      const auto slot = entry.slots[i];
       if (slot != links.size() - 1) {
         auto &moved = links[slot];
         moved = links.back();
-        moved.framebuffer->second.attachments[moved.attachment].slot = slot;
+        moved.framebuffer->second.slots[moved.attachment] = slot;
       }
       links.pop_back();
       if (links.empty())
-        by_image_.erase(it);
+        by_view_.erase(it);
     }
     vkDestroyFramebuffer(device_, entry.framebuffer, nullptr);
     framebuffers_.erase(link.framebuffer);

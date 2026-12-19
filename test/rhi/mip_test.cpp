@@ -1641,23 +1641,136 @@ TEST(RhiVulkanImageView, RetiresOnlyDependentFramebuffers) {
   ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4});
   ASSERT_TRUE(queue && layers && left && right && unused && depth);
 
-  // Drop each recording before releasing any image so retirement is synchronous.
-  auto record = [&](IImage *first, IImage *second, uint32_t slice = 0) {
-    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-    RenderingInfo info{{{first}, {second}}, {depth.Get()}};
-    info.color_attachments[1].slice = slice;
-    return commands && commands->CmdBeginRendering(info) && commands->CmdEndRendering();
+  auto layer = [&](uint32_t index) -> ObjPtr<IImageView> {
+    return device->CreateImageView(layers.Get(),
+                                   {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {0, 1, index, 1}});
   };
-  ASSERT_TRUE(record(layers.Get(), layers.Get(), 1));
-  ASSERT_TRUE(record(layers.Get(), left.Get()));
-  ASSERT_TRUE(record(left.Get(), right.Get()));
+  auto first = layer(0);
+  auto second = layer(1);
+  ASSERT_TRUE(first && second);
+  ColorAttachmentInfo a{}, b{};
+  a.view = first.Get();
+  b.view = second.Get();
+  auto record = [&](ColorAttachmentInfo x, ColorAttachmentInfo y) {
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    RenderingInfo info{{x, y}, {depth.Get()}};
+    if (!commands || !commands->CmdBeginRendering(info) || !commands->CmdEndRendering())
+      return ObjPtr<ICommandContext>{};
+    return commands;
+  };
+  ASSERT_TRUE(record(a, b));
+  ASSERT_TRUE(record(a, {left.Get()}));
+  ASSERT_TRUE(record(b, {right.Get()}));
+  ASSERT_TRUE(record({left.Get()}, {right.Get()}));
+  a.load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  auto held = record(a, b);
+  ASSERT_TRUE(held);
+  first.Release();
   unused.Release();
-  ASSERT_TRUE(record(layers.Get(), layers.Get(), 1));
+  // Abandoning this recording retires two framebuffers without retiring the other layer.
+  held.Release();
+  ASSERT_TRUE(record(b, {right.Get()}));
+  second.Release();
   layers.Release();
-  ASSERT_TRUE(record(left.Get(), right.Get()));
+  ASSERT_TRUE(record({left.Get()}, {right.Get()}));
   depth.Release();
   left.Release();
   right.Release();
+}
+
+TEST(RhiVulkanImageView, ReusesImplicitLayersWithinRecording) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 2});
+  ASSERT_TRUE(queue && image);
+  for (int recording = 0; recording < 2; ++recording) {
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    RenderingInfo pass{{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR}}};
+    for (uint32_t i = 0; i < 16; ++i) {
+      pass.color_attachments[0].slice = i % 2;
+      ASSERT_TRUE(commands->CmdBeginRendering(pass) && commands->CmdEndRendering());
+    }
+  }
+}
+
+TEST(RhiVulkanImageView, SubmissionRetainsSelectedAttachment) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> array = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 2, 2});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4});
+  ASSERT_TRUE(queue && array && depth);
+  ObjPtr<IImageView> layer =
+      device->CreateImageView(array.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 1, 1, 1}});
+  ObjPtr<IImageView> z =
+      device->CreateImageView(depth.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT});
+  ASSERT_TRUE(layer && z);
+  array.Release();
+  depth.Release();
+  ColorAttachmentInfo target{nullptr, ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {{1, 0, 0, 1}}};
+  target.view = layer.Get();
+  RenderingInfo info{{target}};
+  info.depth_stencil.view = z.Get();
+  info.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && commands->CmdBeginRendering(info));
+  z.Release();
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ObjPtr<IDownloadToken> read = commands->CmdDownloadImage(layer->BorrowedImage(), {0, 0, 1, 1, 1, 1});
+  ASSERT_TRUE(read);
+  layer.Release();
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  commands.Release();
+  ASSERT_TRUE(done && done->WaitHost());
+  uint32_t pixel{};
+  ASSERT_TRUE(read->CopyTo(&pixel, sizeof(pixel)));
+  EXPECT_EQ(pixel, 0xff0000ffu);
+}
+
+TEST(RhiVulkanImageView, PreservesExplicitViewTypesAndBindings) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 6});
+  ASSERT_TRUE(layers);
+  auto create = [&](ImageViewType type, uint32_t base = 0, uint32_t count = 6) -> ObjPtr<IImageView> {
+    return device->CreateImageView(layers.Get(), {type, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, base, count}});
+  };
+  auto native = [](IImageView *view) {
+    auto vulkan = QueryInterfacePtr<backend::vulkan::IVulkanImageView>(view);
+    return vulkan ? vulkan->NativeView() : VK_NULL_HANDLE;
+  };
+  auto array = create(IMAGE_VIEW_TYPE_2D_ARRAY);
+  auto cube = create(IMAGE_VIEW_TYPE_CUBE);
+  auto slice = create(IMAGE_VIEW_TYPE_2D, 2, 1);
+  auto slice_array = create(IMAGE_VIEW_TYPE_2D_ARRAY, 2, 1);
+  ASSERT_TRUE(array && cube && slice && slice_array);
+  ASSERT_TRUE(native(array.Get()) && native(cube.Get()) && native(slice.Get()) && native(slice_array.Get()));
+  EXPECT_NE(native(array.Get()), native(cube.Get()));
+  EXPECT_NE(native(slice.Get()), native(slice_array.Get()));
+  auto cubes = create(IMAGE_VIEW_TYPE_CUBE_ARRAY);
+  ASSERT_EQ(bool(cubes), SupportsCubeArrays(device.Get()));
+  if (cubes) {
+    EXPECT_NE(native(cubes.Get()), native(array.Get()));
+    EXPECT_NE(native(cubes.Get()), native(cube.Get()));
+  }
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBE}}});
+  ASSERT_TRUE(group && group->BindResource(0, cube.Get()));
+  auto bindings = QueryInterfacePtr<backend::vulkan::IVulkanBindingGroup>(group.Get());
+  ASSERT_TRUE(bindings);
+  auto handle = native(cube.Get());
+  cube.Release();
+  auto retained = QueryInterfacePtr<IImageView>(bindings->CurrentVersion()->GetReferences()[0][0].Get());
+  ASSERT_TRUE(retained);
+  EXPECT_EQ(native(retained.Get()), handle);
+  EXPECT_EQ(retained->BorrowedImage(), layers.Get());
 }
 
 TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
@@ -1665,28 +1778,6 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
-  ObjPtr<IImage> layers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 6});
-  ASSERT_TRUE(layers);
-  auto array_image = QueryInterfacePtr<backend::vulkan::IVulkanImage>(layers.Get());
-  ASSERT_TRUE(array_image);
-  const auto array = array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
-  const auto cube = array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_CUBE);
-  ASSERT_TRUE(array && cube);
-  EXPECT_NE(array, cube);
-  const auto slice = array_image->BindingView(0, 1, 2, 1, VK_IMAGE_VIEW_TYPE_2D);
-  ASSERT_NE(slice, VK_NULL_HANDLE);
-  const auto slice_array = array_image->BindingView(0, 1, 2, 1, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
-  ASSERT_NE(slice_array, VK_NULL_HANDLE);
-  EXPECT_EQ(slice_array, array_image->AttachmentView(0, 2));
-  EXPECT_NE(slice, slice_array);
-  EXPECT_EQ(slice, array_image->BindingView(0, 1, 2, 1, VK_IMAGE_VIEW_TYPE_2D));
-  if (SupportsCubeArrays(device.Get())) {
-    const auto cubes = array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
-    ASSERT_NE(cubes, VK_NULL_HANDLE);
-    EXPECT_NE(cubes, array);
-    EXPECT_NE(cubes, cube);
-  }
-  EXPECT_EQ(cube, array_image->BindingView(0, 1, 0, 6, VK_IMAGE_VIEW_TYPE_CUBE));
   for (uint32_t levels : {1u, 4u}) {
     ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, levels});
     ASSERT_TRUE(image);
@@ -1696,10 +1787,8 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
     ASSERT_NE(full, VK_NULL_HANDLE);
     EXPECT_EQ(full, native->BindingView(0, levels));
     EXPECT_EQ(native->AttachmentView(), native->BindingView(0, 1));
-#if !defined(NDEBUG)
     EXPECT_EQ(native->BindingView(levels, 1), VK_NULL_HANDLE);
     EXPECT_EQ(native->BindingView(0, levels + 1), VK_NULL_HANDLE);
-#endif
     BindingLayoutDesc layout{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
     auto selected = native->BindingView(levels - 1, 1);
     ASSERT_NE(selected, VK_NULL_HANDLE);
@@ -1715,7 +1804,16 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
     EXPECT_EQ(selected, native->BindingView(levels - 1, 0));
     if (levels > 1) {
       EXPECT_NE(full, selected);
-      EXPECT_NE(native->BindingView(1, 1), native->BindingView(1, 2));
+      EXPECT_EQ(selected, native->AttachmentView(levels - 1));
+      EXPECT_EQ(native->BindingView(1, 2), VK_NULL_HANDLE);
+      ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+      ASSERT_TRUE(group && group->BindResource(0, ImageView{image.Get(), 1, 2}));
+      auto bindings = QueryInterfacePtr<backend::vulkan::IVulkanBindingGroup>(group.Get());
+      ASSERT_TRUE(bindings);
+      auto range = QueryInterfacePtr<IImageView>(bindings->CurrentVersion()->GetReferences()[0][0].Get());
+      ASSERT_TRUE(range);
+      EXPECT_EQ(range->GetDesc().range.base_mip, 1u);
+      EXPECT_EQ(range->GetDesc().range.mip_count, 2u);
     }
     // All cache paths retain their handles across ownership transfer and reset.
     backend::vulkan::VulkanImageViews views;
@@ -1727,7 +1825,6 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
     std::vector<VkImageView> singles;
     for (uint32_t mip = 0; mip < levels; ++mip)
       singles.push_back(views.Binding(mip, 1));
-    auto range = levels > 1 ? views.Binding(1, 2) : complete;
     backend::vulkan::VulkanImageViews moved(std::move(views));
     views = std::move(moved);
     moved.Reset();
@@ -1737,8 +1834,6 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
       ASSERT_NE(singles[mip], VK_NULL_HANDLE);
       EXPECT_EQ(views.Binding(mip, 1), singles[mip]);
     }
-    if (levels > 1)
-      EXPECT_EQ(views.Binding(1, 2), range);
     views.Reset();
     EXPECT_EQ(views.Attachment(), VK_NULL_HANDLE);
     EXPECT_EQ(views.Binding(), VK_NULL_HANDLE);

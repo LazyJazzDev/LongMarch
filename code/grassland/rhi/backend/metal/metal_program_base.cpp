@@ -80,7 +80,7 @@ static bool CompileMetal(const IShader *shader,
         binding.binding = b.binding;
         binding.count = b.count;
         binding.msl_buffer = binding.msl_texture = binding.msl_sampler = index;
-        // SPIRV-Cross keeps storage images in each argument buffer on macOS (both tiers).
+        // Only Tier 2 macOS layouts can reach this point with writable textures.
         // Our iOS Tier 1 target uses a single table of discrete texture slots across groups.
         if (settings.ios && IsStorageImageBinding(b.type)) {
           for (uint32_t element = 0; element < b.count; ++element) {

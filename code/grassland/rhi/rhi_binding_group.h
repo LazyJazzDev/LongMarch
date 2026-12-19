@@ -1,12 +1,11 @@
 ﻿#pragma once
-#include "grassland/rhi/rhi_object.h"
+#include "grassland/rhi/rhi_image.h"
 #include "grassland/rhi/rhi_sampler.h"
 
 LONGMARCH_RHI_INTERFACE(grassland::rhi::IBindingGroup, grassland::rhi::IObject, "a243da26-9b4a-49c3-8ec5-b00ed6ff1b79")
 
 namespace grassland::rhi {
 class IBuffer;
-class IImage;
 class ITopLevelAccelerationStructure;
 
 typedef enum {
@@ -92,6 +91,8 @@ class IBindingGroup : public IObject {
                             const std::vector<ITopLevelAccelerationStructure *> &structures,
                             uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) = 0;
+  // Explicit views must match both the slot's shape and its sampled/storage usage.
+  virtual bool BindResource(uint32_t binding, const std::vector<IImageView *> &views, uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) = 0;
 
@@ -99,6 +100,7 @@ class IBindingGroup : public IObject {
   bool BindResource(uint32_t binding, IBuffer *buffer);
   bool BindResource(uint32_t binding, const BufferView &buffer);
   bool BindResource(uint32_t binding, IImage *image);
+  bool BindResource(uint32_t binding, IImageView *view);
   bool BindResource(uint32_t binding, const ImageView &image);
   bool BindResource(uint32_t binding, ISampler *sampler);
   bool BindResource(uint32_t binding, ITopLevelAccelerationStructure *structure);

@@ -157,6 +157,73 @@ TEST_P(RhiPCF, ComparisonOperatorsUseReferenceAgainstDepth) {
   }
 }
 
+TEST_P(RhiPCF, LateBindingSamplesPreviousDepthAndPreservesUntouchedMip) {
+  ObjPtr<IQueue> queue = device_->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> depth = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 1, 1});
+  ObjPtr<IImage> texture = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_SFLOAT, 2, 2, 1, 2});
+  ObjPtr<IImage> target = device_->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_SFLOAT, 1, 1});
+  ASSERT_TRUE(queue && depth && texture && target);
+  // Populate both mips in another recording. The first binding below only sees mip 1.
+  const float base[]{.125f, 0.f, 0.f, 0.f}, mip = .25f;
+  ObjPtr<ICommandContext> upload = queue->CreateCommandContext();
+  ASSERT_TRUE(upload && upload->CmdUploadImage(texture.Get(), base, 2 * sizeof(float)));
+  ASSERT_TRUE(upload->CmdUploadImage(texture.Get(), &mip, sizeof(float), 1));
+  ObjPtr<ISubmissionToken> ready = upload->Submit();
+  ASSERT_TRUE(ready && ready->WaitHost());
+
+  const std::string source = R"(
+    RHI_TEXTURE2D(0,0,float,depth);
+    RHI_TEXTURE2D(0,1,float,plane);
+    float4 VSMain(uint id:SV_VertexID):SV_Position {
+      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, .5, 1);
+    }
+    float PSMain():SV_Target0 { return depth.Load(int3(0,0,0)) + plane.Load(int3(0,0,0)); }
+  )";
+  ObjPtr<IShader> vs = device_->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device_->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  BindingLayoutDesc layout{
+      {{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}, {1, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}}};
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.color_formats = {IMAGE_FORMAT_R32_SFLOAT};
+  desc.pipeline_layout = {{layout}};
+  ObjPtr<IProgram> program = device_->CreateProgram(desc);
+  ObjPtr<IBindingGroup> group = device_->CreateBindingGroup(layout);
+  ASSERT_TRUE(program && group && group->BindResource(0, depth.Get()));
+  ASSERT_TRUE(group->BindResource(1, ImageView{texture.Get(), 1, 1}));
+
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  RenderingInfo clear;
+  ObjPtr<IImageView> attachment =
+      device_->CreateImageView(depth.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT});
+  ASSERT_TRUE(attachment);
+  clear.depth_stencil.view = attachment.Get();
+  clear.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  clear.depth_stencil.clear_value.depth = .5f;
+  ASSERT_TRUE(commands && commands->CmdBeginRendering(clear));
+  attachment.Release();
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBeginRendering({{{target.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE}}}));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 1, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 1, 1}));
+  ASSERT_TRUE(commands->CmdDraw(3));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  // Transition mip 0 by itself so no other mip can contribute a source stage.
+  ObjPtr<IDownloadToken> untouched = commands->CmdDownloadImage(texture.Get(), {0, 0, 1, 1});
+  ObjPtr<IDownloadToken> drawn = commands->CmdDownloadImage(target.Get());
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(untouched && drawn && done && done->WaitHost());
+  float value{};
+  ASSERT_TRUE(untouched->CopyTo(&value, sizeof(value)));
+  EXPECT_FLOAT_EQ(value, base[0]);
+  ASSERT_TRUE(drawn->CopyTo(&value, sizeof(value)));
+  EXPECT_FLOAT_EQ(value, .75f);
+}
+
 TEST_P(RhiPCF, BindsNonOverlappingDepthMipBeforeAndDuringRendering) {
   if (device_->GetPhysicalDevice().format_features[IMAGE_FORMAT_D32_SFLOAT].max_mip_levels < 2)
     GTEST_SKIP() << "D32 mip chains are unavailable.";

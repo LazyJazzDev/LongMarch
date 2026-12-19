@@ -16,29 +16,38 @@ VulkanAllocatedImageImpl::VulkanAllocatedImageImpl(IVulkanDevice *device, ImageD
 
 VulkanAllocatedImageImpl::~VulkanAllocatedImageImpl() {
   if (image_) {
-    if (auto pool = device_->RenderTargets())
-      pool->Retire(image_);
-    views_.Reset();
+    views_.Reset(device_->RenderTargets());
     vmaDestroyImage(device_->Allocator(), image_, allocation_);
   }
 }
 
-VkImageView VulkanAllocatedImageImpl::AttachmentView(uint32_t mip, uint32_t slice) {
-  if (!mip && IsSingleLayer2D(desc_))
-    return views_.Attachment();
-  if (!(usage_ & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
-    return VK_NULL_HANDLE;
-  return views_.Binding(mip, 1, slice, 1);
+bool VulkanAllocatedImageImpl::SupportsView(const ImageViewDesc &desc) const {
+  if ((desc.type == IMAGE_VIEW_TYPE_CUBE || desc.type == IMAGE_VIEW_TYPE_CUBE_ARRAY) && !cube_compatible_)
+    return false;
+  switch (desc.usage) {
+    case IMAGE_VIEW_USAGE_SAMPLED:
+      return (usage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+    case IMAGE_VIEW_USAGE_STORAGE:
+      return SupportsStorage();
+    case IMAGE_VIEW_USAGE_COLOR_ATTACHMENT:
+      return (usage_ & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+    case IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT:
+      return (usage_ & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    default:
+      return false;
+  }
 }
 
-VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip,
-                                                  uint32_t mip_count,
-                                                  uint32_t base_layer,
-                                                  uint32_t layer_count,
-                                                  VkImageViewType type) {
-  if ((type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && !cube_compatible_)
+VkImageView VulkanAllocatedImageImpl::AttachmentView(uint32_t mip) {
+  if (!IsSingleLayer2D(desc_))
     return VK_NULL_HANDLE;
-  return views_.Binding(base_mip, mip_count, base_layer, layer_count, type);
+  if (!mip)
+    return views_.Attachment();
+  return (usage_ & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? views_.Binding(mip, 1) : VK_NULL_HANDLE;
+}
+
+VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip, uint32_t mip_count) {
+  return views_.Binding(base_mip, mip_count);
 }
 
 bool VulkanAllocatedImageImpl::IsValid() const {

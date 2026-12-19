@@ -17,6 +17,7 @@
 #include "grassland/rhi/backend/metal/metal_compute_program.h"
 #include "grassland/rhi/backend/metal/metal_diagnostics.h"
 #include "grassland/rhi/backend/metal/metal_download_token.h"
+#include "grassland/rhi/backend/metal/metal_image_view.h"
 #include "grassland/rhi/backend/metal/metal_program.h"
 #include "grassland/rhi/backend/metal/metal_queue.h"
 #include "grassland/rhi/backend/metal/metal_swap_chain_image.h"
@@ -408,8 +409,9 @@ bool MetalCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group)
   for (size_t binding = 0; binding < version->GetLayout().bindings.size(); ++binding) {
     const auto type = version->GetLayout().bindings[binding].type;
     if (IsImageBinding(type)) {
-      for (const auto &image : version->GetReferences()[binding]) {
-        if (!rhi::QueryInterfacePtr<IMetalImage>(image.Get()).Get()->SupportsQueue(OwnerQueue())) {
+      for (const auto &reference : version->GetReferences()[binding]) {
+        auto image = rhi::QueryInterfacePtr<IMetalImage>(BoundImage(reference.Get()));
+        if (!image || !image->SupportsQueue(OwnerQueue())) {
           recording_failed_ = true;
           return false;
         }
@@ -552,16 +554,25 @@ void MetalCommandContextImpl::ApplyScissor() {
   encoder_->setScissorRect(MTL::ScissorRect{x, y, right - x, bottom - y});
 }
 
-bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
+bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
   if (!RequireGraphicsQueue())
     return false;
-  if (sealed_ || encoder_ || !ValidateRendering(info, target_width_, target_height_)) {
+  RenderingInfo storage;
+  const auto *resolved = ResolveRendering(input, storage, target_width_, target_height_);
+  if (sealed_ || encoder_ || !resolved) {
     recording_failed_ = true;
     return false;
   }
+  const auto &info = *resolved;
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto pass = MTL::RenderPassDescriptor::renderPassDescriptor();
-  auto attachment = [&](IImage *image) -> MTL::Texture * {
+  auto attachment = [&](IImage *image, IImageView *view) -> MTL::Texture * {
+    if (view) {
+      auto native = rhi::QueryInterfacePtr<IMetalImageView>(view);
+      if (!native || native->Owner() != device_ || !RetainResource(view))
+        return nullptr;
+      return native->NativeTexture();
+    }
     auto native = rhi::QueryInterfacePtr<IMetalImage>(image);
     if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()) ||
         !RetainResource(native.Get()))
@@ -575,7 +586,7 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
 
   for (size_t i = 0; i < info.color_attachments.size(); ++i) {
     const auto &a = info.color_attachments[i];
-    auto texture = attachment(a.color_attachment);
+    auto texture = attachment(a.color_attachment, a.view);
     if (!texture) {
       recording_failed_ = true;
       return false;
@@ -586,9 +597,10 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
 #endif
     auto color = pass->colorAttachments()->object(i);
     color->setTexture(texture);
-    if (a.mip_level)
+    // An explicit texture view already starts at the selected mip and slice.
+    if (!a.view && a.mip_level)
       color->setLevel(a.mip_level);
-    if (a.slice)
+    if (!a.view && a.slice)
       color->setSlice(a.slice);
     color->setLoadAction(loads[a.load_op]);
     color->setStoreAction(store(a.store_op));
@@ -598,7 +610,7 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
 
   const auto &ds = info.depth_stencil;
   if (ds.image) {
-    auto texture = attachment(ds.image);
+    auto texture = attachment(ds.image, ds.view);
     if (!texture) {
       recording_failed_ = true;
       return false;

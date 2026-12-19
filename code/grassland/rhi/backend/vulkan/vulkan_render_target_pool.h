@@ -18,18 +18,13 @@ class VulkanRenderTargetPool final {
   VkRenderPass RenderPass(const std::vector<ImageFormat> &colors,
                           ImageFormat depth,
                           const RenderingInfo *operations = nullptr);
-  VkFramebuffer Framebuffer(VkRenderPass pass, VkExtent2D extent, const Views &views, const RenderingInfo &info);
-  void Retire(VkImage image);
+  VkFramebuffer Framebuffer(VkRenderPass pass, VkExtent2D extent, const Views &views, uint32_t count);
+  void Retire(VkImageView view);
 
  private:
-  // Each distinct attachment and its reverse link store each other's index.
-  struct Attachment {
-    VkImage image;
-    size_t slot;
-  };
-
+  // The key stores views in attachment order. Each slot indexes that view's reverse links.
   struct Entry {
-    std::array<Attachment, 9> attachments{};
+    std::array<size_t, 9> slots{};
     VkFramebuffer framebuffer{};
   };
 
@@ -45,7 +40,7 @@ class VulkanRenderTargetPool final {
   std::map<std::vector<int>, VkRenderPass> passes_;
   // Contexts retain the images. Retire destroys dependent framebuffers before their views.
   Framebuffers framebuffers_;
-  std::unordered_map<VkImage, std::vector<Link>> by_image_;
+  std::unordered_map<VkImageView, std::vector<Link>> by_view_;
 };
 
 }  // namespace grassland::rhi::backend::vulkan

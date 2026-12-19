@@ -20,11 +20,15 @@ VulkanSwapChainImageImpl::VulkanSwapChainImageImpl(ImageDesc desc,
 VulkanSwapChainImageImpl::~VulkanSwapChainImageImpl() {
 }
 
-VkImageView VulkanSwapChainImageImpl::AttachmentView(uint32_t, uint32_t) {
-  return attachment_;
+bool VulkanSwapChainImageImpl::SupportsView(const ImageViewDesc &) const {
+  return false;
 }
 
-VkImageView VulkanSwapChainImageImpl::BindingView(uint32_t, uint32_t, uint32_t, uint32_t, VkImageViewType) {
+VkImageView VulkanSwapChainImageImpl::AttachmentView(uint32_t mip) {
+  return mip ? VK_NULL_HANDLE : attachment_;
+}
+
+VkImageView VulkanSwapChainImageImpl::BindingView(uint32_t, uint32_t) {
   return VK_NULL_HANDLE;
 }
 

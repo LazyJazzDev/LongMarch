@@ -353,6 +353,186 @@ TEST_P(RhiImage, HDRUploadUsesFullPixelStrideAndRenderingPreservesHighlights) {
   }
 }
 
+TEST_P(RhiImage, ExplicitViewNormalizesAndRetainsImage) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 7, 4});
+  ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 3});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4});
+  ASSERT_TRUE(image && volume && depth);
+  const auto sampled = IMAGE_VIEW_USAGE_SAMPLED;
+  const auto storage = IMAGE_VIEW_USAGE_STORAGE;
+  const auto color = IMAGE_VIEW_USAGE_COLOR_ATTACHMENT;
+  const auto ds = IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT;
+  auto rejects = [&](IImage *target, const ImageViewDesc &desc) {
+    EXPECT_FALSE(ObjPtr<IImageView>(device->CreateImageView(target, desc)));
+  };
+  rejects(nullptr, {});
+  rejects(image.Get(), {});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_CUBE, sampled, {0, 1, 0, 5}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_CUBE, storage, {0, 1, 1, 6}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_CUBE_ARRAY, sampled, {0, 1, 0, 7}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, storage, {0, 2, 0, 1}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, color, {0, 1, 0, 2}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, ds, {0, 1, 0, 1}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D_ARRAY, sampled, {1, UINT32_MAX}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D_ARRAY, sampled, {0, 1, 2, UINT32_MAX}});
+  rejects(volume.Get(), {IMAGE_VIEW_TYPE_3D, sampled, {0, 1, 1, 1}});
+  rejects(volume.Get(), {IMAGE_VIEW_TYPE_3D, color});
+  rejects(depth.Get(), {IMAGE_VIEW_TYPE_2D, color});
+  rejects(depth.Get(), {IMAGE_VIEW_TYPE_2D, storage});
+  ObjPtr<IImageView> view = device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_CUBE, sampled, {1, 0, 1}});
+  ObjPtr<IImageView> slice = device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, color, {1, 0, 6}});
+  ObjPtr<IImageView> texture = device->CreateImageView(volume.Get(), {IMAGE_VIEW_TYPE_3D});
+  ASSERT_TRUE(view && slice && texture);
+  EXPECT_EQ(texture->GetDesc().range.layer_count, 1u);
+  EXPECT_EQ(slice->GetDesc().range.mip_count, 1u);
+  EXPECT_EQ(view->GetDesc().range.mip_count, 3u);
+  EXPECT_EQ(view->GetDesc().range.layer_count, 6u);
+  EXPECT_EQ(view->BorrowedImage(), image.Get());
+  ObjPtr<IObject> identity = view->QueryInterface<IObject>();
+  ASSERT_TRUE(identity);
+  EXPECT_EQ(QueryInterfacePtr<IImageView>(identity.Get()).Get(), view.Get());
+  EXPECT_FALSE(QueryInterfacePtr<IImage>(identity.Get()));
+  identity.Release();
+  slice.Release();
+  image.Release();
+  EXPECT_EQ(view->BorrowedImage()->GetDesc().depth_or_layers, 7u);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBE}}});
+  ASSERT_TRUE(group && group->BindResource(0, view.Get()));
+  EXPECT_FALSE(group->BindResource(0, texture.Get()));
+}
+
+TEST_P(RhiImage, ExplicitViewArraySnapshotsAndFailedUpdates) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ObjPtr<IDevice> other = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device && other);
+  Track(device.Get());
+  if (!device->GetPhysicalDevice().format_features[IMAGE_FORMAT_R32_UINT].storage)
+    GTEST_SKIP() << "R32_UINT storage images are unavailable.";
+  ObjPtr<IImage> source = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 1, 1, 2});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 1, 1});
+  ObjPtr<IImage> foreign = other->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 1, 1});
+  ASSERT_TRUE(source && target && foreign);
+  EXPECT_FALSE(ObjPtr<IImageView>(device->CreateImageView(foreign.Get())));
+  ObjPtr<IImageView> a =
+      device->CreateImageView(source.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, 0, 1}});
+  ObjPtr<IImageView> b =
+      device->CreateImageView(source.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, 1, 1}});
+  ObjPtr<IImageView> out = device->CreateImageView(target.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_STORAGE});
+  ObjPtr<IImageView> wrong = other->CreateImageView(foreign.Get());
+  ASSERT_TRUE(a && b && out && wrong);
+  ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
+    RHI_TEXTURE2D_ARRAY(0,0,uint,inputs);
+    RHI_RW_TEXTURE2D(0,1,uint,outputImage);
+    [numthreads(1,1,1)] void Main() {
+      outputImage[uint2(0,0)] = inputs[0].Load(int3(0,0,0)) * 10 + inputs[1].Load(int3(0,0,0));
+    }
+  )",
+                                                          "Main", SHADER_STAGE_COMPUTE);
+  ASSERT_TRUE(shader);
+  BindingLayoutDesc layout{
+      {{0, BINDING_TEXTURE2D, 2, SHADER_VISIBILITY_COMPUTE}, {1, BINDING_RW_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
+  ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(program && group && queue);
+  auto *first = a.Get();
+  auto *second = b.Get();
+  using Views = std::vector<IImageView *>;
+  ASSERT_TRUE(group->BindResource(0, Views{first, second}));
+  ASSERT_TRUE(group->BindResource(1, out.Get()));
+  EXPECT_FALSE(group->BindResource(0, Views{second, wrong.Get()}));
+  EXPECT_FALSE(group->BindResource(0, Views{second, nullptr}));
+  EXPECT_FALSE(group->BindResource(0, out.Get()));
+  EXPECT_FALSE(group->BindResource(1, first));
+  source.Release();
+  a.Release();
+  b.Release();
+  // The two slots are now the only owners. Swap twice without losing either view.
+  ASSERT_TRUE(group->BindResource(0, Views{second, first}));
+  ASSERT_TRUE(group->BindResource(0, Views{first, second}));
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  const uint32_t x = 2, y = 7;
+  ASSERT_TRUE(commands && commands->CmdUploadImage(first->BorrowedImage(), &x, sizeof(x), 0, 0));
+  ASSERT_TRUE(commands->CmdUploadImage(second->BorrowedImage(), &y, sizeof(y), 0, 1));
+  ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(group->BindResource(0, Views{second}, 0));
+  EXPECT_FALSE(group->BindResource(0, Views{first, wrong.Get()}));
+  ASSERT_TRUE(commands->CmdDispatch(1));
+  ObjPtr<IDownloadToken> before = commands->CmdDownloadImage(target.Get());
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()) && commands->CmdDispatch(1));
+  ObjPtr<IDownloadToken> after = commands->CmdDownloadImage(target.Get());
+  group.Release();
+  out.Release();
+  target.Release();
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(before && after && done && done->WaitHost());
+  uint32_t value{};
+  ASSERT_TRUE(before->CopyTo(&value, sizeof(value)));
+  EXPECT_EQ(value, 27u);
+  ASSERT_TRUE(after->CopyTo(&value, sizeof(value)));
+  EXPECT_EQ(value, 77u);
+}
+
+TEST_P(RhiImage, ExplicitViewAttachmentsSelectSingleSubresources) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 2});
+  ASSERT_TRUE(queue && image);
+  ObjPtr<IImageView> color =
+      device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 1, 1, 1}});
+  ObjPtr<IImageView> sampled =
+      device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {1, 1, 1, 1}});
+  ASSERT_TRUE(color && sampled);
+  RenderingInfo info;
+  auto &attachment = info.color_attachments.emplace_back();
+  attachment.load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  attachment.clear_value = {1.f, 0.f, 0.f, 1.f};
+  auto reject = [&] {
+    ObjPtr<ICommandContext> invalid = queue->CreateCommandContext();
+    ASSERT_TRUE(invalid);
+    EXPECT_FALSE(invalid->CmdBeginRendering(info));
+    EXPECT_FALSE(ObjPtr<ISubmissionToken>(invalid->Submit()));
+  };
+  attachment.view = sampled.Get();
+  reject();
+  attachment.view = color.Get();
+  attachment.color_attachment = image.Get();
+  reject();
+  attachment.color_attachment = nullptr;
+  attachment.slice = 1;
+  reject();
+  attachment.slice = 0;
+  sampled.Release();
+  image.Release();
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands && commands->CmdClearImage({color->BorrowedImage(), 1, 1}, {0.f, 1.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdBeginRendering(info));
+  auto *borrowed = color->BorrowedImage();
+  color.Release();
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ObjPtr<IDownloadToken> selected = commands->CmdDownloadImage(borrowed, {0, 0, 1, 1, 1, 1});
+  ObjPtr<IDownloadToken> sibling = commands->CmdDownloadImage(borrowed, {0, 0, 1, 1, 1, 0});
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(selected && sibling && done && done->WaitHost());
+  uint32_t value{};
+  ASSERT_TRUE(selected->CopyTo(&value, sizeof(value)));
+  EXPECT_EQ(value, 0xff0000ffu);
+  ASSERT_TRUE(sibling->CopyTo(&value, sizeof(value)));
+  EXPECT_EQ(value, 0xff00ff00u);
+}
+
 TEST_P(RhiImage, StorageUsageFollowsNativeFormatSupport) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
@@ -550,6 +730,9 @@ TEST_P(RhiImage, PresentImageUsesTheSelectedSwapChainEncoding) {
     SCOPED_TRACE(ColorSpaceName(space));
     ObjPtr<IImage> frame = window->GetNextImage();
     ASSERT_TRUE(frame);
+    EXPECT_FALSE(ObjPtr<IImageView>(device->CreateImageView(frame.Get())));
+    EXPECT_FALSE(ObjPtr<IImageView>(
+        device->CreateImageView(frame.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT})));
     ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
     ASSERT_TRUE(commands->CmdClearImage(source.Get(), {0.1f, 0.3f, 0.7f, 1.0f}));
     ASSERT_TRUE(commands->CmdPresentImage(window.Get(), source.Get(), COLOR_SPACE_BT709_LINEAR));

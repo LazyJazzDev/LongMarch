@@ -33,6 +33,8 @@ struct ColorAttachmentInfo {
   // Render to a single 2D mip, array layer or cube face.
   uint32_t mip_level{};
   uint32_t slice{};
+  // Alternatively provide a color view alone, with no image, mip or slice override.
+  IImageView *view{};
 };
 
 struct DepthStencilAttachmentInfo {
@@ -42,6 +44,8 @@ struct DepthStencilAttachmentInfo {
   AttachmentLoadOp stencil_load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp stencil_store_op{ATTACHMENT_STORE_OP_STORE};
   ClearDepthStencilValue clear_value{1.0f, 0};
+  // Alternatively provide a depth/stencil view alone.
+  IImageView *view{};
 };
 
 struct RenderingInfo {

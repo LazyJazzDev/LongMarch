@@ -12,9 +12,9 @@
 #include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_sampler.h"
 #include "grassland/rhi/backend/vulkan/vulkan_acceleration_structure.h"
-#include "grassland/rhi/backend/vulkan/vulkan_allocated_image.h"
 #include "grassland/rhi/backend/vulkan/vulkan_buffer.h"
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
+#include "grassland/rhi/backend/vulkan/vulkan_image.h"
 #include "grassland/rhi/backend/vulkan/vulkan_sampler.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_buffer.h"
@@ -23,21 +23,14 @@
 
 namespace grassland::rhi::backend::vulkan {
 namespace {
-VkImageViewType BindingViewType(BindingType type) {
-  switch (type) {
-    case BINDING_TEXTURECUBE:
-      return VK_IMAGE_VIEW_TYPE_CUBE;
-    case BINDING_TEXTURECUBEARRAY:
-      return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-    case BINDING_TEXTURE2DARRAY:
-    case BINDING_RW_TEXTURE2DARRAY:
-      return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    case BINDING_TEXTURE3D:
-    case BINDING_RW_TEXTURE3D:
-      return VK_IMAGE_VIEW_TYPE_3D;
-    default:
-      return VK_IMAGE_VIEW_TYPE_2D;
-  }
+bool UsesDefaultBindingView(const ImageView &view, ImageViewType type) {
+  const auto &desc = view.image->GetDesc();
+  if (view.mip_count != 1 && view.mip_count != desc.mip_levels)
+    return false;
+  if (desc.type == IMAGE_TYPE_3D)
+    return type == IMAGE_VIEW_TYPE_3D;
+  return view.layer_count == desc.depth_or_layers &&
+         type == (desc.depth_or_layers == 1 ? IMAGE_VIEW_TYPE_2D : IMAGE_VIEW_TYPE_2D_ARRAY);
 }
 }  // namespace
 
@@ -198,22 +191,25 @@ bool VulkanBindingVersionImpl::Write(size_t binding_index,
 
 bool VulkanBindingVersionImpl::Write(size_t binding_index,
                                      uint32_t first_element,
-                                     const std::vector<ImageView> &images) {
+                                     const std::vector<ImageBinding> &images) {
   const auto &binding = layout_.bindings[binding_index];
   auto device = device_->NativeDevice();
   std::vector<VkDescriptorImageInfo> infos;
   infos.reserve(images.size());
-  const auto type = BindingViewType(binding.type);
   const bool storage = IsStorageImageBinding(binding.type);
   for (const auto &view : images) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
-#if !defined(NDEBUG)
-    if (!image || image->DeviceIdentity() != device_)
+    if (!image || image->DeviceIdentity() != device_ || (storage && !image->SupportsStorage()))
       return false;
-#endif
-    if (storage && !image->SupportsStorage())
-      return false;
-    auto handle = image->BindingView(view.base_mip, view.mip_count, view.base_layer, view.layer_count, type);
+    VkImageView handle{};
+    if (view.object) {
+      auto native = rhi::QueryInterfacePtr<IVulkanImageView>(view.object.Get());
+      if (!native)
+        return false;
+      handle = native->NativeView();
+    } else {
+      handle = image->BindingView(view.base_mip, view.mip_count);
+    }
     if (!handle)
       return false;
     infos.push_back({VK_NULL_HANDLE, handle, VK_IMAGE_LAYOUT_GENERAL});
@@ -398,10 +394,31 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
   const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
   if (!desc)
     return false;
-  auto values = images;
-  if (!NormalizeImageViews(values, desc->type))
+  auto values = ResolveImageBindings(images, desc->type);
+  if (values.empty())
     return false;
+  auto view_desc = BindingViewDesc(desc->type);
+  for (auto &value : values) {
+    if (UsesDefaultBindingView(value, view_desc.type))
+      continue;
+    // Arbitrary legacy ranges live exactly as long as their captured binding versions.
+    view_desc.range = {value.base_mip, value.mip_count, value.base_layer, value.layer_count};
+    value.object = ObjectPtr<IImageView>::Adopt(VulkanImageViewImpl::Create(device_, value.image, view_desc));
+    if (!value.object)
+      return false;
+  }
   return WriteBinding(version_, binding_index, first_element, values);
+}
+
+bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
+                                          const std::vector<IImageView *> &images,
+                                          uint32_t first_element) {
+  size_t binding_index;
+  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
+  if (!desc)
+    return false;
+  auto values = ResolveImageBindings(images, desc->type);
+  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
 }
 
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,

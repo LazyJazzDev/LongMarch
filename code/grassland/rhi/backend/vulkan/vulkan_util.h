@@ -19,6 +19,7 @@ class IVulkanDevice;
 class IVulkanCommandContext;
 class IVulkanDownloadToken;
 class IVulkanImage;
+class IVulkanImageView;
 class IVulkanProgram;
 class IVulkanProgramBase;
 class IVulkanQueue;
