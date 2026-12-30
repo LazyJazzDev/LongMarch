@@ -8,6 +8,7 @@
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/d3d12/d3d12_binding_group.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
+#include "grassland/rhi/backend/d3d12/d3d12_image_state.h"
 #include "grassland/rhi/backend/d3d12/d3d12_util.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_command_context.h"
@@ -60,7 +61,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
       const std::vector<RayTracingInstance> &instances,
       AccelerationStructureBuildMode mode = ACCELERATION_STRUCTURE_BUILD) override;
   ~D3D12CommandContextImpl() override;
-  static ICommandContext *Create(ID3D12Queue *queue);
+  static D3D12CommandContextImpl *Create(ID3D12Queue *queue);
   IDownloadToken *CmdDownloadBuffer(IBuffer *buffer, uint64_t offset, uint64_t size) override;
   IDownloadToken *CmdDownloadImage(IImage *image, const ImageDownloadRegion &region = {}) override;
   bool CmdUploadBuffer(IBuffer *buffer, uint64_t offset, const void *data, uint64_t size) override;
@@ -149,47 +150,28 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
   bool PrepareImageInitialization();
-  bool TransitionResource(ID3D12Resource *resource,
-                          D3D12_RESOURCE_STATES state,
-                          D3D12_RESOURCE_STATES default_state,
-                          uint32_t first_mip = 0,
-                          uint32_t mip_count = 0,
-                          uint32_t first_layer = 0,
-                          uint32_t layer_count = 0,
-                          ID3D12Image *image = nullptr,
-                          bool initializes_view = false);
-
-  struct ResourceState {
-    std::vector<D3D12_RESOURCE_STATES> current;
-    D3D12_RESOURCE_STATES default_state;
-    // A partial transition may leave different states across layers of the same mip.
-    uint16_t split_mips{};
-    uint16_t initialized_subresources{};
-
-    struct LayerRange {
-      uint16_t first{}, end{}, mips{};
-      D3D12_RESOURCE_STATES state{};
-    };
-
-    // Allocated only for partial multi-layer views. The full state array remains authoritative.
-    using LayerRanges = std::array<LayerRange, 8>;
-    std::unique_ptr<LayerRanges> ranges;
-    bool Covers(const LayerRange &request) const;
-    void TrackLayers(LayerRange request, bool partial);
-  };
-
-  std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
+  bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
+  void TransitionImage(ID3D12Image *image,
+                       D3D12_BARRIER_ACCESS access,
+                       const ImageSubresourceRange &range,
+                       bool initializes_view = false);
+  std::unordered_map<ID3D12Resource *, D3D12_RESOURCE_STATES> buffer_states_;
+  std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
+  std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
 
+  ComPtr<ID3D12GraphicsCommandList7> enhanced_list_;
+
   struct PendingImage {
     ID3D12Image *image;
-    const ResourceState *state;
+    const D3D12TrackedImage *state;
   };
 
   std::vector<PendingImage> pending_images_;
+  std::vector<ID3D12Image *> assist_initializations_;
   ComPtr<ID3D12CommandAllocator> init_allocator_;
   ComPtr<ID3D12GraphicsCommandList> init_list_;
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;

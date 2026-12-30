@@ -93,6 +93,8 @@ class ICommandContext : public IObject {
   // Cmd calls encode native commands immediately and retain the exact resources
   // they use. Parameter values are consumed during the call, not during Submit.
   // Callers must not use an image concurrently from multiple command contexts.
+  // Submit image producers before consumers and pass their events for cross-queue
+  // uses. The backend schedules first-use initialization at submission time.
   // Submit restores every used resource to its backend default state and ends
   // recording; a context cannot be recorded or submitted again.
   // Upload snapshots the CPU bytes now; staging storage is leased through GPU completion.

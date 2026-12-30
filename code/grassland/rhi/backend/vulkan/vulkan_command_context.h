@@ -3,11 +3,14 @@
 #include <map>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "grassland/rhi/backend/backend_download_token.h"
+#include "grassland/rhi/backend/backend_image_state.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
+#include "grassland/rhi/backend/vulkan/vulkan_image_state.h"
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_command_context.h"
@@ -138,36 +141,36 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   };
 
   std::unordered_map<IVulkanBuffer *, BufferState> buffer_states_;
+  using ImageTracker = ImageStateTracker<VulkanImageState>;
+  ImageTracker &TrackImage(IVulkanImage *image);
   bool TransitionImage(IVulkanImage *image,
                        VkImageLayout layout,
                        VkPipelineStageFlags stages,
                        VkAccessFlags access,
-                       uint32_t first_mip = 0,
-                       uint32_t mip_count = 0,
-                       uint32_t upload_slice = UINT32_MAX);
-
-  struct ImageState {
-    VkImageLayout layout;
-    VkPipelineStageFlags stages;
-    VkAccessFlags access;
-    // Keep the last slice across intervening shader reads. On graphics queues
-    // a valid slice also means this mip is already in pending_transfers_.
-    uint32_t last_transfer_slice{UINT32_MAX};
-    uint32_t shader_write_scope{};
-  };
-
-  uint32_t shader_scope_{};
-  std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;
+                       const ImageStateRange &range = {0, 1, 0, 1},
+                       uint32_t upload_z = UINT32_MAX);
+  void AddImageBarrier(IVulkanImage *image,
+                       const ImageStateRange &range,
+                       const VulkanImageState &before,
+                       const VulkanImageState &after);
+  void FlushImageBarriers(const VkMemoryBarrier *global = nullptr, VkPipelineStageFlags destination = 0);
+  void RestoreImageLayouts(IVulkanImage *image, ImageTracker &tracker, bool transfers_only);
+  bool PreparePreamble();
+  std::unordered_map<IVulkanImage *, ImageTracker> image_states_;
+  std::vector<IVulkanImage *> pending_images_;
+  std::vector<VkImageMemoryBarrier> image_barriers_;
+  VkPipelineStageFlags image_source_stages_{}, image_destination_stages_{};
   // Only for implicit layer attachments. resources_ keeps the referenced views alive.
   std::map<std::tuple<IVulkanImage *, uint32_t, uint32_t>, VkImageView> layer_attachments_;
   // Late bindings inside a render pass require sampled textures to be in GENERAL.
-  std::vector<std::pair<IVulkanImage *, uint32_t>> pending_transfers_;
+  std::unordered_set<IVulkanImage *> pending_transfers_;
   std::vector<IVulkanWindow *> presents_;
   IVulkanDevice *device_;
   VkCommandPool pool_{};
   VkCommandBuffer command_{};
+  VkCommandBuffer preamble_{};
 #if defined(LONGMARCH_CUDA_RUNTIME)
-  VkCommandBuffer cuda_acquire_{};
+  std::vector<VkBufferMemoryBarrier> cuda_acquires_;
 #endif
   bool submission_failed_{};
   bool reusable_{};

@@ -2,11 +2,9 @@
 
 #include <vk_mem_alloc.h>
 
-#include <cstdlib>
 #include <memory>
 
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
-#include "grassland/rhi/backend/vulkan/vulkan_queue.h"
 
 namespace grassland::rhi::backend::vulkan {
 VulkanAllocatedImageImpl::VulkanAllocatedImageImpl(IVulkanDevice *device, ImageDesc desc)
@@ -142,65 +140,6 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   if (!image->views_.Initialize(device->NativeDevice(), image->image_, desc.format, true, desc.mip_levels, view_type,
                                 info.arrayLayers))
     return nullptr;
-  // Establish the fixed default layout once, before exposing the resource.
-  // Temporary initialization commands are outside the rendering loop.
-  const auto native = device->NativeDevice();
-  auto queue = device->GetNativeQueue(QUEUE_TYPE_MAIN);
-  std::lock_guard<std::mutex> lock(queue->QueueMutex());
-  VkCommandPool pool{};
-  const auto status = [&]() -> VkResult {
-    VkCommandPoolCreateInfo create{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    create.queueFamilyIndex = device->QueueFamily();
-    auto status = vkCreateCommandPool(native, &create, nullptr, &pool);
-    if (status != VK_SUCCESS)
-      return status;
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = pool;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
-    VkCommandBuffer commands{};
-    status = vkAllocateCommandBuffers(native, &allocate, &commands);
-    if (status != VK_SUCCESS)
-      return status;
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    status = vkBeginCommandBuffer(commands, &begin);
-    if (status != VK_SUCCESS)
-      return status;
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = image->image_;
-    barrier.subresourceRange = {ImageAspect(desc.format), 0, desc.mip_levels, 0, info.arrayLayers};
-    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-                         0, nullptr, 1, &barrier);
-    status = vkEndCommandBuffer(commands);
-    if (status != VK_SUCCESS)
-      return status;
-    const auto semaphore = queue->GetTimeline()->NativeSemaphore();
-    const auto value = queue->NextSerial();
-    VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    timeline.signalSemaphoreValueCount = 1;
-    timeline.pSignalSemaphoreValues = &value;
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.pNext = &timeline;
-    submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &semaphore;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &commands;
-    status = vkQueueSubmit(queue->NativeQueue(), 1, &submit, VK_NULL_HANDLE);
-    if (status != VK_SUCCESS)
-      return status;
-    if (!Check(queue->Wait(value), "Wait for image initialization"))
-      std::abort();
-    return VK_SUCCESS;
-  }();
-  if (pool)
-    vkDestroyCommandPool(native, pool, nullptr);
-  if (!Check(status, "Initialize image layout"))
-    return nullptr;
   return image.release();
 }
 
@@ -222,6 +161,14 @@ VkImageAspectFlags VulkanAllocatedImageImpl::Aspect() const {
 
 VkImageLayout VulkanAllocatedImageImpl::DefaultLayout() const {
   return VK_IMAGE_LAYOUT_GENERAL;
+}
+
+bool VulkanAllocatedImageImpl::PendingInitialization() const {
+  return pending_initialization_;
+}
+
+void VulkanAllocatedImageImpl::MarkInitialized() {
+  pending_initialization_ = false;
 }
 
 const void *VulkanAllocatedImageImpl::DeviceIdentity() const {

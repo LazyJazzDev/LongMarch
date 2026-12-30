@@ -52,7 +52,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
         desc.depth_or_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)) ||
       (!volume && desc.depth_or_layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION))
     return nullptr;
-  D3D12_RESOURCE_DESC info{};
+  D3D12_RESOURCE_DESC1 info{};
   info.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   info.Width = desc.width;
   info.Height = desc.height;
@@ -70,8 +70,8 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
   ComPtr<ID3D12Resource> image;
   ComPtr<D3D12MA::Allocation> allocation;
-  if (!Check(device->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_COMMON, nullptr, &allocation,
-                                                 IID_PPV_ARGS(&image)),
+  if (!Check(device->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_COMMON, nullptr, 0, nullptr,
+                                                  &allocation, IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
   ObjectPtr<D3D12DescriptorPool::Lease> attachment;
@@ -85,9 +85,9 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   if (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
     // The default allocator zeroes committed resources. Only placed targets need a GPU operation.
     if (result->allocation_->GetHeap())
-      result->initialization_ = ImageInitialization::PlacedTarget;
+      result->initialization_.kind = ImageInitialization::PlacedTarget;
     else if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-      result->initialization_ = ImageInitialization::DirectOnly;
+      result->initialization_.kind = ImageInitialization::DirectOnly;
   }
   return result;
 }
@@ -117,7 +117,7 @@ ImageInitialization D3D12AllocatedImageImpl::PendingInitialization() const {
 }
 
 void D3D12AllocatedImageImpl::MarkInitialized() {
-  initialization_ = ImageInitialization::None;
+  initialization_ = {};
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
@@ -128,7 +128,7 @@ ID3D12Resource *D3D12AllocatedImageImpl::NativeImage() const {
   return image_.Get();
 }
 
-D3D12_RESOURCE_STATES D3D12AllocatedImageImpl::DefaultState() const {
-  return D3D12_RESOURCE_STATE_COMMON;
+void D3D12AllocatedImageImpl::MarkAssistInitialization(uint64_t value) {
+  initialization_ = {ImageInitialization::AssistExecuted, value};
 }
 }  // namespace grassland::rhi::backend::d3d12

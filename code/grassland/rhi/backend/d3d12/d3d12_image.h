@@ -26,7 +26,14 @@ void WriteShaderImageView(ID3D12Device *device,
                           D3D12_CPU_DESCRIPTOR_HANDLE target);
 
 // DirectOnly enforces the first-queue rule even for already zeroed committed targets.
-enum class ImageInitialization : uint8_t { None, DirectOnly, PlacedTarget };
+struct ImageInitialization {
+  enum Kind : uint8_t { None, DirectOnly, PlacedTarget, AssistExecuted };
+
+  Kind kind{};
+  // If the originating submission is rejected after Assist executed, a retry must
+  // wait for the same initialization. Zero in AssistExecuted means Signal failed.
+  uint64_t assist_value{};
+};
 
 // Common resource access; derived classes define ownership and validity.
 class ID3D12Image : public IObject {
@@ -39,7 +46,7 @@ class ID3D12Image : public IObject {
   static ObjectPtr<D3D12DescriptorPool::Lease> CreateAttachmentView(ID3D12Device *device, ID3D12Resource *image);
   virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const = 0;
   virtual ID3D12Resource *NativeImage() const = 0;
-  virtual D3D12_RESOURCE_STATES DefaultState() const = 0;
+  virtual void MarkAssistInitialization(uint64_t value) = 0;
 };
 
 class ID3D12ImageView : public IObject {

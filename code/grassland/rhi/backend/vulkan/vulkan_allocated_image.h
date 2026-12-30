@@ -16,6 +16,8 @@ class VulkanAllocatedImageImpl final : public Object<rhi::IImage, IVulkanImage> 
   const ImageDesc &GetDesc() const override;
   VkImageAspectFlags Aspect() const override;
   VkImageLayout DefaultLayout() const override;
+  bool PendingInitialization() const override;
+  void MarkInitialized() override;
   const void *DeviceIdentity() const override;
   bool SupportsStorage() const override;
   VkImage NativeImage() const override;
@@ -31,6 +33,7 @@ class VulkanAllocatedImageImpl final : public Object<rhi::IImage, IVulkanImage> 
   VulkanImageViews views_;
   VkImageUsageFlags usage_{};
   bool cube_compatible_{};
+  bool pending_initialization_{true};
   VmaAllocation allocation_{};
 };
 }  // namespace grassland::rhi::backend::vulkan

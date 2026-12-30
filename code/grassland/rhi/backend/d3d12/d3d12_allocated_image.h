@@ -25,7 +25,7 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   void MarkInitialized() override;
   const void *DeviceIdentity() const override;
   ID3D12Resource *NativeImage() const override;
-  D3D12_RESOURCE_STATES DefaultState() const override;
+  void MarkAssistInitialization(uint64_t value) override;
 
  private:
   D3D12AllocatedImageImpl(ID3D12Device *device,

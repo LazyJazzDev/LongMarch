@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <limits>
 
 #include "../../demo/rhi_hello/modules/dimensions/scene.h"
@@ -11,6 +13,7 @@
 #include "grassland/rhi/rhi.h"
 #if defined(LONGMARCH_D3D12_ENABLED)
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
+#include "grassland/rhi/backend/d3d12/d3d12_timeline.h"
 #endif
 #if defined(LONGMARCH_VULKAN_ENABLED)
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
@@ -170,6 +173,10 @@ TEST_P(RhiMip, EnumeratedCapabilitiesAgreeWithNativeDevice) {
     if (GetParam() == BACKEND_API_D3D12) {
       auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
       ASSERT_TRUE(native);
+      D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+      ASSERT_TRUE(SUCCEEDED(
+          native->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))));
+      EXPECT_TRUE(options.EnhancedBarriersSupported);
       EXPECT_EQ(mip.max_anisotropy, D3D12_MAX_MAXANISOTROPY);
       for (int index = IMAGE_FORMAT_UNKNOWN + 1; index < IMAGE_FORMAT_COUNT; ++index) {
         auto format = backend::d3d12::NativeImageFormat(static_cast<ImageFormat>(index));
@@ -1112,6 +1119,54 @@ TEST_P(RhiMip, DimensionsStorageViewsPreserveLayersAndVolumeDepth) {
   }
 }
 
+TEST_P(RhiMip, DimensionsComputeInitializesFragmentedArrayInPlace) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
+  ASSERT_TRUE(compute && assist);
+  ObjPtr<ICommandContext> before = assist->CreateCommandContext();
+  ObjPtr<ICommandContext> after = assist->CreateCommandContext();
+  ObjPtr<ICommandContext> begin = compute->CreateCommandContext();
+  ObjPtr<ICommandContext> upload = compute->CreateCommandContext();
+  ASSERT_TRUE(before && after && begin && upload);
+  ObjPtr<ISubmissionToken> first = before->Submit();
+  ObjPtr<ISubmissionToken> start = begin->Submit();
+  ASSERT_TRUE(first && start);
+
+  // Alternate layers to fragment just the last mip, then fill the gaps and
+  // overwrite one layer. Compute can initialize a UAV-capable target locally.
+  constexpr uint32_t layers = 1024, mip = 6;
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 64, 64, layers, mip + 1});
+  ASSERT_TRUE(image);
+  for (uint32_t parity = 0; parity < 2; ++parity)
+    for (uint32_t i = parity; i < layers; i += 2) {
+      const uint32_t value = i + 1;
+      ASSERT_TRUE(upload->CmdUploadImage(image.Get(), &value, sizeof(value), mip, i));
+    }
+  const uint32_t replacement = 7123;
+  ASSERT_TRUE(upload->CmdUploadImage(image.Get(), &replacement, sizeof(replacement), mip, 512));
+  const uint32_t indices[] = {0, 511, 512, 513, layers - 1};
+  std::array<ObjPtr<IDownloadToken>, std::size(indices)> reads;
+  for (size_t i = 0; i < reads.size(); ++i) {
+    reads[i] = upload->CmdDownloadImage(image.Get(), {0, 0, 1, 1, mip, indices[i]});
+    ASSERT_TRUE(reads[i]);
+  }
+  ObjPtr<ISubmissionToken> done = upload->Submit();
+  ObjPtr<ISubmissionToken> last = after->Submit();
+  ASSERT_TRUE(done && last && done->WaitHost() && last->WaitHost());
+  EXPECT_EQ(done->GetEvent().value, start->GetEvent().value + 1);
+  EXPECT_EQ(last->GetEvent().value, first->GetEvent().value + 1);
+  for (size_t i = 0; i < reads.size(); ++i) {
+    uint32_t value{};
+    ASSERT_TRUE(reads[i]->CopyTo(&value, sizeof(value)));
+    EXPECT_EQ(value, indices[i] == 512 ? replacement : indices[i] + 1);
+  }
+}
+
 TEST_P(RhiMip, DimensionsFirstUseDepthOnAssistBeforeCompute) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
@@ -1125,18 +1180,6 @@ TEST_P(RhiMip, DimensionsFirstUseDepthOnAssistBeforeCompute) {
 
   ObjPtr<ICommandContext> write = assist->CreateCommandContext();
   ASSERT_TRUE(write && write->CmdClearImage(depth.Get(), ClearDepthStencilValue{.75f, 0}));
-  if (GetParam() == BACKEND_API_D3D12) {
-    // Recording a Direct clear or rejecting a submission must not consume first use.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      ObjPtr<ICommandContext> early = compute->CreateCommandContext();
-      ASSERT_TRUE(early);
-      ObjPtr<IDownloadToken> rejected = early->CmdDownloadImage(depth.Get());
-      ASSERT_TRUE(rejected);
-      ObjPtr<ISubmissionToken> submission = early->Submit();
-      EXPECT_FALSE(submission);
-      EXPECT_EQ(rejected->GetStatus(), SUBMISSION_STATUS_FAILED);
-    }
-  }
 #if defined(LONGMARCH_VULKAN_ENABLED)
   if (auto native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get())) {
     if (native->QueueFamily(QUEUE_TYPE_COMPUTE) != native->QueueFamily(QUEUE_TYPE_MAIN)) {
@@ -1188,7 +1231,7 @@ TEST_P(RhiMip, DimensionsFirstUsePreservesColorMipsAndDepthAcrossQueues) {
   ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
   ASSERT_TRUE(graphics && assist);
   ObjPtr<ISubmissionToken> marker;
-  if (GetParam() == BACKEND_API_D3D12) {
+  if (GetParam() != BACKEND_API_METAL) {
     ObjPtr<ICommandContext> empty = graphics->CreateCommandContext();
     ASSERT_TRUE(empty);
     marker = empty->Submit();
@@ -1214,7 +1257,7 @@ TEST_P(RhiMip, DimensionsFirstUsePreservesColorMipsAndDepthAcrossQueues) {
   ASSERT_TRUE(write && write->CmdBeginRendering(pass) && write->CmdEndRendering());
   ObjPtr<ISubmissionToken> initial = write->Submit();
   ASSERT_TRUE(initial);
-  // D3D12 image creation must not consume a separate main-queue submission.
+  // D3D12 and Vulkan image creation must not consume a separate main-queue submission.
   if (marker)
     EXPECT_EQ(initial->GetEvent().value, marker->GetEvent().value + 1);
   ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
@@ -1585,6 +1628,74 @@ TEST_P(RhiMip, DimensionsDemoSamplesCubeDiscreteArrayAndContinuousVolume) {
   }
 }
 
+#if defined(LONGMARCH_D3D12_ENABLED)
+TEST_P(RhiMip, DimensionsComputeFirstUseWaitsForOneAssistBatch) {
+  if (GetParam() != BACKEND_API_D3D12)
+    GTEST_SKIP() << "D3D12 Direct-only metadata initialization.";
+  ObjPtr<ICore> core = CreateCore(GetParam(), {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
+  ASSERT_TRUE(native && compute && assist);
+  ObjPtr<ICommandContext> commands = compute->CreateCommandContext();
+  ObjPtr<ICommandContext> recorded_first = compute->CreateCommandContext();
+  ObjPtr<ICommandContext> blocked = assist->CreateCommandContext();
+  ObjPtr<ICommandContext> marker = assist->CreateCommandContext();
+  ASSERT_TRUE(commands && recorded_first && blocked && marker);
+  const ImageDesc desc{IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4};
+  ObjPtr<IImage> a = device->CreateImage(desc);
+  ObjPtr<IImage> b = device->CreateImage(desc);
+  ObjPtr<IImage> color = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 4, 4, 2});
+  ASSERT_TRUE(a && b && color);
+  // Metadata discards leave undefined texels. Only verify the depth download tokens.
+  ObjPtr<IDownloadToken> later = recorded_first->CmdDownloadImage(a.Get());
+  ObjPtr<IDownloadToken> first = commands->CmdDownloadImage(a.Get());
+  ObjPtr<IDownloadToken> second = commands->CmdDownloadImage(b.Get());
+  ASSERT_TRUE(later && first && second);
+  ASSERT_TRUE(commands->CmdClearImage({color.Get(), 0, 1, 1, 1}, {37u, 0u, 0u, 0u}));
+  ObjPtr<IDownloadToken> value = commands->CmdDownloadImage(color.Get(), {0, 0, 1, 1, 0, 1});
+  ASSERT_TRUE(value);
+
+  // Hold Assist on an independent fence. Submit must return without a CPU wait,
+  // while the Compute timeline cannot advance until Assist completes.
+  auto gate = backend::d3d12::ID3D12Timeline::Create(native.Get());
+  ASSERT_TRUE(gate);
+  ObjPtr<ISubmissionToken> start = blocked->Submit({{{QueryInterfacePtr<ITimeline>(gate.Get()).Get(), 1}}});
+  ASSERT_TRUE(start);
+  auto submit = std::async(std::launch::async, [&] { return ObjPtr<ISubmissionToken>(commands->Submit()); });
+  const auto returned = submit.wait_for(std::chrono::seconds(3));
+  ObjPtr<ISubmissionToken> done;
+  if (returned == std::future_status::ready) {
+    done = submit.get();
+    if (done) {
+      uint64_t completed{};
+      const auto event = done->GetEvent();
+      EXPECT_TRUE(event.timeline->GetCompletedValue(completed));
+      EXPECT_LT(completed, event.value);
+    }
+  }
+  ASSERT_TRUE(SUCCEEDED(gate->NativeFence()->Signal(1)));
+  ASSERT_EQ(returned, std::future_status::ready);
+  ASSERT_TRUE(done);
+  commands.Release();
+  ObjPtr<ISubmissionToken> next = recorded_first->Submit();
+  ObjPtr<ISubmissionToken> finish = marker->Submit();
+  ASSERT_TRUE(next && finish && next->WaitHost() && finish->WaitHost() && done->WaitHost());
+  EXPECT_EQ(finish->GetEvent().value, start->GetEvent().value + 2);
+  EXPECT_EQ(first->GetStatus(), SUBMISSION_STATUS_COMPLETED);
+  EXPECT_EQ(second->GetStatus(), SUBMISSION_STATUS_COMPLETED);
+  EXPECT_EQ(later->GetStatus(), SUBMISSION_STATUS_COMPLETED);
+  uint32_t pixel{};
+  ASSERT_TRUE(value->CopyTo(&pixel, sizeof(pixel)));
+  EXPECT_EQ(pixel, 37u);
+}
+
+#endif
+
 INSTANTIATE_TEST_SUITE_P(Backends, RhiMip, testing::ValuesIn(MipBackends()));
 
 #if defined(LONGMARCH_D3D12_ENABLED)
@@ -1612,11 +1723,22 @@ TEST(RhiD3D12Image, FirstComputeUploadDependsOnRenderTargetSupport) {
     ASSERT_TRUE(upload);
     for (uint32_t layer = 0; layer < 2; ++layer)
       ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), 0, layer));
+    ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
+    ObjPtr<ICommandContext> mark = assist->CreateCommandContext();
+    ObjPtr<ISubmissionToken> before = mark->Submit();
+    ASSERT_TRUE(before);
+    ObjPtr<IDownloadToken> result = upload->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 0, 1});
+    ASSERT_TRUE(result);
     ObjPtr<ISubmissionToken> done = upload->Submit();
-    if (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)
-      EXPECT_FALSE(done);
-    else
-      ASSERT_TRUE(done && done->WaitHost());
+    ASSERT_TRUE(done && done->WaitHost());
+    std::array<uint32_t, 3> actual{};
+    ASSERT_TRUE(result->CopyTo(actual.data(), sizeof(actual)));
+    EXPECT_EQ(actual, pixel);
+    ObjPtr<ICommandContext> probe = assist->CreateCommandContext();
+    ObjPtr<ISubmissionToken> after = probe->Submit();
+    ASSERT_TRUE(after && after->WaitHost());
+    const bool needs_assist = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
+    EXPECT_EQ(after->GetEvent().value, before->GetEvent().value + 1 + needs_assist);
   }
 }
 #endif

@@ -62,6 +62,7 @@ def check_path(executable, mode, directory):
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
     retirement = "RhiVulkanImageView.RetiresOnlyDependentFramebuffers"
     implicit = "RhiVulkanImageView.ReusesImplicitLayersWithinRecording"
+    fragmented = "Backends/RhiMip.DimensionsComputeInitializesFragmentedArrayInPlace"
     result = subprocess.run(
         [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
          ":Backends/RhiPCF.LateBindingSamplesPreviousDepthAndPreservesUntouchedMip/*"
@@ -70,7 +71,7 @@ def check_path(executable, mode, directory):
          ":Backends/RhiMip.DimensionsDrawCapturesCubeArrayFaceRange/*"
          ":Backends/RhiMip.DimensionsDrawToSelectedMipAndLayers/*"
          ":Backends/RhiMip.DimensionsClearUntouchedMipAfterLateBinding/*"
-         f":Backends/RhiMip.DimensionsValidateAttachmentAndClearRanges/*:{retirement}:{implicit}"],
+         f":Backends/RhiMip.DimensionsValidateAttachmentAndClearRanges/*:{retirement}:{implicit}:{fragmented}/*"],
         env=env, capture_output=True, timeout=120,
     )
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
@@ -88,6 +89,16 @@ def check_path(executable, mode, directory):
     for command in ("vkCreateRenderPass(", "vkCreateFramebuffer("):
         if bool(output.count(command)) != (mode == "fallback"):
             raise RuntimeError(f"{executable.name}/{mode}: unexpected {command} usage\n{output}")
+    # Disjoint array uploads need no intervening barriers. The final copy
+    # overwrites one of those layers and must be ordered after its first write.
+    copies = [run.split("[       OK ]", 1)[0].split("vkCmdCopyBufferToImage(")
+              for run in output.split(f"[ RUN      ] {fragmented}/")[1:]]
+    vulkan_copies = [parts for parts in copies if len(parts) > 1]
+    if len(vulkan_copies) != 1 or len(vulkan_copies[0]) != 1026:
+        raise RuntimeError("Expected 1024 layer uploads and one overwrite")
+    gaps = vulkan_copies[0][1:-1]
+    if any("vkCmdPipelineBarrier(" in gap for gap in gaps[:-1]) or "vkCmdPipelineBarrier(" not in gaps[-1]:
+        raise RuntimeError("Expected only the overlapping upload to require a barrier")
     trace = output.split(f"[ RUN      ] {implicit}", 1)[-1].split(f"[       OK ] {implicit}", 1)[0]
     # One default view, then two layer views per recording, independent of pass count.
     if trace.count("vkCreateImageView(") != 5 or trace.count("vkDestroyImageView(") != 5:

@@ -46,6 +46,9 @@ class IVulkanImage : public IObject {
   virtual VkImage NativeImage() const = 0;
   virtual VkImageAspectFlags Aspect() const = 0;
   virtual VkImageLayout DefaultLayout() const = 0;
+  // Only an accepted submission can establish the initial layout.
+  virtual bool PendingInitialization() const = 0;
+  virtual void MarkInitialized() = 0;
 };
 
 }  // namespace grassland::rhi::backend::vulkan

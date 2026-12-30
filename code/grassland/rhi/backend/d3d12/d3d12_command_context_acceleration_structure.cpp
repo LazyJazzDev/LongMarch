@@ -6,6 +6,34 @@
 #include "grassland/rhi/backend/d3d12/d3d12_command_context.h"
 
 namespace grassland::rhi::backend::d3d12 {
+namespace {
+// A built structure can be consumed by another build, compaction, postbuild queries,
+// inline ray queries in a shader, or a ray tracing pipeline.
+const BufferScope structure_read{D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_RAYTRACING |
+                                     D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+                                     D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE |
+                                     D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+                                 D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ};
+
+void BuildStructure(ID3D12GraphicsCommandList7 *list,
+                    ID3D12Resource *destination,
+                    ID3D12Resource *scratch,
+                    const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC &build) {
+  // The scratch pool can return the same storage for consecutive builds.
+  const BufferScope scratch_access{
+      D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_ALL_SHADING,
+      D3D12_BARRIER_ACCESS_UNORDERED_ACCESS};
+  SynchronizeBuffer(list, scratch, scratch_access, scratch_access);
+  BufferScope result{D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                     D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE};
+  if (build.SourceAccelerationStructureData)
+    result.access |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ;
+  SynchronizeBuffer(list, destination, structure_read, result);
+  list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+  SynchronizeBuffer(list, destination, result, structure_read);
+}
+}  // namespace
+
 bool D3D12CommandContextImpl::CmdBuildBottomLevelAccelerationStructure(
     IBottomLevelAccelerationStructure *destination,
     const std::vector<AccelerationStructureGeometryBuffers> &geometries,
@@ -31,8 +59,6 @@ bool D3D12CommandContextImpl::CmdBuildBottomLevelAccelerationStructure(
     return false;
   if (!RetainResource(scratch.Get()))
     return false;
-  if (!TransitionResource(scratch->NativeBuffer(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, scratch->DefaultState()))
-    return false;
   for (const auto &geometry : geometries) {
     for (const auto &view : {geometry.data, geometry.indices}) {
       if (!view.buffer)
@@ -56,15 +82,7 @@ bool D3D12CommandContextImpl::CmdBuildBottomLevelAccelerationStructure(
     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     build.SourceAccelerationStructureData = target->Address();
   }
-  D3D12_RESOURCE_BARRIER barrier{};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  // Scratch is shared across builds and contexts on this physical queue.
-  barrier.UAV.pResource = scratch->NativeBuffer();
-  list_->ResourceBarrier(1, &barrier);
-  barrier.UAV.pResource = target->NativeResource();
-  list_->ResourceBarrier(1, &barrier);
-  ray_list_->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-  list_->ResourceBarrier(1, &barrier);
+  BuildStructure(enhanced_list_.Get(), target->NativeResource(), scratch->NativeBuffer(), build);
   return true;
 }
 
@@ -128,8 +146,6 @@ bool D3D12CommandContextImpl::CmdBuildTopLevelAccelerationStructure(ITopLevelAcc
     return false;
   if (!RetainResource(scratch.Get()))
     return false;
-  if (!TransitionResource(scratch->NativeBuffer(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, scratch->DefaultState()))
-    return false;
   // Do not change an existing TLAS's ownership when a recording is abandoned.
   for (const auto &blas : target->BottomLevels())
     if (!RetainResource(blas.Get()))
@@ -149,15 +165,7 @@ bool D3D12CommandContextImpl::CmdBuildTopLevelAccelerationStructure(ITopLevelAcc
     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     build.SourceAccelerationStructureData = target->Address();
   }
-  D3D12_RESOURCE_BARRIER barrier{};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  // Scratch is shared across builds and contexts on this physical queue.
-  barrier.UAV.pResource = scratch->NativeBuffer();
-  list_->ResourceBarrier(1, &barrier);
-  barrier.UAV.pResource = target->NativeResource();
-  list_->ResourceBarrier(1, &barrier);
-  ray_list_->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-  list_->ResourceBarrier(1, &barrier);
+  BuildStructure(enhanced_list_.Get(), target->NativeResource(), scratch->NativeBuffer(), build);
   return true;
 }
 
@@ -173,13 +181,16 @@ bool D3D12CommandContextImpl::CmdQueryCompactedSize(IAccelerationStructure *stru
   query.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
   query.DestBuffer = target->CompactionOutput()->GetGPUVirtualAddress();
   auto address = target->Address();
-  ray_list_->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &address);
-  if (!TransitionResource(target->CompactionOutput(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+  const BufferScope emit{D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+                         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS};
+  const BufferScope copy{D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE};
+  if (!TransitionResource(target->CompactionReadback(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST))
     return false;
+  ray_list_->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &address);
+  SynchronizeBuffer(enhanced_list_.Get(), target->CompactionOutput(), emit, copy);
   list_->CopyBufferRegion(target->CompactionReadback(), 0, target->CompactionOutput(), 0, sizeof(uint64_t));
-  return TransitionResource(target->CompactionOutput(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  SynchronizeBuffer(enhanced_list_.Get(), target->CompactionOutput(), copy, emit);
+  return true;
 }
 
 bool D3D12CommandContextImpl::CmdCompactAccelerationStructure(IAccelerationStructure *source,
@@ -208,12 +219,12 @@ bool D3D12CommandContextImpl::CmdCompactAccelerationStructure(IAccelerationStruc
         return false;
     as_dependencies_[target] = std::move(dependencies);
   }
+  const BufferScope write{D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                          D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE};
+  SynchronizeBuffer(enhanced_list_.Get(), to->NativeResource(), structure_read, write);
   ray_list_->CopyRaytracingAccelerationStructure(to->Address(), from->Address(),
                                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-  D3D12_RESOURCE_BARRIER barrier{};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-  barrier.UAV.pResource = to->NativeResource();
-  list_->ResourceBarrier(1, &barrier);
+  SynchronizeBuffer(enhanced_list_.Get(), to->NativeResource(), write, structure_read);
   return true;
 }
 }  // namespace grassland::rhi::backend::d3d12
