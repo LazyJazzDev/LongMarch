@@ -39,22 +39,20 @@ textures](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3
 need metadata initialization. Committed textures and swapchain frames skip this
 step. Initial texel values are unspecified. Write contents before reading them.
 
-The backend tracks each mip and format plane separately. A full subresource
-copy, clear or discard as the first operation satisfies initialization. A shader
-write or a later overwrite does not. Untouched subresources remain pending.
-When needed, one extra command list in the same submission issues
+The first submission using the image initializes it as a whole. No extra work is
+needed if the first access to every mip and plane is a full copy, clear or
+explicit discard. For example, uploading all mips in one context qualifies.
+Clearing only mip zero of a multi-mip image or overwriting after a read does not.
+
+Otherwise the backend prepends a whole-image
 [`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
-only for the remaining accessed subresources.
+to the same submission. Compute can discard UAV images directly. For targets
+without UAV support it submits the discards together on Assist and adds the
+resulting GPU event to Compute's waits. Depth clears still require Main or Assist.
 
-Compute can upload a complete color mip even without UAV support. Compute
-requires UAV support to discard, so a submission needing a discard on a
-non-UAV target fails before execution. Initialize that subresource on Main or
-Assist first. Depth clears always require Main or Assist.
-
-Recording order is independent of submission order. Submit the first producer
-of each placed subresource before its consumers, even with timeline waits.
-Pass its event to consumers on other queues via `SubmitInfo::waits`. A wait on a
-future signal cannot undo a discard already scheduled by the first submission.
+Contexts may be recorded in either order. Submit the first producer before its
+consumers and pass its event to other queues via `SubmitInfo::waits`, even if
+they access different mips. The first submission may discard the entire image.
 
 ## Completion and presentation
 

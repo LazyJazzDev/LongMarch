@@ -40,8 +40,6 @@ D3D12CommandContextImpl::D3D12CommandContextImpl(ID3D12Queue *queue) : device_(q
 }
 
 D3D12CommandContextImpl::~D3D12CommandContextImpl() {
-  if (init_list_)
-    device_->RecycleCommandResources(std::move(init_allocator_), std::move(init_list_));
   if (reusable_) {
     if (!closed_)
       reusable_ = SUCCEEDED(list_->Close());
@@ -52,7 +50,7 @@ D3D12CommandContextImpl::~D3D12CommandContextImpl() {
   }
 }
 
-ICommandContext *D3D12CommandContextImpl::Create(ID3D12Queue *queue) {
+D3D12CommandContextImpl *D3D12CommandContextImpl::Create(ID3D12Queue *queue) {
   auto object = std::unique_ptr<D3D12CommandContextImpl>(new D3D12CommandContextImpl(queue));
   object->reusable_ =
       object->device_->AcquireCommandResources(object->allocator_, object->list_, queue->NativeQueue()->GetDesc().Type);
@@ -64,6 +62,15 @@ ICommandContext *D3D12CommandContextImpl::Create(ID3D12Queue *queue) {
       return nullptr;
   }
   return object.release();
+}
+
+bool D3D12CommandContextImpl::TransitionImage(ID3D12Image *image,
+                                              D3D12_RESOURCE_STATES state,
+                                              uint32_t first_mip,
+                                              uint32_t mip_count,
+                                              uint32_t initialized_planes) {
+  return TransitionResource(image->NativeImage(), state, image->DefaultState(), first_mip, mip_count, image,
+                            initialized_planes);
 }
 
 bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
@@ -102,7 +109,7 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
   if (inserted) {
     states.assign(levels * planes, default_state);
     tracked.default_state = default_state;
-    if (image && image->PendingInitializationMask())
+    if (image && image->NeedsInitialization())
       pending_images_.push_back({image, &tracked});
   }
   for (uint32_t plane = 0; plane < planes; ++plane) {
@@ -110,12 +117,9 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
       const uint32_t index = plane * levels + mip;
       auto &current = states[index];
       if (current != state) {
-        // Only the first access counts. A later full overwrite cannot initialize an earlier read.
-        if (image && current == D3D12_RESOURCE_STATE_COMMON) {
-          tracked.used_subresources |= 1u << index;
-          if (initialized_planes & (1u << plane))
-            tracked.initialized_subresources |= 1u << index;
-        }
+        // Only count full overwrites on first access, before any read or shader write.
+        if (current == D3D12_RESOURCE_STATE_COMMON && (initialized_planes & (1u << plane)))
+          ++tracked.initialized_subresources;
         // Read-only buffer uses promote from COMMON without a GPU synchronization.
         // Keep tracking the promoted state so a later write still gets a barrier.
         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && current == D3D12_RESOURCE_STATE_COMMON &&
@@ -168,8 +172,7 @@ bool D3D12CommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue
     auto flags = D3D12_CLEAR_FLAG_DEPTH;
     if (HasStencil(format))
       flags = static_cast<D3D12_CLEAR_FLAGS>(flags | D3D12_CLEAR_FLAG_STENCIL);
-    if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, native->DefaultState(), 0, 1,
-                            native, flags))
+    if (!TransitionImage(native, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0, 1, flags))
       return false;
     list_->ClearDepthStencilView(native->AttachmentView(), flags, value.depth_stencil.depth,
                                  static_cast<UINT8>(value.depth_stencil.stencil), 0, nullptr);
@@ -182,8 +185,7 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image, ImageFormat format,
   const bool signed_integer = IsSignedIntegerFormat(format);
   const bool floating = !signed_integer && !IsUnsignedIntegerFormat(format);
   if (floating && !compute_queue_) {
-    if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState(), 0, 1,
-                            image, 1))
+    if (!TransitionImage(image, D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 1, 1))
       return false;
     list_->ClearRenderTargetView(image->AttachmentView(), value.float32.data(), 0, nullptr);
     return true;
@@ -211,8 +213,7 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image, ImageFormat format,
     return false;
   }
   if (!RetainResource(storage.Get()) || !RetainResource(visible.Get()) ||
-      !TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, image->DefaultState(), 0, 1,
-                          image, 1))
+      !TransitionImage(image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 0, 1, 1))
     return false;
   D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
   view.Format = NativeImageFormat(format);
@@ -242,8 +243,7 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image, ImageFormat format,
   if (count)
     list_->SetDescriptorHeaps(count, heaps);
   tables_dirty_ = true;
-  return compute_queue_ || TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                              image->DefaultState(), 0, 1, image);
+  return compute_queue_ || TransitionImage(image, D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 
 bool D3D12CommandContextImpl::CmdPresent(rhi::IWindow *window) {
@@ -307,51 +307,49 @@ bool D3D12CommandContextImpl::EndRecording() {
   return closed_;
 }
 
-bool D3D12CommandContextImpl::PrepareImageInitialization() {
-  // A producer may have been submitted since recording. Never discard its data
-  // or touch other mips just because they belong to the same image.
-  ComPtr<ID3D12GraphicsCommandList> init;
+void D3D12CommandContextImpl::DiscardImage(ID3D12Image *image) {
+  auto resource = image->NativeImage();
+  const auto state = compute_queue_ ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                     : (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                         ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                         : D3D12_RESOURCE_STATE_RENDER_TARGET;
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, image->DefaultState(), state};
+  list_->ResourceBarrier(1, &barrier);
+  list_->DiscardResource(resource, nullptr);
+  std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  list_->ResourceBarrier(1, &barrier);
+}
+
+bool D3D12CommandContextImpl::PrepareImageInitialization(SubmitInfo &info) {
+  ObjectPtr<D3D12CommandContextImpl> assist;
   for (const auto &[image, tracked] : pending_images_) {
-    const auto discard =
-        image->PendingInitializationMask() & tracked->used_subresources & ~tracked->initialized_subresources;
-    if (!discard)
+    // Another context may have initialized the image since recording.
+    if (!image->NeedsInitialization() || tracked->initialized_subresources == tracked->current.size())
       continue;
-    // Compute needs UAV support for DiscardResource, not for a full CopyTextureRegion.
-    if (compute_queue_ && !image->SupportsStorage()) {
-      ReportError(-1,
-                  "D3D12 Compute cannot discard an uninitialized non-UAV subresource. "
-                  "Upload the entire subresource or initialize it on Main or Assist first.");
-      return false;
+    const bool use_assist = compute_queue_ && !image->SupportsStorage();
+    auto &commands = use_assist ? assist : init_commands_;
+    if (!commands) {
+      auto queue = use_assist ? device_->GetNativeQueue(QUEUE_TYPE_ASSIST) : queue_;
+      commands = ObjectPtr<D3D12CommandContextImpl>::Adopt(Create(queue));
     }
-    if (!init && !device_->AcquireCommandResources(init_allocator_, init, list_->GetType()))
+    if (!commands || (use_assist && !commands->RetainResource(image)))
       return false;
-    auto resource = image->NativeImage();
-    const auto state = compute_queue_ ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                       : (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-                           ? D3D12_RESOURCE_STATE_DEPTH_WRITE
-                           : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    D3D12_DISCARD_REGION region{};
-    region.NumSubresources = 1;
-    for (uint32_t i = 0; i < tracked->current.size(); ++i) {
-      if (!(discard & (1u << i)))
-        continue;
-      region.FirstSubresource = i;
-      barrier.Transition = {resource, i, D3D12_RESOURCE_STATE_COMMON, state};
-      init->ResourceBarrier(1, &barrier);
-      init->DiscardResource(resource, &region);
-      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-      init->ResourceBarrier(1, &barrier);
-    }
+    commands->DiscardImage(image);
   }
-  if (init && !Check(init->Close(), "Close image initialization list"))
+  if (init_commands_ && !init_commands_->Seal())
     return false;
-  init_list_ = std::move(init);
+  if (assist) {
+    ObjPtr<ISubmissionToken> submission = assist->Submit();
+    if (!submission)
+      return false;
+    info.waits.push_back(submission->GetEvent());
+  }
   return true;
 }
 
-ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const SubmitInfo &info, Event signal) {
+ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(SubmitInfo &info, Event signal) {
   auto queue = queue_;
 #if !defined(NDEBUG)
   if (!presents_.empty() && !glfw::IsWindowThread()) {
@@ -364,7 +362,7 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
   }
 #endif
   {
-    if (!pending_images_.empty() && !PrepareImageInitialization())
+    if (!pending_images_.empty() && !PrepareImageInitialization(info))
       return SUBMIT_RESULT_REJECTED;
     for (const auto &wait : info.waits) {
       auto timeline = rhi::QueryInterfacePtr<ID3D12Timeline>(wait.timeline).Get();
@@ -372,11 +370,15 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
         return SUBMIT_RESULT_REJECTED;
     }
     submission_failed_ = true;
-    ID3D12CommandList *lists[] = {init_list_.Get(), list_.Get()};
-    queue->NativeQueue()->ExecuteCommandLists(init_list_ ? 2 : 1, init_list_ ? lists : lists + 1);
+    ID3D12CommandList *lists[2];
+    UINT count = 0;
+    if (init_commands_)
+      lists[count++] = init_commands_->list_.Get();
+    lists[count++] = list_.Get();
+    queue->NativeQueue()->ExecuteCommandLists(count, lists);
     MarkSubmitted();
     for (const auto &pending : pending_images_)
-      pending.image->MarkInitialized(pending.state->used_subresources);
+      pending.image->MarkInitialized();
     for (auto &entry : as_dependencies_)
       entry.first->CommitDependencies(std::move(entry.second));
     as_dependencies_.clear();
@@ -621,8 +623,7 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
         return false;
     } else {
       const bool discard = attachment.load_op == ATTACHMENT_LOAD_OP_DISCARD;
-      if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState(), 0, 1,
-                              image, discard))
+      if (!TransitionImage(image, D3D12_RESOURCE_STATE_RENDER_TARGET, 0, 1, discard))
         return false;
       if (discard)
         DiscardColor(list_.Get(), image);
@@ -639,8 +640,7 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
     if (stencil && ds.stencil_load_op == ATTACHMENT_LOAD_OP_CLEAR)
       flags |= D3D12_CLEAR_FLAG_STENCIL;
     // D3D12_CLEAR_FLAGS select plane 0 (depth) and plane 1 (stencil).
-    if (!TransitionResource(depth->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depth->DefaultState(), 0, 1, depth,
-                            flags))
+    if (!TransitionImage(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, 0, 1, flags))
       return false;
     if (flags)
       list_->ClearDepthStencilView(dsv, static_cast<D3D12_CLEAR_FLAGS>(flags), ds.clear_value.depth,
@@ -848,8 +848,7 @@ bool D3D12CommandContextImpl::PrepareDrawBuffers(bool indexed) {
   }
   for (const auto &color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<ID3D12Image>(color.color_attachment).Get();
-    if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState(), 0, 1,
-                            image))
+    if (!TransitionImage(image, D3D12_RESOURCE_STATE_RENDER_TARGET))
       return false;
   }
   return true;
@@ -938,13 +937,13 @@ bool D3D12CommandContextImpl::PrepareGroups() {
               return false;
             }
 #endif
-          if (!TransitionResource(resource,
-                                  type == BINDING_TEXTURE2D
-                                      ? (compute_queue_ ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                                        : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-                                      : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  image->DefaultState(), view.base_mip, view.mip_count, image))
+          if (!TransitionImage(image,
+                               type == BINDING_TEXTURE2D
+                                   ? (compute_queue_ ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                     : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                                   : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               view.base_mip, view.mip_count))
             return false;
         }
         if (type == BINDING_RW_STRUCTURED_BUFFER || type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
@@ -1075,8 +1074,7 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image, const void *data, ui
       return false;
     }
   }
-  if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_COPY_DEST, native->DefaultState(), mip_level, 1,
-                          native, 1))
+  if (!TransitionImage(native, D3D12_RESOURCE_STATE_COPY_DEST, mip_level, 1, 1))
     return false;
   D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
   src.pResource = upload->NativeBuffer();
@@ -1216,8 +1214,7 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
       recording_failed_ = true;
       return nullptr;
     }
-    if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_COPY_SOURCE, native->DefaultState(),
-                            region.mip_level, 1, native))
+    if (!TransitionImage(native, D3D12_RESOURCE_STATE_COPY_SOURCE, region.mip_level))
       return nullptr;
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.pResource = native->NativeImage();
@@ -1248,8 +1245,7 @@ IDownloadToken *D3D12CommandContextImpl::CmdDownloadImage(IImage *image, const I
     recording_failed_ = true;
     return nullptr;
   }
-  if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_COPY_SOURCE, native->DefaultState(),
-                          region.mip_level, 1, native))
+  if (!TransitionImage(native, D3D12_RESOURCE_STATE_COPY_SOURCE, region.mip_level))
     return nullptr;
   D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
   src.pResource = native->NativeImage();

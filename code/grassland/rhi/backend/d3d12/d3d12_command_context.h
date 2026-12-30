@@ -28,7 +28,7 @@ class ID3D12CommandContext : public IObject {
   virtual void MarkSubmitted() = 0;
   virtual bool WasSubmitted() const = 0;
   virtual void UpdatePresentedImages() = 0;
-  virtual SubmitResult SubmitNative(const SubmitInfo &info, Event signal) = 0;
+  virtual SubmitResult SubmitNative(SubmitInfo &info, Event signal) = 0;
   virtual SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) = 0;
 };
 
@@ -59,7 +59,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
       const std::vector<RayTracingInstance> &instances,
       AccelerationStructureBuildMode mode = ACCELERATION_STRUCTURE_BUILD) override;
   ~D3D12CommandContextImpl() override;
-  static ICommandContext *Create(ID3D12Queue *queue);
+  static D3D12CommandContextImpl *Create(ID3D12Queue *queue);
   IDownloadToken *CmdDownloadBuffer(IBuffer *buffer, uint64_t offset, uint64_t size) override;
   IDownloadToken *CmdDownloadImage(IImage *image, const ImageDownloadRegion &region = {}) override;
   bool CmdUploadBuffer(IBuffer *buffer, uint64_t offset, const void *data, uint64_t size) override;
@@ -92,7 +92,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
-  SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
+  SubmitResult SubmitNative(SubmitInfo &info, Event signal) override;
   SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) override;
 
  private:
@@ -135,7 +135,13 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
-  bool PrepareImageInitialization();
+  bool PrepareImageInitialization(SubmitInfo &info);
+  void DiscardImage(ID3D12Image *image);
+  bool TransitionImage(ID3D12Image *image,
+                       D3D12_RESOURCE_STATES state,
+                       uint32_t first_mip = 0,
+                       uint32_t mip_count = 1,
+                       uint32_t initialized_planes = 0);
   bool TransitionResource(ID3D12Resource *resource,
                           D3D12_RESOURCE_STATES state,
                           D3D12_RESOURCE_STATES default_state,
@@ -147,7 +153,6 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
     D3D12_RESOURCE_STATES default_state;
-    uint32_t used_subresources{};
     uint32_t initialized_subresources{};
   };
 
@@ -163,8 +168,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<PendingImage> pending_images_;
-  ComPtr<ID3D12CommandAllocator> init_allocator_;
-  ComPtr<ID3D12GraphicsCommandList> init_list_;
+  ObjectPtr<D3D12CommandContextImpl> init_commands_;
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
   bool reusable_{};

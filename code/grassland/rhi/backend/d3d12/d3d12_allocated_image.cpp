@@ -14,6 +14,8 @@ D3D12AllocatedImageImpl::D3D12AllocatedImageImpl(ID3D12Device *device,
     : allocation_(std::move(allocation)),
       image_(std::move(image)) {
   InitializeD3D12Image(desc, device, image_.Get(), std::move(attachment));
+  // All allocated images here are RT/DS targets. Only placed ones have an explicit heap.
+  needs_initialization_ = allocation_->GetHeap() != nullptr;
 }
 
 D3D12AllocatedImageImpl::~D3D12AllocatedImageImpl() {
@@ -64,17 +66,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   auto attachment = CreateAttachmentView(device, image.Get());
   if (!attachment)
     return nullptr;
-  auto result =
-      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
-  // D3D12MA returns no explicit heap for a committed resource. Only placed RT/DS
-  // textures need metadata initialization under the legacy barrier model.
-  if (result->allocation_->GetHeap() &&
-      (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) {
-    static_assert(2 * D3D12_REQ_MIP_LEVELS < 32);
-    const uint32_t count = desc.mip_levels * (HasStencil(desc.format) ? 2u : 1u);
-    result->pending_initialization_ = (1u << count) - 1;
-  }
-  return result;
+  return new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
 }
 
 IImage *CreateD3D12AllocatedImage(ID3D12Device *device, const ImageDesc &desc) {
@@ -114,12 +106,12 @@ bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
-uint32_t D3D12AllocatedImageImpl::PendingInitializationMask() const {
-  return pending_initialization_;
+bool D3D12AllocatedImageImpl::NeedsInitialization() const {
+  return needs_initialization_;
 }
 
-void D3D12AllocatedImageImpl::MarkInitialized(uint32_t subresources) {
-  pending_initialization_ &= ~subresources;
+void D3D12AllocatedImageImpl::MarkInitialized() {
+  needs_initialization_ = false;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
