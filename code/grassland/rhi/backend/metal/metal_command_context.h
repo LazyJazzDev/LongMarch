@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <tuple>
 #include <unordered_map>
 
 #include "grassland/rhi/backend/backend_binding_group.h"
@@ -68,7 +69,11 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
   bool CmdDispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1) override;
   bool CmdBindProgram(IProgram *program) override;
   bool CmdBindGroup(uint32_t index, IBindingGroup *group) override;
-  bool CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level = 0) override;
+  bool CmdUploadImage(IImage *image,
+                      const void *data,
+                      uint64_t row_pitch,
+                      uint32_t mip_level = 0,
+                      uint32_t slice = 0) override;
   bool CmdBeginRendering(const RenderingInfo &info) override;
   bool CmdEndRendering() override;
   bool CmdBindVertexBuffer(uint32_t binding, IBuffer *buffer, uint64_t offset = 0) override;
@@ -119,7 +124,7 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
   uint32_t target_width_{}, target_height_{};
 #if !defined(NDEBUG)
   std::vector<ImageFormat> color_formats_;
-  std::vector<std::pair<IImage *, uint32_t>> attachment_mips_;
+  std::vector<std::tuple<IImage *, uint32_t, uint32_t>> attachments_;
   ImageFormat depth_format_{IMAGE_FORMAT_UNKNOWN};
 #endif
   std::vector<IMetalBindingVersion *> groups_;

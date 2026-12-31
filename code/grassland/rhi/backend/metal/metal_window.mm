@@ -111,7 +111,7 @@ bool MetalWindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
   layer_->setDrawableSize(CGSizeMake(width, height));
   NSWindow *native = glfwGetCocoaWindow(GLFWWindow());
   ((CAMetalLayer *)layer_.get()).contentsScale = native.backingScaleFactor;
-  desc_ = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), format};
+  desc_ = {IMAGE_TYPE_2D, format, static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
   valid_ = true;
   return true;
 }

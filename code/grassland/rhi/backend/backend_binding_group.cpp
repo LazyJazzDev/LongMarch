@@ -14,8 +14,12 @@
 #include "grassland/rhi/rhi_image.h"
 
 namespace grassland::rhi::backend {
+bool ImageRangeContains(const ImageSubresourceRange &range, uint32_t mip, uint32_t layer) {
+  return mip - range.base_mip < range.mip_count && layer - range.base_layer < range.layer_count;
+}
+
 bool IsStorageImageBinding(BindingType type) {
-  return type == BINDING_RW_TEXTURE2D;
+  return type >= BINDING_RW_TEXTURE2D && type <= BINDING_RW_TEXTURE3D;
 }
 
 bool WritableBinding(BindingType type) {
@@ -23,12 +27,12 @@ bool WritableBinding(BindingType type) {
 }
 
 bool IsImageBinding(BindingType type) {
-  return type == BINDING_TEXTURE2D || type == BINDING_RW_TEXTURE2D;
+  return type >= BINDING_TEXTURE2D && type <= BINDING_RW_TEXTURE3D;
 }
 
 namespace {
 bool NormalizeRange(ImageSubresourceRange &view, const ImageDesc &desc, bool sampled) {
-  constexpr uint32_t layers = 1;
+  const uint32_t layers = desc.type == IMAGE_TYPE_3D ? 1 : desc.depth_or_layers;
   if (view.base_mip >= desc.mip_levels || view.base_layer >= layers)
     return false;
   if (!view.mip_count)
@@ -58,9 +62,10 @@ bool NormalizeImageView(IImage *image, ImageViewDesc &desc) {
     return false;
   switch (desc.usage) {
     case IMAGE_VIEW_USAGE_COLOR_ATTACHMENT:
-      return desc.type == IMAGE_VIEW_TYPE_2D && IsColorFormat(source.format);
+      return desc.type == IMAGE_VIEW_TYPE_2D && source.type == IMAGE_TYPE_2D && range.layer_count == 1 &&
+             IsColorFormat(source.format);
     case IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT:
-      return desc.type == IMAGE_VIEW_TYPE_2D && depth && !range.base_mip;
+      return desc.type == IMAGE_VIEW_TYPE_2D && depth && !range.base_mip && IsSingleLayer2D(source);
     case IMAGE_VIEW_USAGE_STORAGE:
       if (depth)
         return false;
@@ -72,13 +77,44 @@ bool NormalizeImageView(IImage *image, ImageViewDesc &desc) {
     default:
       return false;
   }
-  return desc.type == IMAGE_VIEW_TYPE_2D;
+  if (source.type == IMAGE_TYPE_3D)
+    return desc.type == IMAGE_VIEW_TYPE_3D;
+  switch (desc.type) {
+    case IMAGE_VIEW_TYPE_2D:
+      return range.layer_count == 1;
+    case IMAGE_VIEW_TYPE_2D_ARRAY:
+      return true;
+    case IMAGE_VIEW_TYPE_CUBE:
+    case IMAGE_VIEW_TYPE_CUBE_ARRAY:
+      return sampled && source.width == source.height &&
+             (desc.type == IMAGE_VIEW_TYPE_CUBE ? range.layer_count == 6 : range.layer_count % 6 == 0);
+    default:
+      return false;
+  }
 }
 
 ImageViewDesc BindingViewDesc(BindingType type) {
   ImageViewDesc desc;
   if (IsStorageImageBinding(type))
     desc.usage = IMAGE_VIEW_USAGE_STORAGE;
+  switch (type) {
+    case BINDING_TEXTURE2DARRAY:
+    case BINDING_RW_TEXTURE2DARRAY:
+      desc.type = IMAGE_VIEW_TYPE_2D_ARRAY;
+      break;
+    case BINDING_TEXTURE3D:
+    case BINDING_RW_TEXTURE3D:
+      desc.type = IMAGE_VIEW_TYPE_3D;
+      break;
+    case BINDING_TEXTURECUBE:
+      desc.type = IMAGE_VIEW_TYPE_CUBE;
+      break;
+    case BINDING_TEXTURECUBEARRAY:
+      desc.type = IMAGE_VIEW_TYPE_CUBE_ARRAY;
+      break;
+    default:
+      break;
+  }
   return desc;
 }
 
@@ -130,10 +166,12 @@ bool ValidateRendering(const RenderingInfo &info, uint32_t &width, uint32_t &hei
       return false;
     const auto &desc = image->GetDesc();
     ImageDesc level;
-    if (!IsColorFormat(desc.format) || !ImageMipDesc(desc, color.mip_level, level) || !match_extent(level))
+    if (desc.type == IMAGE_TYPE_3D || !IsColorFormat(desc.format) || color.slice >= desc.depth_or_layers ||
+        !ImageMipDesc(desc, color.mip_level, level) || !match_extent(level))
       return false;
     for (size_t j = 0; j < i; ++j)
-      if (colors[j].color_attachment == image && colors[j].mip_level == color.mip_level)
+      if (colors[j].color_attachment == image && colors[j].mip_level == color.mip_level &&
+          colors[j].slice == color.slice)
         return false;
   }
   if (!ds.image)
@@ -161,10 +199,11 @@ const RenderingInfo *ResolveRendering(const RenderingInfo &input,
     if (!color.view)
       continue;
     const auto &desc = color.view->GetDesc();
-    if (color.color_attachment || color.mip_level || desc.usage != IMAGE_VIEW_USAGE_COLOR_ATTACHMENT)
+    if (color.color_attachment || color.mip_level || color.slice || desc.usage != IMAGE_VIEW_USAGE_COLOR_ATTACHMENT)
       return nullptr;
     color.color_attachment = color.view->BorrowedImage();
     color.mip_level = desc.range.base_mip;
+    color.slice = desc.range.base_layer;
   }
   auto &depth = storage.depth_stencil;
   if (depth.view) {

@@ -129,7 +129,7 @@ int RunCube(grassland::rhi::IDevice *device) {
     ubo.projection = glm::perspectiveZO(glm::radians(45.0f), float(extent.width) / extent.height, 3.5f, 6.5f);
     RETURN_IF_FAIL(context->CmdUploadBuffer(uniform.Get(), 0, &ubo, sizeof(ubo)));
     if (!depth || depth->GetDesc().width != extent.width || depth->GetDesc().height != extent.height) {
-      depth = device->CreateImage({extent.width, extent.height, IMAGE_FORMAT_D32_SFLOAT});
+      depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, extent.width, extent.height});
       if (!depth)
         return 1;
     }

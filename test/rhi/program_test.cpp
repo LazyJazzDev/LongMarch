@@ -6,6 +6,9 @@
 #include "grassland/rhi/backend/backend_shader_compiler.h"
 #include "grassland/util/virtual_file_system.h"
 #include "native_binding_test_util.h"
+#if defined(LONGMARCH_VULKAN_ENABLED)
+#include "grassland/rhi/backend/vulkan/vulkan_util.h"
+#endif
 #if defined(LONGMARCH_D3D12_ENABLED)
 #include <d3d12sdklayers.h>
 
@@ -394,9 +397,9 @@ TEST_P(RhiProgram, IntegerTextureLoadWorksAlongsideFloatSampling) {
                             {3, BINDING_RW_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
   ObjPtr<IComputeProgram> program = device->CreateComputeProgram({shader.Get(), {{layout}}});
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
-  ObjPtr<IImage> integers = device->CreateImage({1, 1, IMAGE_FORMAT_R32G32B32A32_INT});
-  ObjPtr<IImage> colors = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> output = device->CreateImage({1, 1, IMAGE_FORMAT_R32G32B32A32_INT});
+  ObjPtr<IImage> integers = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_INT, 1, 1});
+  ObjPtr<IImage> colors = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
+  ObjPtr<IImage> output = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_INT, 1, 1});
   ObjPtr<ISampler> sampler = device->CreateSampler({SAMPLER_FILTER_NEAREST});
   ASSERT_TRUE(program && group && integers && colors && output && sampler);
   ASSERT_TRUE(group->BindResource(0, integers.Get()));
@@ -678,7 +681,7 @@ TEST_P(RhiProgram, BindingUpdatesAreTransactionalAndForkOnlyCapturedVersions) {
   ASSERT_TRUE(device);
   ObjPtr<IBuffer> a = device->CreateBuffer({512});
   ObjPtr<IBuffer> b = device->CreateBuffer({256});
-  ObjPtr<IImage> image = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   ASSERT_TRUE(a);
   ASSERT_TRUE(b);
   ASSERT_TRUE(image);
@@ -756,8 +759,8 @@ TEST_P(RhiProgram, TypedBindingArraysPreserveSparseVersionsAndPartialUpdates) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   ObjPtr<IBuffer> buffer = device->CreateBuffer({512});
-  ObjPtr<IImage> first = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> second = device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> first = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
+  ObjPtr<IImage> second = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, 2});
   ASSERT_TRUE(buffer);
   ASSERT_TRUE(first);
   ASSERT_TRUE(second);
@@ -919,6 +922,29 @@ TEST_P(RhiProgram, StructuredLayoutStrideControlsCompatibilityAndRanges) {
   ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
   EXPECT_FALSE(commands->CmdBindGroup(0, group.Get()));
 }
+
+#if defined(LONGMARCH_VULKAN_ENABLED)
+TEST(IBindingGroup, VulkanDescriptorTypesMatchBindingKinds) {
+  auto check = [](BindingType type, VkDescriptorType expected) {
+    SCOPED_TRACE(type);
+    EXPECT_EQ(backend::vulkan::NativeDescriptorType(type), expected);
+    EXPECT_EQ(backend::IsImageBinding(type),
+              expected == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || expected == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    EXPECT_EQ(backend::IsStorageImageBinding(type), expected == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  };
+  check(BINDING_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+  for (auto type : {BINDING_STRUCTURED_BUFFER, BINDING_RW_STRUCTURED_BUFFER, BINDING_BYTE_ADDRESS_BUFFER,
+                    BINDING_RW_BYTE_ADDRESS_BUFFER})
+    check(type, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+  for (auto type :
+       {BINDING_TEXTURE2D, BINDING_TEXTURE2DARRAY, BINDING_TEXTURE3D, BINDING_TEXTURECUBE, BINDING_TEXTURECUBEARRAY})
+    check(type, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+  for (auto type : {BINDING_RW_TEXTURE2D, BINDING_RW_TEXTURE2DARRAY, BINDING_RW_TEXTURE3D})
+    check(type, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+  check(BINDING_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLER);
+  check(BINDING_ACCELERATION_STRUCTURE, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+}
+#endif
 
 #if defined(LONGMARCH_D3D12_ENABLED)
 TEST(IBindingGroup, CpuDescriptorsAreFinalBeforeProgramBinding) {

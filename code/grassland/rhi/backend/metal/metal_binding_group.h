@@ -13,7 +13,7 @@ class IMetalBindingVersion : public IObject {
   virtual const BindingLayoutDesc &GetLayout() const = 0;
   virtual const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const = 0;
 #if !defined(NDEBUG)
-  virtual bool UsesImageMip(IImage *image, uint32_t mip) const = 0;
+  virtual bool UsesImageSubresource(IImage *image, uint32_t mip, uint32_t layer) const = 0;
 #endif
   virtual bool IsComplete() const = 0;
   virtual ObjectPtr<IMetalBindingVersion> Clone() const = 0;
@@ -72,7 +72,7 @@ class MetalBindingVersionImpl final : public Object<IMetalBindingVersion> {
 
   const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const override;
 #if !defined(NDEBUG)
-  bool UsesImageMip(IImage *image, uint32_t mip) const override;
+  bool UsesImageSubresource(IImage *image, uint32_t mip, uint32_t layer) const override;
 #endif
 
   bool IsComplete() const override;

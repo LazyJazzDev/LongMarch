@@ -14,7 +14,9 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::d3d12::ID3D12ImageView,
 
 namespace grassland::rhi::backend::d3d12 {
 
-D3D12_UNORDERED_ACCESS_VIEW_DESC StorageImageView(const ImageDesc &image, const ImageSubresourceRange &range);
+D3D12_UNORDERED_ACCESS_VIEW_DESC StorageImageView(const ImageDesc &image,
+                                                  const ImageSubresourceRange &range,
+                                                  bool array);
 D3D12_RENDER_TARGET_VIEW_DESC ColorImageView(const ImageDesc &image, const ImageSubresourceRange &view);
 
 // Common resource access; derived classes define ownership and validity.

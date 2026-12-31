@@ -624,7 +624,7 @@ TEST_P(RhiBuffer, GraphicsWritesInvalidateEarlierTransferReads) {
   ObjPtr<IProgram> program = device->CreateProgram(desc);
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(desc.pipeline_layout.groups[0]);
   ObjPtr<IBuffer> values = device->CreateBuffer({16});
-  ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, 2});
   ASSERT_TRUE(program && group && values && image);
   ASSERT_TRUE(group->BindResource(0, values.Get()));
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();

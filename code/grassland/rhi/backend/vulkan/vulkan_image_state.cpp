@@ -4,6 +4,10 @@
 namespace grassland::rhi::backend::vulkan {
 namespace {
 constexpr VkAccessFlags kAllMemory = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+
+bool TransferLayout(uint32_t layout) {
+  return layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+}
 }  // namespace
 
 ResourceAccess VulkanAccess(VkPipelineStageFlags stages, VkAccessFlags access) {
@@ -19,11 +23,15 @@ VulkanCommandContextImpl::ImageTracker &VulkanCommandContextImpl::TrackImage(IVu
   if (found != image_states_.end())
     return found->second;
   const auto &desc = rhi::QueryInterfacePtr<IImage>(image)->GetDesc();
-  const auto layout = image->DefaultLayout();
-  const ImageState initial{
-      static_cast<uint32_t>(layout),
-      VulkanAccess(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? 0u : kAllMemory)};
-  return image_states_.try_emplace(image, desc.mip_levels, 1, 1, initial).first->second;
+  const uint32_t layers = desc.type == IMAGE_TYPE_3D ? 1 : desc.depth_or_layers;
+  if (image->PendingInitialization())
+    pending_images_.push_back(image);
+  // Depth and stencil use one combined layout. A 3D mip has only one array layer.
+  // Queue waits, the preceding submission's global dependency or the initialization
+  // preamble make the default layout available before the first access.
+  const ImageState initial{static_cast<uint32_t>(image->DefaultLayout()),
+                           VulkanAccess(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0)};
+  return image_states_.try_emplace(image, desc.mip_levels, layers, 1, initial).first->second;
 }
 
 void VulkanCommandContextImpl::AddImageBarrier(IVulkanImage *image, const ImageBarrier &transition) {
@@ -36,7 +44,9 @@ void VulkanCommandContextImpl::AddImageBarrier(IVulkanImage *image, const ImageB
   barrier.oldLayout = static_cast<VkImageLayout>(before.layout);
   barrier.newLayout = static_cast<VkImageLayout>(after.layout);
   barrier.srcAccessMask = before.scope.access;
-  barrier.dstAccessMask = after.scope.access;
+  // Returning to GENERAL publishes the final writes for the next submission.
+  barrier.dstAccessMask =
+      after.layout == VK_IMAGE_LAYOUT_GENERAL && !after.scope.access ? kAllMemory : after.scope.access;
   barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   barrier.image = image->NativeImage();
   barrier.subresourceRange = {image->Aspect(), range.base_mip, range.mip_count, range.base_layer, range.layer_count};
@@ -60,24 +70,31 @@ bool VulkanCommandContextImpl::TransitionImage(IVulkanImage *image,
                                                VkImageLayout layout,
                                                VkPipelineStageFlags stages,
                                                VkAccessFlags access,
-                                               uint32_t first_mip,
-                                               uint32_t mip_count) {
+                                               const ImageStateRange &range,
+                                               uint32_t upload_z) {
   auto &tracker = TrackImage(image);
-  auto range = tracker.FullRange();
-  if (first_mip >= range.mip_count || mip_count > range.mip_count - first_mip) {
-    recording_failed_ = true;
-    return false;
-  }
-  range.base_mip = first_mip;
-  range.mip_count = mip_count ? mip_count : range.mip_count - first_mip;
-  const ImageState next{static_cast<uint32_t>(layout), VulkanAccess(stages, access)};
+  if (!compute_queue_ && TransferLayout(layout) && image->DefaultLayout() == VK_IMAGE_LAYOUT_GENERAL)
+    pending_transfers_.insert(image);
+  const ImageState next{static_cast<uint32_t>(layout), VulkanAccess(stages, access), upload_z};
   if (!tracker.Transition(
-          range, next, [&](const ImageBarrier &barrier) { AddImageBarrier(image, barrier); },
-          render_target_ != nullptr)) {
+          range, next, [&](const ImageBarrier &barrier) { AddImageBarrier(image, barrier); }, rendering_active_)) {
     recording_failed_ = true;
     return false;
   }
   FlushImageBarriers();
   return true;
 }
+
+void VulkanCommandContextImpl::RestoreImageLayouts(IVulkanImage *image, ImageTracker &tracker, bool transfers_only) {
+  const auto emit = [&](const ImageBarrier &barrier) { AddImageBarrier(image, barrier); };
+  if (transfers_only) {
+    tracker.RestoreMatching(
+        {VK_IMAGE_LAYOUT_GENERAL,
+         VulkanAccess(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)},
+        TransferLayout, emit);
+  } else {
+    tracker.Restore(emit);
+  }
+}
+
 }  // namespace grassland::rhi::backend::vulkan

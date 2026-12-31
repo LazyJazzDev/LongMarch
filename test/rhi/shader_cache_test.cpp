@@ -210,7 +210,7 @@ TEST_F(ShaderCacheTest, OfflineMipProgramReplaysAndGeneratesOnMetal) {
   // Prepare only the internal pipeline, as an offline bundle tool would.
   ASSERT_TRUE(CreateMipGenerationProgram(device.Get()));
   ASSERT_TRUE(ConfigureShaderCache({directory_, true, true}));
-  ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, 4});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 4});
   ASSERT_TRUE(image);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);

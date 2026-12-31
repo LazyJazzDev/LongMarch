@@ -30,5 +30,6 @@ MTL::PrimitiveType NativePrimitiveTopology(PrimitiveTopology topology);
 MTL::BlendFactor NativeBlendFactor(BlendFactor factor, bool alpha = false);
 MTL::BlendOperation NativeBlendOp(BlendOp op);
 bool SupportsImageStorage(ImageFormat format);
+bool SupportsWritableTextures(MTL::Device *device);
 MTL::PixelFormat NativeImageFormat(ImageFormat format);
 }  // namespace grassland::rhi::backend::metal

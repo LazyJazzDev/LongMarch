@@ -6,7 +6,13 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::IImage, grassland::rhi::IObject, "150542
 LONGMARCH_RHI_INTERFACE(grassland::rhi::IImageView, grassland::rhi::IObject, "16d08e25-6b12-42fd-9cfc-81744aa947bf")
 
 namespace grassland::rhi {
-typedef enum { IMAGE_VIEW_TYPE_2D } ImageViewType;
+typedef enum {
+  IMAGE_VIEW_TYPE_2D,
+  IMAGE_VIEW_TYPE_2D_ARRAY,
+  IMAGE_VIEW_TYPE_3D,
+  IMAGE_VIEW_TYPE_CUBE,
+  IMAGE_VIEW_TYPE_CUBE_ARRAY
+} ImageViewType;
 
 typedef enum {
   IMAGE_VIEW_USAGE_SAMPLED,
@@ -20,7 +26,8 @@ struct ImageSubresourceRange {
   uint32_t base_mip{}, mip_count{}, base_layer{}, layer_count{};
 };
 
-// Shader LOD zero is relative to base_mip. A 2D image has one layer.
+// Shader LOD and layer indices are relative to the view. Cube views select six
+// consecutive layers (+X,-X,+Y,-Y,+Z,-Z). A 3D mip has one layer across all Z.
 struct ImageViewDesc {
   ImageViewType type{IMAGE_VIEW_TYPE_2D};
   ImageViewUsage usage{IMAGE_VIEW_USAGE_SAMPLED};

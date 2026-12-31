@@ -74,7 +74,7 @@ bool TransitionAccess(ResourceAccess &current, const ResourceAccess &next) {
 }
 
 bool ImageState::operator==(const ImageState &other) const {
-  return layout == other.layout && scope == other.scope;
+  return layout == other.layout && scope == other.scope && last_upload_z == other.last_upload_z;
 }
 
 TrackedImage::TrackedImage(uint32_t mips, uint32_t layers, uint32_t planes, const ImageState &initial)
@@ -107,7 +107,12 @@ bool TrackedImage::Transition(const ImageStateRange &range,
       batch.Add(part, before, next);
       return next;
     }
+    // Increasing uploads of complete planes cannot overlap. A rewind, a
+    // repeated Z or an intervening access starts a new ordered sequence.
+    if (next.last_upload_z != UINT32_MAX && next.last_upload_z > before.last_upload_z)
+      return next;
     auto after = before;
+    after.last_upload_z = next.last_upload_z;
     if (TransitionAccess(after.scope, next.scope))
       batch.Add(part, before, after);
     return after;
@@ -119,15 +124,20 @@ bool TrackedImage::Transition(const ImageStateRange &range,
 void TrackedImage::Restore(const Emit &emit) {
   if (!restore_)
     return;
-  // Queue completion provides memory ordering. Only changed layouts persist.
+  RestoreMatching(initial_, nullptr, emit);
+  restore_ = false;
+}
+
+void TrackedImage::RestoreMatching(const ImageState &target, bool (*matches)(uint32_t), const Emit &emit) {
   ImageBatch batch(emit);
   states_.Update(FullRange(), [&](const ImageStateRange &part, const ImageState &before) {
-    if (before.layout != initial_.layout)
-      batch.Add(part, before, initial_);
-    return initial_;
+    if (matches && !matches(before.layout))
+      return before;
+    if (before.layout != target.layout)
+      batch.Add(part, before, target);
+    return target;
   });
   batch.Flush();
-  restore_ = false;
 }
 
 bool TrackedImage::FullyInitialized() const {

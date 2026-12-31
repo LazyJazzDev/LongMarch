@@ -19,6 +19,10 @@ uint32_t PlaneCount(DXGI_FORMAT format) {
   return format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_R24G8_TYPELESS ? 2 : 1;
 }
 
+uint32_t Layers(const D3D12_RESOURCE_DESC &desc) {
+  return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
+}
+
 D3D12_TEXTURE_BARRIER MakeBarrier(ID3D12Resource *resource,
                                   const D3D12_BARRIER_SUBRESOURCE_RANGE &range,
                                   D3D12_BARRIER_ACCESS before,
@@ -58,22 +62,18 @@ D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource) : D3D12TrackedIma
 
 D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc)
     : resource_(resource),
-      states_(desc.MipLevels, 1, PlaneCount(desc.Format), {D3D12_BARRIER_LAYOUT_COMMON, {}}) {
+      states_(desc.MipLevels, Layers(desc), PlaneCount(desc.Format), {D3D12_BARRIER_LAYOUT_COMMON, {}}) {
 }
 
-bool D3D12TrackedImage::Transition(uint32_t first_mip,
-                                   uint32_t mip_count,
+void D3D12TrackedImage::Transition(const ImageSubresourceRange &view,
                                    D3D12_BARRIER_ACCESS access,
-                                   uint32_t initialized_planes,
+                                   bool initializes_view,
                                    std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
-  auto range = states_.FullRange();
-  if (first_mip >= range.mip_count || mip_count > range.mip_count - first_mip)
-    return false;
-  range.base_mip = first_mip;
-  range.mip_count = mip_count ? mip_count : range.mip_count - first_mip;
-  return states_.Transition(
+  const ImageStateRange range{
+      view.base_mip, view.mip_count, view.base_layer, view.layer_count, 0, states_.FullRange().plane_count};
+  states_.Transition(
       range, Usage(access), [&](const ImageBarrier &barrier) { barriers.push_back(NativeBarrier(resource_, barrier)); },
-      false, initialized_planes);
+      false, initializes_view ? (1u << range.plane_count) - 1u : 0u);
 }
 
 void D3D12TrackedImage::Restore(std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
@@ -101,7 +101,7 @@ void InitializeImageMetadata(ID3D12GraphicsCommandList7 *list, ID3D12Resource *r
                       : (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                           ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
                           : D3D12_BARRIER_ACCESS_RENDER_TARGET;
-  const D3D12_BARRIER_SUBRESOURCE_RANGE all{0, desc.MipLevels, 0, 1, 0, PlaneCount(desc.Format)};
+  const D3D12_BARRIER_SUBRESOURCE_RANGE all{0, desc.MipLevels, 0, Layers(desc), 0, PlaneCount(desc.Format)};
   auto barrier = MakeBarrier(resource, all, D3D12_BARRIER_ACCESS_NO_ACCESS, access);
   barrier.SyncBefore = D3D12_BARRIER_SYNC_NONE;
   barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;

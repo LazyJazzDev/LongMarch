@@ -38,7 +38,7 @@ class VulkanRenderTargetPool final {
   VkDevice device_;
   std::mutex mutex_;
   std::map<std::vector<int>, VkRenderPass> passes_;
-  // Contexts retain the attachment views. Retire destroys dependent framebuffers before their views.
+  // Contexts retain the images. Retire destroys dependent framebuffers before their views.
   Framebuffers framebuffers_;
   std::unordered_map<VkImageView, std::vector<Link>> by_view_;
 };

@@ -43,7 +43,7 @@ TEST_P(RhiFormats, ColorUploadsAndSubrectangleDownloadsPreserveNativeBytes) {
   for (auto c : formats) {
     SCOPED_TRACE(to_string(c.format));
     EXPECT_EQ(ImageFormatSize(c.format), c.channels * c.bytes);
-    ObjPtr<IImage> image = device->CreateImage({11, 7, c.format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, c.format, 11, 7});
     if (c.channels == 3 && !image)
       continue;  // Three-channel textures are not required by every native API.
     ASSERT_TRUE(image);
@@ -76,7 +76,7 @@ TEST_P(RhiFormats, IntegerClearsUseNumericValuesForTransferAndRenderPass) {
     if (!signed_integer && !IsUnsignedIntegerFormat(c.format))
       continue;
     SCOPED_TRACE(to_string(c.format));
-    ObjPtr<IImage> image = device->CreateImage({8, 8, c.format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, c.format, 8, 8});
     if (c.channels == 3 && !image)
       continue;
     ASSERT_TRUE(image);
@@ -133,7 +133,7 @@ TEST_P(RhiFormats, FloatClearValuesPreserveFloatAndNormalizedColors) {
     if (IsSignedIntegerFormat(c.format) || IsUnsignedIntegerFormat(c.format))
       continue;
     SCOPED_TRACE(to_string(c.format));
-    ObjPtr<IImage> image = device->CreateImage({7, 5, c.format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, c.format, 7, 5});
     if (c.channels == 3 && !image)
       continue;
     ASSERT_TRUE(image);
@@ -171,7 +171,7 @@ TEST_P(RhiFormats, D16DepthSubrectangleKeepsTwoBytePixels) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
-  ObjPtr<IImage> image = device->CreateImage({13, 7, IMAGE_FORMAT_D16_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D16_UNORM, 13, 7});
   ASSERT_TRUE(image);
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   RenderingInfo info;
@@ -196,7 +196,7 @@ TEST_P(RhiFormats, FloatSignedAndUnsignedVertexInputsRenderEveryDimension) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
-  ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8});
   ASSERT_TRUE(image);
   for (int kind = 0; kind < 3; ++kind) {
     for (uint32_t n = 1; n <= 4; ++n) {
@@ -273,7 +273,7 @@ TEST_P(RhiFormats, IntegerStorageWritesAndRenderTargetsPreserveValues) {
     if (!signed_integer && !IsUnsignedIntegerFormat(c.format))
       continue;
     SCOPED_TRACE(to_string(c.format));
-    ObjPtr<IImage> image = device->CreateImage({8, 8, c.format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, c.format, 8, 8});
     if (c.channels == 3 && !image)
       continue;
     ASSERT_TRUE(image);
@@ -357,7 +357,7 @@ TEST_P(RhiFormats, ClearValueSelectsDepthForStandaloneAndRendering) {
   // Stencil rendering is tested through color output; do not read back stencil images.
   for (auto format : {IMAGE_FORMAT_D16_UNORM, IMAGE_FORMAT_D32_SFLOAT}) {
     SCOPED_TRACE(to_string(format));
-    ObjPtr<IImage> image = device->CreateImage({7, 5, format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 7, 5});
     ASSERT_TRUE(image);
     for (bool render_pass : {false, true}) {
       ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
@@ -399,7 +399,7 @@ TEST_P(RhiFormats, IntegerClearsPreserveBoundDescriptorTablesAndOrderWrites) {
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
-  ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 4, 4});
   ASSERT_TRUE(image);
   ObjPtr<IShader> shader = device->CreateShaderFromSource(R"(
     RHI_RW_TEXTURE2D(0, 0, uint, target);
@@ -419,7 +419,8 @@ TEST_P(RhiFormats, IntegerClearsPreserveBoundDescriptorTablesAndOrderWrites) {
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
-  std::array<ObjPtr<IDownloadToken>, 4> tokens;
+  // Exceed a small D3D12 descriptor page while keeping the original table bound.
+  std::array<ObjPtr<IDownloadToken>, 64> tokens;
   for (uint32_t i = 0; i < tokens.size(); ++i) {
     ClearValue value;
     value.color.uint32 = {0x80000001u + i * 4, 0, 0, 0};

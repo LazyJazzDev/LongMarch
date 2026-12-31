@@ -60,9 +60,19 @@ def check_path(executable, mode, directory):
     env["VK_INSTANCE_LAYERS"] = os.pathsep.join(layers)
     env["VK_LAYER_SETTINGS_PATH"] = str(directory)
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
+    retirement = "RhiVulkanImageView.RetiresOnlyDependentFramebuffers"
+    implicit = "RhiVulkanImageView.ReusesImplicitLayersWithinRecording"
+    fragmented = "Backends/RhiMip.DimensionsComputeInitializesFragmentedArrayInPlace"
     result = subprocess.run(
         [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
-         ":Backends/RhiImage.ExplicitView*/*:RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"],
+         ":Backends/RhiPCF.LateBindingSamplesPreviousDepthAndPreservesUntouchedMip/*"
+         ":Backends/RhiImage.ExplicitView*/*:RhiVulkanImageView.SubmissionRetainsSelectedAttachment"
+         ":RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"
+         ":Backends/RhiPCF.BindsNonOverlappingDepthMipBeforeAndDuringRendering/*"
+         ":Backends/RhiMip.DimensionsDrawCapturesCubeArrayFaceRange/*"
+         ":Backends/RhiMip.DimensionsDrawToSelectedMipAndLayers/*"
+         ":Backends/RhiMip.DimensionsClearUntouchedMipAfterLateBinding/*"
+         f":Backends/RhiMip.DimensionsValidateAttachmentAndClearRanges/*:{retirement}:{implicit}:{fragmented}/*"],
         env=env, capture_output=True, timeout=120,
     )
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
@@ -80,6 +90,28 @@ def check_path(executable, mode, directory):
     for command in ("vkCreateRenderPass(", "vkCreateFramebuffer("):
         if bool(output.count(command)) != (mode == "fallback"):
             raise RuntimeError(f"{executable.name}/{mode}: unexpected {command} usage\n{output}")
+    # Disjoint array uploads need no intervening barriers. The final copy
+    # overwrites one of those layers and must be ordered after its first write.
+    copies = [run.split("[       OK ]", 1)[0].split("vkCmdCopyBufferToImage(")
+              for run in output.split(f"[ RUN      ] {fragmented}/")[1:]]
+    vulkan_copies = [parts for parts in copies if len(parts) > 1]
+    if len(vulkan_copies) != 1 or len(vulkan_copies[0]) != 1026:
+        raise RuntimeError("Expected 1024 layer uploads and one overwrite")
+    gaps = vulkan_copies[0][1:-1]
+    if any("vkCmdPipelineBarrier(" in gap for gap in gaps[:-1]) or "vkCmdPipelineBarrier(" not in gaps[-1]:
+        raise RuntimeError("Expected only the overlapping upload to require a barrier")
+    trace = output.split(f"[ RUN      ] {implicit}", 1)[-1].split(f"[       OK ] {implicit}", 1)[0]
+    # Two implicit layer views per recording, independent of pass count. The image owns no views.
+    if trace.count("vkCreateImageView(") != 4 or trace.count("vkDestroyImageView(") != 4:
+        raise RuntimeError(f"Unexpected implicit layer view lifetime\n{trace}")
+    if mode == "fallback":
+        if trace.count("vkCreateFramebuffer(") != 4 or trace.count("vkDestroyFramebuffer(") != 4:
+            raise RuntimeError(f"Unexpected implicit layer framebuffer lifetime\n{trace}")
+        trace = output.split(f"[ RUN      ] {retirement}", 1)[-1].split(f"[       OK ] {retirement}", 1)[0]
+        # Retire the unused view, each slice, shared depth, and two remaining colors.
+        destroyed = [batch.count("vkDestroyFramebuffer(") for batch in trace.split("vkDestroyImageView(")]
+        if trace.count("vkCreateFramebuffer(") != 4 or destroyed != [0, 2, 1, 1, 0, 0, 0]:
+            raise RuntimeError(f"Unexpected framebuffer reuse or retirement order: {destroyed}\n{trace}")
     ownership = "RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"
     trace = output.split(f"[ RUN      ] {ownership}", 1)[-1].split(f"[       OK ] {ownership}", 1)[0]
     # Two independent full views, two single-level views and one intermediate range.

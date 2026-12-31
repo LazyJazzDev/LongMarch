@@ -221,18 +221,26 @@ bool VulkanBindingVersionImpl::Write(size_t binding_index,
 }
 
 bool ValidatePipelineBindings(VkPhysicalDevice device, const PipelineLayoutDesc &layout) {
-  VkPhysicalDeviceProperties properties{};
-  vkGetPhysicalDeviceProperties(device, &properties);
-  const auto &limits = properties.limits;
-  if (layout.groups.size() > limits.maxBoundDescriptorSets)
-    return false;
   VkPhysicalDeviceAccelerationStructurePropertiesKHR as{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
   VkPhysicalDeviceProperties2 extended{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &as};
   vkGetPhysicalDeviceProperties2(device, &extended);
+  const auto &limits = extended.properties.limits;
+  if (layout.groups.size() > limits.maxBoundDescriptorSets)
+    return false;
+  VkPhysicalDeviceFeatures features{};
+  vkGetPhysicalDeviceFeatures(device, &features);
   uint64_t totals[6]{}, stages[9][6]{};
   for (const auto &group : layout.groups)
     for (auto b : group.bindings) {
+      if (b.type == BINDING_TEXTURECUBEARRAY && !features.imageCubeArray)
+        return false;
+      if (WritableBinding(b.type)) {
+        if ((b.visibility & SHADER_VISIBILITY_VERTEX) && !features.vertexPipelineStoresAndAtomics)
+          return false;
+        if ((b.visibility & SHADER_VISIBILITY_FRAGMENT) && !features.fragmentStoresAndAtomics)
+          return false;
+      }
       auto kind = DescriptorTypeIndex(b.type);
       totals[kind] += b.count;
       for (int i = 0; i < 9; ++i)
@@ -256,17 +264,6 @@ bool ValidatePipelineBindings(VkPhysicalDevice device, const PipelineLayoutDesc 
   for (int i = 0; i < 9; ++i)
     if (stages[i][0] + stages[i][1] + stages[i][2] + stages[i][3] + stages[i][5] > limits.maxPerStageResources)
       return false;
-  VkPhysicalDeviceFeatures features{};
-  vkGetPhysicalDeviceFeatures(device, &features);
-  for (const auto &group : layout.groups)
-    for (auto b : group.bindings)
-      if (b.type == BINDING_RW_STRUCTURED_BUFFER || b.type == BINDING_RW_BYTE_ADDRESS_BUFFER ||
-          b.type == BINDING_RW_TEXTURE2D) {
-        if ((b.visibility & SHADER_VISIBILITY_VERTEX) && !features.vertexPipelineStoresAndAtomics)
-          return false;
-        if ((b.visibility & SHADER_VISIBILITY_FRAGMENT) && !features.fragmentStoresAndAtomics)
-          return false;
-      }
   return true;
 }
 

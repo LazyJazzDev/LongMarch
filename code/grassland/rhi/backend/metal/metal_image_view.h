@@ -14,6 +14,9 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::metal::IMetalImageView,
                         "fb1b1bf7-d6f2-4341-a452-fce287e025b9")
 
 namespace grassland::rhi::backend::metal {
+MTL::TextureType NativeTextureType(ImageViewType type);
+bool SupportsCubeArray(MTL::Device *device);
+
 class MetalImageViewImpl final : public Object<rhi::IImageView, IMetalImageView> {
  public:
   static IImageView *Create(IMetalDevice *device, IImage *image, ImageViewDesc desc);

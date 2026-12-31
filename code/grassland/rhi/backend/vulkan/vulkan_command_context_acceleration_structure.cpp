@@ -1,4 +1,4 @@
-﻿#include <algorithm>
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -35,7 +35,7 @@ bool VulkanCommandContextImpl::CmdBuildBottomLevelAccelerationStructure(
     const std::vector<AccelerationStructureGeometryBuffers> &geometries,
     AccelerationStructureBuildMode mode) {
   auto target = rhi::QueryInterfacePtr<IVulkanAccelerationStructure>(destination).Get();
-  if (!target || target->Owner() != device_ || render_target_ ||
+  if (!target || target->Owner() != device_ || rendering_active_ ||
       (mode != ACCELERATION_STRUCTURE_BUILD && mode != ACCELERATION_STRUCTURE_UPDATE) ||
       (mode == ACCELERATION_STRUCTURE_UPDATE && !target->AllowsUpdate()) ||
       (mode == ACCELERATION_STRUCTURE_BUILD && target->IsCompactStorage())) {
@@ -102,7 +102,7 @@ bool VulkanCommandContextImpl::CmdBuildTopLevelAccelerationStructure(ITopLevelAc
                                                                      const std::vector<RayTracingInstance> &instances,
                                                                      AccelerationStructureBuildMode mode) {
   auto target = rhi::QueryInterfacePtr<IVulkanTopLevelAccelerationStructure>(destination).Get();
-  if (!target || target->Owner() != device_ || render_target_ ||
+  if (!target || target->Owner() != device_ || rendering_active_ ||
       (mode != ACCELERATION_STRUCTURE_BUILD && mode != ACCELERATION_STRUCTURE_UPDATE) ||
       (mode == ACCELERATION_STRUCTURE_UPDATE && !target->AllowsUpdate()) ||
       (mode == ACCELERATION_STRUCTURE_BUILD && target->IsCompactStorage()) ||
@@ -198,7 +198,7 @@ bool VulkanCommandContextImpl::CmdBuildTopLevelAccelerationStructure(ITopLevelAc
 
 bool VulkanCommandContextImpl::CmdQueryCompactedSize(IAccelerationStructure *structure) {
   auto target = rhi::QueryInterfacePtr<IVulkanAccelerationStructure>(structure).Get();
-  if (!target || target->Owner() != device_ || !target->AllowsCompaction() || render_target_) {
+  if (!target || target->Owner() != device_ || !target->AllowsCompaction() || rendering_active_) {
     recording_failed_ = true;
     return false;
   }
@@ -217,7 +217,7 @@ bool VulkanCommandContextImpl::CmdCompactAccelerationStructure(IAccelerationStru
   auto from = rhi::QueryInterfacePtr<IVulkanAccelerationStructure>(source).Get();
   auto to = rhi::QueryInterfacePtr<IVulkanAccelerationStructure>(destination).Get();
   if (!from || !to || from == to || from->Owner() != device_ || to->Owner() != device_ || !from->AllowsCompaction() ||
-      !to->IsCompactStorage() || source->GetType() != destination->GetType() || render_target_) {
+      !to->IsCompactStorage() || source->GetType() != destination->GetType() || rendering_active_) {
     recording_failed_ = true;
     return false;
   }

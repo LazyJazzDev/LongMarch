@@ -20,6 +20,8 @@ bool TransitionAccess(ResourceAccess &current, const ResourceAccess &next);
 struct ImageState {
   uint32_t layout{};
   ResourceAccess scope{};
+  // A full XY upload covers one slice within the shared layout of a 3D mip.
+  uint32_t last_upload_z{UINT32_MAX};
   bool operator==(const ImageState &other) const;
 };
 
@@ -42,6 +44,7 @@ class TrackedImage {
                   bool inside_rendering = false,
                   uint32_t initialized_planes = 0);
   void Restore(const Emit &emit);
+  void RestoreMatching(const ImageState &target, bool (*matches)(uint32_t layout), const Emit &emit);
   bool FullyInitialized() const;
 
  private:

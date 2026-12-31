@@ -62,18 +62,11 @@ bool ValidateVulkanIntegerSampling(ISlangBlob *blob) {
 #endif
 
 char ShaderRegisterPrefix(BindingType type) {
-  switch (type) {
-    case BINDING_UNIFORM_BUFFER:
-      return 'b';
-    case BINDING_SAMPLER:
-      return 's';
-    case BINDING_RW_STRUCTURED_BUFFER:
-    case BINDING_RW_BYTE_ADDRESS_BUFFER:
-    case BINDING_RW_TEXTURE2D:
-      return 'u';
-    default:
-      return 't';
-  }
+  if (type == BINDING_UNIFORM_BUFFER)
+    return 'b';
+  if (type == BINDING_SAMPLER)
+    return 's';
+  return WritableBinding(type) ? 'u' : 't';
 }
 
 std::vector<std::pair<std::string, std::string>> PlatformDefines() {
@@ -368,7 +361,13 @@ std::string ShaderMacroHeader(const PipelineLayoutDesc &layout,
       {BINDING_BYTE_ADDRESS_BUFFER, "BYTE_ADDRESS_BUFFER", "ByteAddressBuffer", false},
       {BINDING_RW_BYTE_ADDRESS_BUFFER, "RW_BYTE_ADDRESS_BUFFER", "RWByteAddressBuffer", false},
       {BINDING_TEXTURE2D, "TEXTURE2D", "Texture2D<T>", true},
+      {BINDING_TEXTURE2DARRAY, "TEXTURE2DARRAY", "Texture2DArray<T>", true},
+      {BINDING_TEXTURE3D, "TEXTURE3D", "Texture3D<T>", true},
+      {BINDING_TEXTURECUBE, "TEXTURECUBE", "TextureCube<T>", true},
+      {BINDING_TEXTURECUBEARRAY, "TEXTURECUBEARRAY", "TextureCubeArray<T>", true},
       {BINDING_RW_TEXTURE2D, "RW_TEXTURE2D", "RWTexture2D<T>", true},
+      {BINDING_RW_TEXTURE2DARRAY, "RW_TEXTURE2DARRAY", "RWTexture2DArray<T>", true},
+      {BINDING_RW_TEXTURE3D, "RW_TEXTURE3D", "RWTexture3D<T>", true},
       {BINDING_SAMPLER, "SAMPLER", "SamplerState", false},
       {BINDING_SAMPLER, "COMPARISON_SAMPLER", "SamplerComparisonState", false},
       {BINDING_ACCELERATION_STRUCTURE, "ACCELERATION_STRUCTURE", "RaytracingAccelerationStructure", false}};
@@ -563,14 +562,23 @@ bool CompileSlang(const IShader *shader_object,
       resource = BINDING_SAMPLER;
     else if (type->getKind() == slang::TypeReflection::Kind::Resource) {
       const bool rw = type->getResourceAccess() == SLANG_RESOURCE_ACCESS_READ_WRITE;
-      if (type->getResourceShape() == SLANG_ACCELERATION_STRUCTURE)
+      const auto shape = type->getResourceShape();
+      if (shape == SLANG_ACCELERATION_STRUCTURE)
         resource = BINDING_ACCELERATION_STRUCTURE;
-      else if (type->getResourceShape() == SLANG_STRUCTURED_BUFFER)
+      else if (shape == SLANG_STRUCTURED_BUFFER)
         resource = rw ? BINDING_RW_STRUCTURED_BUFFER : BINDING_STRUCTURED_BUFFER;
-      else if (type->getResourceShape() == SLANG_BYTE_ADDRESS_BUFFER)
+      else if (shape == SLANG_BYTE_ADDRESS_BUFFER)
         resource = rw ? BINDING_RW_BYTE_ADDRESS_BUFFER : BINDING_BYTE_ADDRESS_BUFFER;
-      else if (type->getResourceShape() == SLANG_TEXTURE_2D)
+      else if (shape == SLANG_TEXTURE_2D)
         resource = rw ? BINDING_RW_TEXTURE2D : BINDING_TEXTURE2D;
+      else if (!rw && shape == SLANG_TEXTURE_CUBE)
+        resource = BINDING_TEXTURECUBE;
+      else if (!rw && shape == SLANG_TEXTURE_CUBE_ARRAY)
+        resource = BINDING_TEXTURECUBEARRAY;
+      else if (shape == SLANG_TEXTURE_2D_ARRAY)
+        resource = rw ? BINDING_RW_TEXTURE2DARRAY : BINDING_TEXTURE2DARRAY;
+      else if (shape == SLANG_TEXTURE_3D)
+        resource = rw ? BINDING_RW_TEXTURE3D : BINDING_TEXTURE3D;
     }
     const auto reg = parameter->getBindingIndex(), space = parameter->getBindingSpace();
     const auto category = parameter->getCategory();

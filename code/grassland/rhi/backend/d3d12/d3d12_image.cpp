@@ -1,16 +1,28 @@
 #include "grassland/rhi/backend/d3d12/d3d12_image.h"
 
+#include <algorithm>
+
 #include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
 #include "grassland/rhi/backend/d3d12/d3d12_swap_chain_image.h"
 
 namespace grassland::rhi::backend::d3d12 {
 
-D3D12_UNORDERED_ACCESS_VIEW_DESC StorageImageView(const ImageDesc &image, const ImageSubresourceRange &view) {
+D3D12_UNORDERED_ACCESS_VIEW_DESC StorageImageView(const ImageDesc &image,
+                                                  const ImageSubresourceRange &view,
+                                                  bool array) {
   D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
   desc.Format = NativeImageFormat(image.format);
-  desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-  desc.Texture2D.MipSlice = view.base_mip;
+  if (image.type == IMAGE_TYPE_3D) {
+    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+    desc.Texture3D = {view.base_mip, 0, std::max(1u, image.depth_or_layers >> view.base_mip)};
+  } else if (array) {
+    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    desc.Texture2DArray = {view.base_mip, view.base_layer, view.layer_count};
+  } else {
+    desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    desc.Texture2D.MipSlice = view.base_mip;
+  }
   return desc;
 }
 
@@ -32,8 +44,16 @@ ObjectPtr<D3D12DescriptorPool::Lease> ID3D12Image::CreateAttachmentView(ID3D12De
 D3D12_RENDER_TARGET_VIEW_DESC ColorImageView(const ImageDesc &image, const ImageSubresourceRange &view) {
   D3D12_RENDER_TARGET_VIEW_DESC rtv{};
   rtv.Format = NativeImageFormat(image.format);
-  rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-  rtv.Texture2D.MipSlice = view.base_mip;
+  if (IsSingleLayer2D(image)) {
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    rtv.Texture2D.MipSlice = view.base_mip;
+  } else if (image.type == IMAGE_TYPE_3D) {
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+    rtv.Texture3D = {view.base_mip, 0, std::max(1u, image.depth_or_layers >> view.base_mip)};
+  } else {
+    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    rtv.Texture2DArray = {view.base_mip, view.base_layer, view.layer_count};
+  }
   return rtv;
 }
 
@@ -52,16 +72,30 @@ void WriteShaderImageView(ID3D12Device *device,
                           const ImageViewDesc &view,
                           D3D12_CPU_DESCRIPTOR_HANDLE target) {
   const auto &range = view.range;
+  // A single slice of an array still requires a native array descriptor.
+  const bool array = view.type == IMAGE_VIEW_TYPE_2D_ARRAY || source.depth_or_layers > 1;
   if (view.usage == IMAGE_VIEW_USAGE_STORAGE) {
-    const auto uav = StorageImageView(source, range);
+    const auto uav = StorageImageView(source, range, array);
     device->NativeDevice()->CreateUnorderedAccessView(image->NativeImage(), nullptr, &uav, target);
     return;
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
   srv.Format = source.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_FLOAT : NativeImageFormat(source.format);
   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-  srv.Texture2D = {range.base_mip, range.mip_count};
+  if (view.type == IMAGE_VIEW_TYPE_CUBE || view.type == IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+    // A one-cube array SRV lets TextureCube select its first face.
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+    srv.TextureCubeArray = {range.base_mip, range.mip_count, range.base_layer, range.layer_count / 6};
+  } else if (view.type == IMAGE_VIEW_TYPE_3D) {
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    srv.Texture3D = {range.base_mip, range.mip_count};
+  } else if (array) {
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    srv.Texture2DArray = {range.base_mip, range.mip_count, range.base_layer, range.layer_count};
+  } else {
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D = {range.base_mip, range.mip_count};
+  }
   device->NativeDevice()->CreateShaderResourceView(image->NativeImage(), &srv, target);
 }
 

@@ -55,6 +55,8 @@ class VulkanSwapChainImageImpl final : public Object<rhi::IImage, IVulkanSwapCha
  public:
   VkImageAspectFlags Aspect() const override;
   VkImageLayout DefaultLayout() const override;
+  bool PendingInitialization() const override;
+  void MarkInitialized() override;
 
   const void *DeviceIdentity() const override;
 

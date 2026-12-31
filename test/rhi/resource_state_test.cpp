@@ -62,6 +62,45 @@ TEST(RhiResourceState, AccessDependenciesAndRenderingScope) {
   EXPECT_EQ(barriers.size(), 1u);
 }
 
+TEST(RhiResourceState, RestoreTransfersSkipsActiveAttachmentLayers) {
+  TrackedImage image(4, 2048, 1, {});
+  std::vector<ImageBarrier> barriers;
+  auto emit = [&](const ImageBarrier &barrier) { barriers.push_back(barrier); };
+  ASSERT_TRUE(image.Transition({2, 1, 8, 6}, {1, write}, emit));
+  ASSERT_TRUE(image.Transition({2, 1, 9, 2}, {2, write}, emit));
+  barriers.clear();
+  image.RestoreMatching({0, read}, [](uint32_t layout) { return layout == 1; }, emit);
+  ASSERT_EQ(barriers.size(), 2u);
+  EXPECT_EQ(barriers[0].range.base_layer, 8u);
+  EXPECT_EQ(barriers[0].range.layer_count, 1u);
+  EXPECT_EQ(barriers[1].range.base_layer, 11u);
+  EXPECT_EQ(barriers[1].range.layer_count, 3u);
+  ASSERT_TRUE(image.Transition({2, 1, 11, 3}, {0, read}, emit, true));
+  barriers.clear();
+  image.Restore(emit);
+  ASSERT_EQ(barriers.size(), 1u);
+  EXPECT_EQ(barriers.front().range.base_mip, 2u);
+  EXPECT_EQ(barriers.front().range.base_layer, 9u);
+  EXPECT_EQ(barriers.front().range.layer_count, 2u);
+  EXPECT_EQ(barriers.front().before.layout, 2u);
+}
+
+TEST(RhiResourceState, VolumeUploadsOrderRepeatsRewindsAndInterveningReads) {
+  TrackedImage image(1, 1, 1, {});
+  unsigned count = 0;
+  auto emit = [&](const ImageBarrier &) { ++count; };
+  auto upload = [&](uint32_t z) { return image.Transition(image.FullRange(), {1, write, z}, emit); };
+  EXPECT_TRUE(upload(0));
+  EXPECT_TRUE(upload(3));
+  EXPECT_EQ(count, 1u);
+  EXPECT_TRUE(upload(3));
+  EXPECT_TRUE(upload(1));
+  EXPECT_EQ(count, 3u);
+  EXPECT_TRUE(image.Transition(image.FullRange(), {1, read}, emit));
+  EXPECT_TRUE(upload(2));
+  EXPECT_EQ(count, 5u);
+}
+
 TEST(RhiResourceState, FirstOverwriteAccountsForPlanes) {
   TrackedImage image(3, 1, 2, {});
   auto emit = [](const ImageBarrier &) {};

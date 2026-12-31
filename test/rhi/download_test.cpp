@@ -105,7 +105,7 @@ TEST_P(RhiDownload, D24S8ReadbackIsRejectedBeforeSubmission) {
   ASSERT_TRUE(device);
   if (!SupportsD24S8(device.Get(), GetParam()))
     GTEST_SKIP() << "Vulkan does not support D24S8 with the required image usage.";
-  ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_D24_UNORM_S8_UINT});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D24_UNORM_S8_UINT, 8, 8});
   ASSERT_TRUE(image);
   for (const auto &region : {ImageDownloadRegion{}, ImageDownloadRegion{1, 1, 2, 2}}) {
     ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
@@ -126,7 +126,7 @@ TEST_P(RhiDownload, ImageUploadsSnapshotTightAndPaddedRows) {
   ASSERT_TRUE(queue);
   constexpr uint32_t width = 7, row = width * 4;
   for (uint32_t height : {1u, 3u}) {
-    ObjPtr<IImage> image = device->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, width, height});
     ASSERT_TRUE(image);
     for (uint32_t pitch : {row, row + 3}) {
       SCOPED_TRACE(testing::Message() << "height=" << height << " pitch=" << pitch);
@@ -166,7 +166,7 @@ TEST_P(RhiDownload, ImageSubrectangleIsTightlyPackedAndUnconverted) {
     std::vector<uint8_t> source(pitch * 7);
     for (size_t i = 0; i < source.size(); ++i)
       source[i] = uint8_t(i * 13 + 17);
-    ObjPtr<IImage> image = device->CreateImage({11, 7, format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 11, 7});
     ASSERT_TRUE(image);
     ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
     ASSERT_TRUE(commands->CmdUploadImage(image.Get(), source.data(), pitch));
@@ -198,8 +198,8 @@ TEST_P(RhiDownload, SmallImageTransfersSharePagesAndKeepIndependentSnapshots) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> image = device->CreateImage({17, 19, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> depth = device->CreateImage({9, 7, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 17, 19});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 9, 7});
   ASSERT_TRUE(queue && image && depth);
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
   ASSERT_TRUE(commands);
@@ -271,7 +271,7 @@ TEST_P(RhiDownload, InterleavedImagePagesSurviveAbandonmentAndLargeTransfers) {
   ObjPtr<IDownloadToken> reads[3][3];
   for (int i = 0; i < 3; ++i) {
     commands[i] = queue->CreateCommandContext();
-    images[i] = device->CreateImage({257, 129, IMAGE_FORMAT_R8G8B8A8_UNORM, 3});
+    images[i] = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 257, 129, 1, 3});
     ASSERT_TRUE(commands[i] && images[i]);
   }
   // Insert a dedicated transfer between two ranges on the same small page.
@@ -310,7 +310,7 @@ TEST_P(RhiDownload, DepthSubrectangleIsTightlyPacked) {
   ASSERT_TRUE(device);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   const auto format = IMAGE_FORMAT_D32_SFLOAT;
-  ObjPtr<IImage> image = device->CreateImage({13, 7, format});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 13, 7});
   ASSERT_TRUE(image);
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   RenderingInfo info;

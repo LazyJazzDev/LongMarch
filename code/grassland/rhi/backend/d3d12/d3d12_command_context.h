@@ -71,7 +71,11 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                      uint64_t destination_offset,
                      uint64_t size) override;
   bool CmdBindGroup(uint32_t index, IBindingGroup *group) override;
-  bool CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level = 0) override;
+  bool CmdUploadImage(IImage *image,
+                      const void *data,
+                      uint64_t row_pitch,
+                      uint32_t mip_level = 0,
+                      uint32_t slice = 0) override;
   bool CmdGenerateMipmaps(IImage *image, uint32_t base_mip = 0, uint32_t mip_count = 0) override;
   bool CmdBindComputeProgram(IComputeProgram *program) override;
   bool CmdDispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1) override;
@@ -148,12 +152,11 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool EndRecording();
   bool PrepareImageInitialization(SubmitInfo &info);
   void DiscardImage(ID3D12Image *image);
-  bool TransitionImage(ID3D12Image *image,
-                       D3D12_BARRIER_ACCESS access,
-                       uint32_t first_mip = 0,
-                       uint32_t mip_count = 1,
-                       uint32_t initialized_planes = 0);
   bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
+  void TransitionImage(ID3D12Image *image,
+                       D3D12_BARRIER_ACCESS access,
+                       const ImageSubresourceRange &range,
+                       bool initializes_view = false);
   std::unordered_map<ID3D12Resource *, ResourceAccess> buffer_states_;
   std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
   std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;

@@ -7,12 +7,11 @@ namespace sparkium::raster {
 
 Film::Film(sparkium::Film &film) : film_(film), core_(DedicatedCast(film.GetCore())) {
   auto extent = film_.GetExtent();
-  albedo_roughness_buffer_ = core_->GetDevice()->CreateImage(
-      {static_cast<uint32_t>(extent.x), static_cast<uint32_t>(extent.y), rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  position_specular_buffer_ = core_->GetDevice()->CreateImage(
-      {static_cast<uint32_t>(extent.x), static_cast<uint32_t>(extent.y), rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  normal_metallic_buffer_ = core_->GetDevice()->CreateImage(
-      {static_cast<uint32_t>(extent.x), static_cast<uint32_t>(extent.y), rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  const rhi::ImageDesc desc{rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, static_cast<uint32_t>(extent.x),
+                            static_cast<uint32_t>(extent.y)};
+  albedo_roughness_buffer_ = core_->GetDevice()->CreateImage(desc);
+  position_specular_buffer_ = core_->GetDevice()->CreateImage(desc);
+  normal_metallic_buffer_ = core_->GetDevice()->CreateImage(desc);
   rhi::BindingLayoutDesc layout;
   layout.bindings = {{0, rhi::BINDING_TEXTURE2D}, {1, rhi::BINDING_TEXTURE2D}, {2, rhi::BINDING_TEXTURE2D}};
   lighting_bindings_ = core_->GetDevice()->CreateBindingGroup(layout);

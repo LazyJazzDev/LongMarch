@@ -282,7 +282,7 @@ TEST_P(RhiImage, HDRUploadUsesFullPixelStrideAndRenderingPreservesHighlights) {
     SCOPED_TRACE(ImageFormatName(format));
     const bool floating = format == IMAGE_FORMAT_R16G16B16A16_SFLOAT;
     const uint32_t bytes = ImageFormatSize(format), pitch = 5 * bytes + 16;
-    ObjPtr<IImage> image = device->CreateImage({5, 3, format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 5, 3});
     ASSERT_TRUE(image);
     // Half floats 2, 4, .5, 1 must survive upload without UNORM clamping.
     const uint16_t half[] = {0x4000, 0x4400, 0x3800, 0x3c00};
@@ -359,31 +359,51 @@ TEST_P(RhiImage, ExplicitViewNormalizesAndRetainsImage) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   Track(device.Get());
-  ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, 4});
-  ObjPtr<IImage> depth = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
-  ASSERT_TRUE(image && depth);
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8, 7, 4});
+  ObjPtr<IImage> volume = device->CreateImage({IMAGE_TYPE_3D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 3});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4, 4});
+  ASSERT_TRUE(image && volume && depth);
+  const auto sampled = IMAGE_VIEW_USAGE_SAMPLED;
+  const auto storage = IMAGE_VIEW_USAGE_STORAGE;
+  const auto color = IMAGE_VIEW_USAGE_COLOR_ATTACHMENT;
+  const auto ds = IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT;
   auto rejects = [&](IImage *target, const ImageViewDesc &desc) {
     EXPECT_FALSE(ObjPtr<IImageView>(device->CreateImageView(target, desc)));
   };
   rejects(nullptr, {});
-  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {4, 1}});
-  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {1, UINT32_MAX}});
-  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_STORAGE, {0, 2}});
-  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 2}});
-  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT});
-  rejects(depth.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT});
-  rejects(depth.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_STORAGE});
-  ObjPtr<IImageView> view = device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {1}});
-  ASSERT_TRUE(view);
+  rejects(image.Get(), {});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_CUBE, sampled, {0, 1, 0, 5}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_CUBE, storage, {0, 1, 1, 6}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_CUBE_ARRAY, sampled, {0, 1, 0, 7}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, storage, {0, 2, 0, 1}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, color, {0, 1, 0, 2}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D, ds, {0, 1, 0, 1}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D_ARRAY, sampled, {1, UINT32_MAX}});
+  rejects(image.Get(), {IMAGE_VIEW_TYPE_2D_ARRAY, sampled, {0, 1, 2, UINT32_MAX}});
+  rejects(volume.Get(), {IMAGE_VIEW_TYPE_3D, sampled, {0, 1, 1, 1}});
+  rejects(volume.Get(), {IMAGE_VIEW_TYPE_3D, color});
+  rejects(depth.Get(), {IMAGE_VIEW_TYPE_2D, color});
+  rejects(depth.Get(), {IMAGE_VIEW_TYPE_2D, storage});
+  ObjPtr<IImageView> view = device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_CUBE, sampled, {1, 0, 1}});
+  ObjPtr<IImageView> slice = device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, color, {1, 0, 6}});
+  ObjPtr<IImageView> texture = device->CreateImageView(volume.Get(), {IMAGE_VIEW_TYPE_3D});
+  ASSERT_TRUE(view && slice && texture);
+  EXPECT_EQ(texture->GetDesc().range.layer_count, 1u);
+  EXPECT_EQ(slice->GetDesc().range.mip_count, 1u);
   EXPECT_EQ(view->GetDesc().range.mip_count, 3u);
+  EXPECT_EQ(view->GetDesc().range.layer_count, 6u);
   EXPECT_EQ(view->BorrowedImage(), image.Get());
   ObjPtr<IObject> identity = view->QueryInterface<IObject>();
   ASSERT_TRUE(identity);
   EXPECT_EQ(QueryInterfacePtr<IImageView>(identity.Get()).Get(), view.Get());
   EXPECT_FALSE(QueryInterfacePtr<IImage>(identity.Get()));
   identity.Release();
+  slice.Release();
   image.Release();
-  EXPECT_EQ(view->BorrowedImage()->GetDesc().width, 8u);
+  EXPECT_EQ(view->BorrowedImage()->GetDesc().depth_or_layers, 7u);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup({{{0, BINDING_TEXTURECUBE}}});
+  ASSERT_TRUE(group && group->BindResource(0, view.Get()));
+  EXPECT_FALSE(group->BindResource(0, texture.Get()));
 }
 
 TEST_P(RhiImage, ExplicitViewArraySnapshotsAndFailedUpdates) {
@@ -395,13 +415,15 @@ TEST_P(RhiImage, ExplicitViewArraySnapshotsAndFailedUpdates) {
   Track(device.Get());
   if (!device->GetPhysicalDevice().format_features[IMAGE_FORMAT_R32_UINT].storage)
     GTEST_SKIP() << "R32_UINT storage images are unavailable.";
-  ObjPtr<IImage> source = device->CreateImage({2, 2, IMAGE_FORMAT_R32_UINT, 2});
-  ObjPtr<IImage> target = device->CreateImage({1, 1, IMAGE_FORMAT_R32_UINT});
-  ObjPtr<IImage> foreign = other->CreateImage({1, 1, IMAGE_FORMAT_R32_UINT});
+  ObjPtr<IImage> source = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 1, 1, 2});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 1, 1});
+  ObjPtr<IImage> foreign = other->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32_UINT, 1, 1});
   ASSERT_TRUE(source && target && foreign);
   EXPECT_FALSE(ObjPtr<IImageView>(device->CreateImageView(foreign.Get())));
-  ObjPtr<IImageView> a = device->CreateImageView(source.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {0, 1}});
-  ObjPtr<IImageView> b = device->CreateImageView(source.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {1, 1}});
+  ObjPtr<IImageView> a =
+      device->CreateImageView(source.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, 0, 1}});
+  ObjPtr<IImageView> b =
+      device->CreateImageView(source.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {0, 1, 1, 1}});
   ObjPtr<IImageView> out = device->CreateImageView(target.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_STORAGE});
   ObjPtr<IImageView> wrong = other->CreateImageView(foreign.Get());
   ASSERT_TRUE(a && b && out && wrong);
@@ -436,8 +458,9 @@ TEST_P(RhiImage, ExplicitViewArraySnapshotsAndFailedUpdates) {
   ASSERT_TRUE(group->BindResource(0, Views{second, first}));
   ASSERT_TRUE(group->BindResource(0, Views{first, second}));
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-  ASSERT_TRUE(commands && commands->CmdClearImage(first->BorrowedImage(), {0, 1}, {2u, 0u, 0u, 0u}));
-  ASSERT_TRUE(commands->CmdClearImage(second->BorrowedImage(), {1, 1}, {7u, 0u, 0u, 0u}));
+  const uint32_t x = 2, y = 7;
+  ASSERT_TRUE(commands && commands->CmdUploadImage(first->BorrowedImage(), &x, sizeof(x), 0, 0));
+  ASSERT_TRUE(commands->CmdUploadImage(second->BorrowedImage(), &y, sizeof(y), 0, 1));
   ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
   ASSERT_TRUE(group->BindResource(0, Views{second}, 0));
@@ -465,12 +488,12 @@ TEST_P(RhiImage, ExplicitViewAttachmentsSelectSingleSubresources) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM, 2});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 2, 2});
   ASSERT_TRUE(queue && image);
   ObjPtr<IImageView> color =
-      device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 1}});
+      device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 1, 1, 1}});
   ObjPtr<IImageView> sampled =
-      device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {1, 1}});
+      device->CreateImageView(image.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {1, 1, 1, 1}});
   ASSERT_TRUE(color && sampled);
   RenderingInfo info;
   auto &attachment = info.color_attachments.emplace_back();
@@ -488,19 +511,19 @@ TEST_P(RhiImage, ExplicitViewAttachmentsSelectSingleSubresources) {
   attachment.color_attachment = image.Get();
   reject();
   attachment.color_attachment = nullptr;
-  attachment.mip_level = 1;
+  attachment.slice = 1;
   reject();
-  attachment.mip_level = 0;
+  attachment.slice = 0;
   sampled.Release();
   image.Release();
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-  ASSERT_TRUE(commands && commands->CmdClearImage(color->BorrowedImage(), {0, 2}, {0.f, 1.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands && commands->CmdClearImage(color->BorrowedImage(), {1, 1}, {0.f, 1.f, 0.f, 1.f}));
   ASSERT_TRUE(commands->CmdBeginRendering(info));
   auto *borrowed = color->BorrowedImage();
   color.Release();
   ASSERT_TRUE(commands->CmdEndRendering());
-  ObjPtr<IDownloadToken> selected = commands->CmdDownloadImage(borrowed, {0, 0, 1, 1, 1});
-  ObjPtr<IDownloadToken> sibling = commands->CmdDownloadImage(borrowed, {0, 0, 1, 1, 0});
+  ObjPtr<IDownloadToken> selected = commands->CmdDownloadImage(borrowed, {0, 0, 1, 1, 1, 1});
+  ObjPtr<IDownloadToken> sibling = commands->CmdDownloadImage(borrowed, {0, 0, 1, 1, 1, 0});
   ObjPtr<ISubmissionToken> done = commands->Submit();
   ASSERT_TRUE(selected && sibling && done && done->WaitHost());
   uint32_t value{};
@@ -521,7 +544,7 @@ TEST_P(RhiImage, StorageUsageFollowsNativeFormatSupport) {
     SCOPED_TRACE(ImageFormatName(format));
     if (format == IMAGE_FORMAT_D24_UNORM_S8_UINT && !SupportsD24S8(device.Get(), GetParam()))
       continue;
-    ObjPtr<IImage> image = device->CreateImage({16, 16, format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 16, 16});
     ASSERT_TRUE(image);
     bool supported = false;
 #if defined(LONGMARCH_D3D12_ENABLED)
@@ -578,7 +601,7 @@ TEST(RhiD3D12Image, FirstUsePreservesMipsInSubmissionOrder) {
 
   for (bool compute_first : {false, true}) {
     const auto before = direct->GetCompletedValue();
-    ObjPtr<IImage> color = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM, 3});
+    ObjPtr<IImage> color = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 3});
     ASSERT_TRUE(color);
     // Record the consumer first. Only the producer may initialize the whole image.
     ObjPtr<ICommandContext> read = (compute_first ? main : compute)->CreateCommandContext();
@@ -618,7 +641,7 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   ASSERT_TRUE(device);
   ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
   ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
-  ObjPtr<IImage> depth = device->CreateImage({7, 3, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 7, 3});
   ASSERT_TRUE(compute && assist && depth);
   auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(depth.Get());
   if (!target->NeedsInitialization())
@@ -627,7 +650,7 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
     ObjPtr<ICommandContext> abandoned = assist->CreateCommandContext();
     ASSERT_TRUE(abandoned && abandoned->CmdClearImage(depth.Get(), ClearDepthStencilValue{.25f, 0}));
   }
-  ObjPtr<IImage> cleared = device->CreateImage({7, 3, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> cleared = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 7, 3});
   ObjPtr<ICommandContext> write = assist->CreateCommandContext();
   ASSERT_TRUE(cleared && write && write->CmdClearImage(cleared.Get(), ClearDepthStencilValue{.75f, 0}));
   ObjPtr<ISubmissionToken> initial = write->Submit();
@@ -668,7 +691,7 @@ TEST(RhiD3D12Image, CommittedDepthDoesNotRequireDirectFirstUse) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   // Larger than the default D3D12MA block. Read only the smallest mip.
-  ObjPtr<IImage> depth = device->CreateImage({4096, 4096, IMAGE_FORMAT_D32_SFLOAT, 13});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4096, 4096, 1, 13});
   ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
   ASSERT_TRUE(depth && compute);
   ASSERT_FALSE(QueryInterfacePtr<backend::d3d12::ID3D12Image>(depth.Get())->NeedsInitialization());
@@ -712,7 +735,7 @@ TEST(RhiD3D12Image, OnlyFullFirstComputeUploadsBypassAssistWithoutUav) {
     enum class FirstUse { AllMips, OneMip, ReadBeforeUpload };
     for (auto use : {FirstUse::AllMips, FirstUse::OneMip, FirstUse::ReadBeforeUpload}) {
       const auto before = assist->GetCompletedValue();
-      ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32_UINT, 2});
+      ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32_UINT, 2, 2, 1, 2});
       ASSERT_TRUE(image);
       auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(image.Get());
       if (!target->NeedsInitialization())
@@ -757,7 +780,7 @@ TEST(RhiD3D12Image, PartialDepthStencilClearInitializesTheWholeImage) {
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
   for (bool depth_clear : {false, true}) {
-    ObjPtr<IImage> depth = device->CreateImage({4, 4, IMAGE_FORMAT_D24_UNORM_S8_UINT, 2});
+    ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D24_UNORM_S8_UINT, 4, 4, 1, 2});
     ASSERT_TRUE(depth);
     auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(depth.Get());
     const auto pending = target->NeedsInitialization();
@@ -788,8 +811,8 @@ TEST(RhiD3D12Image, AttachmentLeasesFollowViewsRetainedByCommands) {
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
   ASSERT_TRUE(device);
   auto owner = rhi::QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get()).Get();
-  ObjPtr<IImage> color = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> depth = device->CreateImage({8, 8, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> color = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 8, 8});
   ASSERT_TRUE(color && depth);
   EXPECT_EQ(owner->RTVPool().GetPageCounts().second, 0u);
   EXPECT_EQ(owner->DSVPool().GetPageCounts().second, 0u);
@@ -832,7 +855,7 @@ TEST_P(RhiImage, UploadRowsPreservePixelsWithDifferentSourceAndDestinationPitch)
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
-  ObjPtr<IImage> image = device->CreateImage({3, 3, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 3, 3});
   ASSERT_TRUE(image);
   // Twelve useful bytes per row, with eight bytes of caller-owned padding.
   // D3D12 uses a different, 256-byte destination pitch for this image.
@@ -867,10 +890,10 @@ TEST_P(RhiImage, PresentationConvertsAllColorSpacesAndPreservesHDR) {
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   backend::ImagePresenter presenter(device.Get());
-  ObjPtr<IImage> input = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  ObjPtr<IImage> encoded = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  ObjPtr<IImage> converted = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  ObjPtr<IImage> decoded = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  ObjPtr<IImage> input = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 2, 2});
+  ObjPtr<IImage> encoded = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 2, 2});
+  ObjPtr<IImage> converted = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 2, 2});
+  ObjPtr<IImage> decoded = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 2, 2});
   ASSERT_TRUE(input && encoded && converted && decoded);
   constexpr float white = 2.5f;
   for (int from = 0; from <= 3; ++from) {
@@ -925,7 +948,7 @@ TEST_P(RhiImage, PresentImageUsesTheSelectedSwapChainEncoding) {
   ObjPtr<IWindow> window = device->CreateGLFWWindow({160, 120, "Present image color spaces"});
   ASSERT_TRUE(window);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> source = device->CreateImage({4, 4, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  ObjPtr<IImage> source = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 4, 4});
   ASSERT_TRUE(source);
   for (auto space : {COLOR_SPACE_SRGB_NONLINEAR, COLOR_SPACE_EXTENDED_SRGB_LINEAR, COLOR_SPACE_HDR10_ST2084,
                      COLOR_SPACE_BT709_LINEAR}) {
@@ -934,6 +957,9 @@ TEST_P(RhiImage, PresentImageUsesTheSelectedSwapChainEncoding) {
     SCOPED_TRACE(ColorSpaceName(space));
     ObjPtr<IImage> frame = window->GetNextImage();
     ASSERT_TRUE(frame);
+    EXPECT_FALSE(ObjPtr<IImageView>(device->CreateImageView(frame.Get())));
+    EXPECT_FALSE(ObjPtr<IImageView>(
+        device->CreateImageView(frame.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT})));
     ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
     ASSERT_TRUE(commands->CmdClearImage(source.Get(), {0.1f, 0.3f, 0.7f, 1.0f}));
     ASSERT_TRUE(commands->CmdPresentImage(window.Get(), source.Get(), COLOR_SPACE_BT709_LINEAR));
@@ -1002,8 +1028,8 @@ TEST_P(RhiImage, ExplicitImGuiAndPresentConsumeEachUpdateOnce) {
   ObjPtr<IWindow> window = device->CreateGLFWWindow({160, 120, "Linear ImGui consumption"});
   ASSERT_TRUE(window && window->EnableImGui());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({160, 120, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
-  ObjPtr<IImage> unused = device->CreateImage({160, 120, IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 160, 120});
+  ObjPtr<IImage> unused = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32A32_SFLOAT, 160, 120});
   ASSERT_TRUE(target && unused);
   auto update = [&] {
     return window->UpdateImGui([] {
@@ -1069,8 +1095,8 @@ TEST_P(RhiImage, ImGuiOverlayPreservesBackgroundClipsAndBlends) {
   ASSERT_TRUE(frame);
   const auto width = frame->GetDesc().width;
   const auto height = frame->GetDesc().height;
-  ObjPtr<IImage> target = device->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> texture = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, width, height});
+  ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   ASSERT_TRUE(target && texture);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ImVec2 framebuffer_scale;
@@ -1128,7 +1154,7 @@ TEST_P(RhiImage, ImGuiHDRPreservesSolidColorsAndBlendsInOutputSpace) {
   ASSERT_TRUE(ui);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
-  ObjPtr<IImage> texture = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   ASSERT_TRUE(texture);
   ObjPtr<ICommandContext> upload = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   const uint8_t texel[] = {128, 64, 200, 128};
@@ -1172,7 +1198,7 @@ TEST_P(RhiImage, ImGuiHDRPreservesSolidColorsAndBlendsInOutputSpace) {
                    {0, 0}, {1, 1}, IM_COL32(180, 220, 255, 192));
   };
   // All output encodings are exercised even on an SDR-only desktop.
-  ObjPtr<IImage> sdr = device->CreateImage({width, height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> sdr = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, width, height});
   ASSERT_TRUE(sdr && ui->Update(draw));
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   ASSERT_TRUE(commands && commands->CmdClearImage(sdr.Get(), {0.2f, 0.3f, 0.4f, 1.0f}));
@@ -1187,7 +1213,7 @@ TEST_P(RhiImage, ImGuiHDRPreservesSolidColorsAndBlendsInOutputSpace) {
     for (float white : {1.0f, 2.5f}) {
       SCOPED_TRACE(int(space));
       SCOPED_TRACE(white);
-      ObjPtr<IImage> target = device->CreateImage({width, height, IMAGE_FORMAT_R16G16B16A16_SFLOAT});
+      ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R16G16B16A16_SFLOAT, width, height});
       ASSERT_TRUE(target && ui->Update(draw));
       const auto bg = encode({linear(0.2), linear(0.3), linear(0.4)}, space, white);
       std::array<std::array<double, 3>, 5> expected{bg, bg, bg, bg, bg};
@@ -1249,8 +1275,8 @@ TEST_P(RhiImage, ImGuiEmptyFrameDoesNotReplayPreviousDraws) {
   ASSERT_TRUE(window->EnableImGui());
   ObjPtr<IImage> frame = window->GetNextImage();
   ASSERT_TRUE(frame);
-  ObjPtr<IImage> target =
-      device->CreateImage({frame->GetDesc().width, frame->GetDesc().height, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage(
+      {IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, frame->GetDesc().width, frame->GetDesc().height});
   ASSERT_TRUE(target);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
@@ -1295,7 +1321,7 @@ TEST_P(RhiImage, ImGuiBuffersPreserveQueuedFramesAcrossReuseAndGrowth) {
   std::vector<ObjPtr<ICommandContext>> recordings;
   int frame = 0;
   for (int rectangles : {1, 1, 128, 2, 256, 1}) {
-    ObjPtr<IImage> target = device->CreateImage({320, 240, IMAGE_FORMAT_R8G8B8A8_UNORM});
+    ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 320, 240});
     ASSERT_TRUE(target);
     const auto color = frame++ % 2 ? IM_COL32(0, 255, 0, 255) : IM_COL32(255, 0, 0, 255);
     ASSERT_TRUE(window->UpdateImGui([&] {
@@ -1339,7 +1365,7 @@ TEST_P(RhiImage, ImGuiUpdateChangesSceneBeforeRecordingAndConsumesLatestFrameOnc
   ASSERT_TRUE(window->UpdateImGui([&] { disabled_callback_ran = true; }));
   EXPECT_FALSE(disabled_callback_ran);
   ASSERT_TRUE(window->EnableImGui());
-  ObjPtr<IImage> target = device->CreateImage({320, 240, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 320, 240});
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(target && queue);
   int updates = 0;
@@ -1405,9 +1431,9 @@ TEST_P(RhiImage, OffscreenClearDrawReadbackAndReuse) {
   ASSERT_TRUE(device);
   Track(device.Get());
 #if !defined(NDEBUG)
-  EXPECT_EQ(device->CreateImage({0, 64, IMAGE_FORMAT_R8G8B8A8_UNORM}), nullptr);
+  EXPECT_EQ(device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 0, 64}), nullptr);
 #endif
-  EXPECT_EQ(device->CreateImage({64, 64, IMAGE_FORMAT_UNKNOWN}), nullptr);
+  EXPECT_EQ(device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_UNKNOWN, 64, 64}), nullptr);
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
   const std::string source = R"(
@@ -1422,7 +1448,7 @@ TEST_P(RhiImage, OffscreenClearDrawReadbackAndReuse) {
   ASSERT_TRUE(vs);
   ASSERT_TRUE(ps);
   for (auto format : {IMAGE_FORMAT_R8G8B8A8_UNORM, IMAGE_FORMAT_B8G8R8A8_UNORM}) {
-    ObjPtr<IImage> image = device->CreateImage({64, 64, format});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, format, 64, 64});
     ASSERT_TRUE(image);
     ProgramDesc desc;
     desc.vertex_shader = vs.Get();
@@ -1478,7 +1504,7 @@ TEST_P(RhiImage, FragmentRayQueriesRetainIndirectBlasResources) {
 #endif
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> image = device->CreateImage({16, 16, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 16, 16});
   ASSERT_TRUE(queue && image);
   BottomLevelAccelerationStructureDesc bottom;
   bottom.geometries = {{3}};
@@ -1554,7 +1580,7 @@ TEST_P(RhiImage, EightBindingGroupsDoNotOverlapVertexBuffers) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> image = device->CreateImage({16, 16, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 16, 16});
   ASSERT_TRUE(queue && image);
   ProgramDesc desc;
   std::string source;
@@ -1615,7 +1641,7 @@ TEST_P(RhiImage, IndexedInstancedAttributesAndOffsetsProduceExpectedPixels) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> image = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
   ASSERT_TRUE(image);
   const std::string source = R"(
     struct Input { RHI_INPUT(3,float2,position); RHI_INPUT(5,float4,color); };
@@ -1657,7 +1683,7 @@ TEST_P(RhiImage, IndexedInstancedAttributesAndOffsetsProduceExpectedPixels) {
   ASSERT_TRUE(commands->CmdDrawIndexed(3, 1, 1, 1, 1));
   ASSERT_TRUE(commands->CmdEndRendering());
   // A smaller attachment must clip an inherited scissor before any rebinding.
-  ObjPtr<IImage> smaller = device->CreateImage({32, 32, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> smaller = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 32, 32});
   ASSERT_TRUE(smaller);
   ASSERT_TRUE(commands->CmdBeginRendering(
       {{{smaller.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 1, 0, 1}}}}));
@@ -1679,12 +1705,12 @@ TEST_P(RhiImage, MultipleTargetsAndDepthRejectOccludedFragments) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> first = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> first = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
   // Keep an intervening view alive so MRT cannot assume contiguous handles.
-  ObjPtr<IImage> spacer = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> spacer = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
   ASSERT_TRUE(spacer);
-  ObjPtr<IImage> second = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> depth = device->CreateImage({64, 64, IMAGE_FORMAT_D32_SFLOAT});
+  ObjPtr<IImage> second = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 64, 64});
   ASSERT_TRUE(first && second && depth);
   const std::string source = R"(
     struct V { float4 position : SV_Position; float nearValue : COLOR0; };
@@ -1738,9 +1764,9 @@ TEST_P(RhiImage, BindingVersionsPreserveRangesAndArraysAcrossHeapPages) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> red = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> green = device->CreateImage({1, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
+  ObjPtr<IImage> red = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
+  ObjPtr<IImage> green = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 1, 1});
   ObjPtr<IBuffer> uniform = device->CreateBuffer({512});
   const uint64_t factor_offset = BufferArrayTestAlignment(device.Get());
   ObjPtr<IBuffer> factors = device->CreateBuffer({std::max<uint64_t>(256, factor_offset + 16)});
@@ -1956,7 +1982,7 @@ TEST_P(RhiImage, ExplicitStructuredStrideReadsSecondCompactElement) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({32, 32, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 32, 32});
   ObjPtr<IBuffer> buffer = device->CreateBuffer({256});
   ASSERT_TRUE(queue);
   ASSERT_TRUE(target);
@@ -2024,7 +2050,7 @@ TEST_P(RhiImage, StructuredNestedArraysUseSameCppLayout) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({32, 32, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 32, 32});
   ObjPtr<IBuffer> buffer = device->CreateBuffer({256});
   ASSERT_TRUE(queue);
   ASSERT_TRUE(target);
@@ -2100,8 +2126,8 @@ TEST_P(RhiImage, StorageImageAndBufferBecomeReadableAfterRendering) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> storage = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
+  ObjPtr<IImage> storage = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
   ObjPtr<IBuffer> buffer = device->CreateBuffer({64 * 64 * 16});
   ASSERT_TRUE(target && storage && buffer);
   const std::string source = R"(
@@ -2177,8 +2203,8 @@ TEST_P(RhiImage, RawBufferWritesBecomeReadableAfterRendering) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> storage = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
+  ObjPtr<IImage> storage = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
   ObjPtr<IBuffer> buffer = device->CreateBuffer({64 * 64 * 16});
   ASSERT_TRUE(target && storage && buffer);
   const std::string source = R"(
@@ -2254,8 +2280,8 @@ TEST_P(RhiImage, SamplerArraysPreserveFilteringAcrossCapturedVersions) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> texture = device->CreateImage({2, 1, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8});
+  ObjPtr<IImage> texture = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 2, 1});
   ObjPtr<ISampler> nearest = device->CreateSampler({SAMPLER_FILTER_NEAREST});
   ObjPtr<ISampler> linear = device->CreateSampler({SAMPLER_FILTER_LINEAR});
   ASSERT_TRUE(queue && target && texture && nearest && linear);
@@ -2325,7 +2351,7 @@ TEST_P(RhiImage, BindingArraysExposeCapturedBufferViewLengths) {
   ASSERT_TRUE(device);
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8});
   const uint64_t alignment = BufferArrayTestAlignment(device.Get());
   const uint64_t structured_offset = 512 + alignment, raw_offset = 768 + alignment;
   ObjPtr<IBuffer> buffer = device->CreateBuffer({std::max<uint64_t>(1024, raw_offset + 8)});
@@ -2402,8 +2428,8 @@ TEST_P(RhiImage, StencilSurvivesDepthOnlyPassAndMasksColorPass) {
     GTEST_SKIP() << "Vulkan does not support D24S8 with the required image usage.";
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
-  ObjPtr<IImage> target = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
-  ObjPtr<IImage> depth = device->CreateImage({64, 64, IMAGE_FORMAT_D24_UNORM_S8_UINT});
+  ObjPtr<IImage> target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D24_UNORM_S8_UINT, 64, 64});
   ASSERT_TRUE(target && depth);
   const std::string source = R"(
     float4 VSMain(uint id:SV_VertexID):SV_Position {float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[id],.5,1);}
@@ -2478,7 +2504,7 @@ TEST_P(RhiImage, IndependentColorAndAlphaBlendingMatchesPixelResults) {
   ASSERT_TRUE(queue);
   std::array<ObjPtr<IImage>, 3> targets;
   for (auto &target : targets) {
-    target = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM});
+    target = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8});
     ASSERT_TRUE(target);
   }
   const std::string source = R"(
@@ -2574,9 +2600,9 @@ TEST_P(RhiImage, ComputeGraphicsSwitchingPreservesImagesAndDescriptorTables) {
   Track(device.Get());
   ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
   ASSERT_TRUE(queue);
-  ObjPtr<IImage> a = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> a = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4});
   ASSERT_TRUE(a);
-  ObjPtr<IImage> b = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> b = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4});
   ASSERT_TRUE(b);
   ObjPtr<IShader> cs = device->CreateShaderFromSource(R"(
     RHI_RW_TEXTURE2D(0, 0, float4, target);

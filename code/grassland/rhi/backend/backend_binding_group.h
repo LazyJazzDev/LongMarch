@@ -46,6 +46,8 @@ bool WriteBinding(ObjectPtr<Version> &version, size_t binding, uint32_t first, c
 template <typename T>
 void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &slots, uint32_t first, const std::vector<T> &values);
 
+// The range of a created view has explicit, nonzero counts.
+bool ImageRangeContains(const ImageSubresourceRange &range, uint32_t mip, uint32_t layer);
 bool IsStorageImageBinding(BindingType type);
 bool WritableBinding(BindingType type);
 bool IsImageBinding(BindingType type);

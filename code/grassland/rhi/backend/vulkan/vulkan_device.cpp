@@ -212,6 +212,7 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
     device->render_targets_ = std::make_unique<VulkanRenderTargetPool>(device->device_);
   device->physical_ = physical_device;
   device->swapchain_enabled_ = swapchain;
+  device->cube_array_enabled_ = enabled.Features().features.imageCubeArray != VK_FALSE;
   std::array<std::shared_ptr<std::mutex>, 3> native_mutexes;
   for (uint32_t index = 0; index < device->queues_.size(); ++index) {
     const auto type = static_cast<QueueType>(index);
@@ -297,6 +298,10 @@ void VulkanDeviceImpl::ConfigureSharing(VkImageCreateInfo &info) const {
 
 bool VulkanDeviceImpl::SupportsSwapchain() const {
   return swapchain_enabled_;
+}
+
+bool VulkanDeviceImpl::SupportsCubeArray() const {
+  return cube_array_enabled_;
 }
 
 VulkanTemporalBufferPool &VulkanDeviceImpl::UploadPool() {

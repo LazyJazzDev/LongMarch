@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <variant>
 #include <vector>
 
 namespace grassland::rhi::backend {
@@ -20,12 +21,38 @@ class ImageStateTracker {
 
   ImageStateRange FullRange() const;
   const State &Get(uint32_t mip, uint32_t layer, uint32_t plane = 0) const;
+  bool IsUniform() const;
+  bool IsDense(uint32_t mip, uint32_t plane = 0) const;
+
   // Visit each part of the request exactly once with its previous state.
   // The callback returns the replacement state for the entire part.
   void Update(const ImageStateRange &range, const UpdateCallback &callback);
 
  private:
-  ImageStateRange full_;
-  std::vector<State> states_;
+  struct Run {
+    uint32_t end;
+    State state;
+  };
+
+  using Runs = std::vector<Run>;
+
+  struct Dense {
+    std::vector<State> layers;
+    uint32_t boundaries;
+  };
+
+  using Row = std::variant<State, Runs, Dense>;
+
+  static size_t FindRun(const Runs &runs, uint32_t layer);
+  uint32_t AdjacentBoundaries(size_t index) const;
+  void UpdateRuns(Row &row, Runs &runs, ImageStateRange range, const UpdateCallback &callback);
+  void UpdateDense(Row &row, Dense &dense, ImageStateRange range, const UpdateCallback &callback);
+  void ExpandIfNeeded(Row &row, const Runs &runs);
+
+  uint32_t mips_, layers_, planes_;
+  State uniform_;
+  // Empty for a uniform image. Each row describes one (plane, mip).
+  std::vector<Row> rows_;
+  uint32_t row_boundaries_{};
 };
 }  // namespace grassland::rhi::backend

@@ -6,14 +6,18 @@ typedef struct VmaAllocation_T *VmaAllocation;
 namespace grassland::rhi::backend::vulkan {
 IImage *CreateVulkanAllocatedImage(IVulkanDevice *device, const ImageDesc &desc);
 
-}  // namespace grassland::rhi::backend::vulkan
-
-namespace grassland::rhi::backend::vulkan {
 class VulkanAllocatedImageImpl final : public Object<rhi::IImage, IVulkanImage> {
  public:
   static IImage *Create(IVulkanDevice *device, const ImageDesc &desc);
   ~VulkanAllocatedImageImpl() override;
   bool IsValid() const override;
+  bool SupportsQueue(const IVulkanQueue *queue) const override;
+  const ImageDesc &GetDesc() const override;
+  VkImageAspectFlags Aspect() const override;
+  VkImageLayout DefaultLayout() const override;
+  bool PendingInitialization() const override;
+  void MarkInitialized() override;
+  const void *DeviceIdentity() const override;
   bool SupportsStorage() const override;
   VkImage NativeImage() const override;
   bool SupportsView(const ImageViewDesc &desc) const override;
@@ -21,33 +25,11 @@ class VulkanAllocatedImageImpl final : public Object<rhi::IImage, IVulkanImage> 
  private:
   VulkanAllocatedImageImpl(IVulkanDevice *device, ImageDesc desc);
   IVulkanDevice *device_;
-  VkImage image_{};
-  bool storage_{};
-  VmaAllocation allocation_{};
-
-  void InitializeImage(ImageDesc desc, IVulkanQueue *queue = nullptr);
-
- public:
-  bool SupportsQueue(const IVulkanQueue *queue) const override;
-
-  const ImageDesc &GetDesc() const override;
-
- private:
   ImageDesc desc_{};
-  IVulkanQueue *queue_{};
-
-  void InitializeVulkanImage(ImageDesc desc,
-                             const void *device,
-                             VkImageLayout default_layout,
-                             IVulkanQueue *queue = nullptr);
-
- public:
-  VkImageAspectFlags Aspect() const override;
-  VkImageLayout DefaultLayout() const override;
-
-  const void *DeviceIdentity() const override;
-
- private:
-  VkImageLayout default_layout_{};
+  VkImage image_{};
+  VkImageUsageFlags usage_{};
+  bool cube_compatible_{};
+  bool pending_initialization_{true};
+  VmaAllocation allocation_{};
 };
 }  // namespace grassland::rhi::backend::vulkan

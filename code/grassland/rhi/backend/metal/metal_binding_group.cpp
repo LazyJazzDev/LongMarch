@@ -30,6 +30,12 @@ bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &la
   for (const auto &b : layout.bindings) {
     if (b.type == BINDING_ACCELERATION_STRUCTURE && !device->supportsRaytracing())
       return false;
+    if (b.type == BINDING_TEXTURECUBEARRAY && !SupportsCubeArray(device))
+      return false;
+    if (IsStorageImageBinding(b.type) && !SupportsWritableTextures(device)) {
+      ReportError(-1, "Writable textures in Metal argument buffers require Tier 2.");
+      return false;
+    }
     if (b.type == BINDING_SAMPLER)
       samplers += b.count;
     else if (IsImageBinding(b.type))
@@ -50,8 +56,7 @@ bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &la
 
 MetalBindingVersionImpl::MetalBindingVersionImpl(IMetalDevice *device, const BindingLayoutDesc &layout)
     : device_(device),
-      discrete_storage_(GetShaderCacheSettings().ios ||
-                        device->NativeDevice()->argumentBuffersSupport() == MTL::ArgumentBuffersTier1),
+      discrete_storage_(GetShaderCacheSettings().ios),
       layout_(layout) {
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   offsets_.resize(layout_.bindings.size());
@@ -78,13 +83,13 @@ MetalBindingVersionImpl *MetalBindingVersionImpl::Create(IMetalDevice *device, c
     if (IsImageBinding(b.type)) {
       result->native_views_[i].resize(b.count);
       d->setDataType(MTL::DataTypeTexture);
-      d->setTextureType(MTL::TextureType2D);
+      d->setTextureType(NativeTextureType(BindingViewDesc(b.type).type));
     } else {
       d->setDataType(b.type == BINDING_ACCELERATION_STRUCTURE ? MTL::DataTypeInstanceAccelerationStructure
                      : b.type == BINDING_SAMPLER              ? MTL::DataTypeSampler
                                                               : MTL::DataTypePointer);
     }
-    // Preserve the argument ID for layout padding without declaring a writable Tier 1 texture.
+    // Preserve the argument ID for iOS layout padding without declaring a writable Tier 1 texture.
     const bool discrete = result->discrete_storage_ && IsStorageImageBinding(b.type);
     d->setAccess(WritableBinding(b.type) && !discrete ? MTL::ArgumentAccessReadWrite : MTL::ArgumentAccessReadOnly);
     descriptors.push_back(d);
@@ -185,14 +190,14 @@ bool MetalBindingVersionImpl::Write(size_t b,
 }
 
 #if !defined(NDEBUG)
-bool MetalBindingVersionImpl::UsesImageMip(IImage *image, uint32_t mip) const {
+bool MetalBindingVersionImpl::UsesImageSubresource(IImage *image, uint32_t mip, uint32_t layer) const {
   for (size_t b = 0; b < native_views_.size(); ++b) {
     for (size_t i = 0; i < native_views_[b].size(); ++i) {
       auto view = rhi::QueryInterfacePtr<IImageView>(references_[b][i].Get());
       if (!view || view->BorrowedImage() != image)
         continue;
       const auto &range = view->GetDesc().range;
-      if (mip >= range.base_mip && mip - range.base_mip < range.mip_count)
+      if (ImageRangeContains(range, mip, layer))
         return true;
     }
   }
@@ -226,7 +231,7 @@ void MetalBindingVersionImpl::Bind(MTL::RenderCommandEncoder *encoder, uint32_t 
     if (!stages)
       continue;
     const bool writable = WritableBinding(desc.type);
-    // Writable textures use discrete slots on iOS and Tier 1 devices.
+    // SPIRV-Cross emits discrete writable textures only for our iOS target.
     if (writable && !native_views_[b].empty() && discrete_storage_) {
       for (uint32_t i = 0; i < desc.count; ++i) {
         auto texture = native_views_[b][i];

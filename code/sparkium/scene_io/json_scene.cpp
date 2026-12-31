@@ -35,8 +35,8 @@ rhi::ObjPtr<rhi::IImage> LoadTexture(Core *core, const std::string &path) {
   }
   if (!pixels)
     return {};
-  rhi::ObjPtr<rhi::IImage> image =
-      core->GetDevice()->CreateImage({static_cast<uint32_t>(width), static_cast<uint32_t>(height), format});
+  rhi::ObjPtr<rhi::IImage> image = core->GetDevice()->CreateImage(
+      {rhi::IMAGE_TYPE_2D, format, static_cast<uint32_t>(width), static_cast<uint32_t>(height)});
   const bool uploaded = image && core->QueueUpload(image.Get(), pixels);
   stbi_image_free(pixels);
   return uploaded ? image : rhi::ObjPtr<rhi::IImage>{};

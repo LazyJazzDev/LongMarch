@@ -14,8 +14,6 @@ D3D12AllocatedImageImpl::D3D12AllocatedImageImpl(ID3D12Device *device,
       image_(std::move(image)),
       desc_(desc),
       device_(device) {
-  // All allocated images here are RT/DS targets. Only placed ones have an explicit heap.
-  needs_initialization_ = allocation_->GetHeap() != nullptr;
 }
 
 D3D12AllocatedImageImpl::~D3D12AllocatedImageImpl() {
@@ -29,9 +27,11 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   ImageDesc desc;
   if (!NormalizeImageDesc(requested, desc))
     return nullptr;
-  const auto &mip = device->GetPhysicalDevice().mip_feature;
+  const auto &physical = device->GetPhysicalDevice();
+  const auto &mip = physical.mip_feature;
+  const auto &features = physical.format_features[desc.format];
   if (desc.width > mip.max_image_dimension_2d || desc.height > mip.max_image_dimension_2d ||
-      desc.mip_levels > device->GetPhysicalDevice().format_features[desc.format].max_mip_levels)
+      desc.mip_levels > features.max_mip_levels)
     return nullptr;
   const auto format = NativeImageFormat(desc.format);
   if (format == DXGI_FORMAT_UNKNOWN)
@@ -41,19 +41,28 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
     return nullptr;
   const bool depth = IsDepthFormat(desc.format);
   const auto attachment_support = depth ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
-  if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & attachment_support))
+  const bool volume = desc.type == IMAGE_TYPE_3D;
+  const bool single_layer = IsSingleLayer2D(desc);
+  if ((single_layer && !(support.Support1 & attachment_support)) ||
+      (volume &&
+       (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D) || desc.width > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        desc.height > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        desc.depth_or_layers > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION)) ||
+      (!volume && desc.depth_or_layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION))
     return nullptr;
   D3D12_RESOURCE_DESC1 info{};
-  info.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  info.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   info.Width = desc.width;
   info.Height = desc.height;
-  info.DepthOrArraySize = 1;
+  info.DepthOrArraySize = static_cast<UINT16>(desc.depth_or_layers);
   info.MipLevels = static_cast<UINT16>(desc.mip_levels);
   // D32 shadow maps need both a DSV (D32_FLOAT) and an SRV (R32_FLOAT).
   info.Format = desc.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_TYPELESS : format;
   info.SampleDesc.Count = 1;
-  info.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  if (!depth && (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW))
+  // Volumes need an RTV only for clears of formats without typed UAV stores.
+  if ((support.Support1 & attachment_support) && (!volume || !features.storage))
+    info.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  if (!depth && features.storage)
     info.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   D3D12MA::ALLOCATION_DESC memory{};
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -63,7 +72,11 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
                                                   &allocation, IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
-  return new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation));
+  auto result = new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation));
+  result->needs_initialization_ =
+      result->allocation_->GetHeap() &&
+      (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+  return result;
 }
 
 IImage *CreateD3D12AllocatedImage(ID3D12Device *device, const ImageDesc &desc) {

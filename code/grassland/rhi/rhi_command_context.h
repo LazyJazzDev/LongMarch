@@ -30,9 +30,10 @@ struct ColorAttachmentInfo {
   AttachmentLoadOp load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp store_op{ATTACHMENT_STORE_OP_STORE};
   ClearColorValue clear_value{};
-  // Render to a single 2D mip.
+  // Render to a single 2D mip, array layer or cube face.
   uint32_t mip_level{};
-  // Alternatively provide a color view alone, with no image or mip override.
+  uint32_t slice{};
+  // Alternatively provide a color view alone, with no image, mip or slice override.
   IImageView *view{};
 };
 
@@ -92,6 +93,8 @@ class ICommandContext : public IObject {
   // Cmd calls encode native commands immediately and retain the exact resources
   // they use. Parameter values are consumed during the call, not during Submit.
   // Callers must not use an image concurrently from multiple command contexts.
+  // Submit image producers before consumers and pass their events for cross-queue
+  // uses. The backend schedules first-use initialization at submission time.
   // Submit restores every used resource to its backend default state and ends
   // recording; a context cannot be recorded or submitted again.
   // Upload snapshots the CPU bytes now; staging storage is leased through GPU completion.
@@ -110,7 +113,12 @@ class ICommandContext : public IObject {
                              uint64_t destination_offset,
                              uint64_t size) = 0;
   virtual bool CmdBindGroup(uint32_t index, IBindingGroup *group) = 0;
-  virtual bool CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level = 0) = 0;
+  // Upload one complete XY slice at the selected mip (array layer, cube face or volume Z).
+  virtual bool CmdUploadImage(IImage *image,
+                              const void *data,
+                              uint64_t row_pitch,
+                              uint32_t mip_level = 0,
+                              uint32_t slice = 0) = 0;
   // Generate levels after base_mip by linear downsampling on the GPU. mip_count
   // includes the source level; zero selects the remainder. The source must be
   // initialized. Requires mip_compute_generation for the format and no rendering scope.
@@ -139,8 +147,8 @@ class ICommandContext : public IObject {
   // Clears color, or depth and stencil (if present), according to the image format.
   // Compute queues reject depth/stencil clears; color clears may be unavailable
   // for formats without native storage support. Main/Assist retain graphics clears.
-  // Omitting the range clears mip zero.
-  // Zero counts select one mip and one layer. Color ranges may span multiple mips.
+  // Omitting the range clears mip zero across all layers, faces or Z slices.
+  // Zero counts select one mip and all remaining layers. Color ranges may span multiple mips.
   bool CmdClearImage(IImage *image, const ClearValue &value);
   virtual bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) = 0;
   // Presents the target window's next image fixed at this call. Multiple windows

@@ -80,6 +80,14 @@ VkImageLayout VulkanSwapChainImageImpl::DefaultLayout() const {
   return default_layout_;
 }
 
+bool VulkanSwapChainImageImpl::PendingInitialization() const {
+  // The window establishes PRESENT_SRC_KHR when acquiring the frame.
+  return false;
+}
+
+void VulkanSwapChainImageImpl::MarkInitialized() {
+}
+
 const void *VulkanSwapChainImageImpl::DeviceIdentity() const {
   return device_;
 }

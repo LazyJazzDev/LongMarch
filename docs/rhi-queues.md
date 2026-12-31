@@ -31,6 +31,26 @@ if the caller releases the context or token.
 use the maximum value for All and the minimum for Any. Empty All succeeds; empty
 Any returns false. Timeline waits may precede the corresponding signal submission.
 
+## Image state and first use
+
+The D3D12 backend requires Enhanced Barriers. Enumeration skips adapters without
+`D3D12_OPTIONS12.EnhancedBarriersSupported` or `ID3D12Device10`. Device creation
+checks these capabilities again.
+
+D3D12 and Vulkan track subresources within each context. A uniform image needs
+one state. Partial updates split that state by mip and plane, then by contiguous
+layer ranges. Only heavily fragmented rows expand into dense arrays. Equal
+neighbors merge and uniform rows collapse again. A 3D mip shares one layout
+across all Z slices. On submission, allocated images return to `COMMON` on
+D3D12 and `GENERAL` on Vulkan. The backend still orders overlapping writes
+when the layout stays unchanged.
+
+Creating an allocated image issues no queue work on either backend. The first
+submission that uses it checks the pending initialization again, so contexts
+can be recorded in a different order. Vulkan batches initial transitions from
+`UNDEFINED` to `GENERAL` in the same submission as the recorded commands. All
+three Vulkan queues support this transition.
+
 ## First use of D3D12 images
 
 Creating an image submits no commands and never waits for GPU initialization.
@@ -40,7 +60,7 @@ need metadata initialization. Committed textures and swapchain frames skip this
 step. Initial texel values are unspecified. Write contents before reading them.
 
 The first submission using the image initializes it as a whole. No extra work is
-needed if the first access to every mip and plane is a full copy, clear or
+needed if the first access to every mip, layer and plane is a full copy, clear or
 explicit discard. For example, uploading all mips in one context qualifies.
 Clearing only mip zero of a multi-mip image or overwriting after a read does not.
 
@@ -53,6 +73,16 @@ resulting GPU event to Compute's waits. Depth clears still require Main or Assis
 Contexts may be recorded in either order. Submit the first producer before its
 consumers and pass its event to other queues via `SubmitInfo::waits`, even if
 they access different mips. The first submission may discard the entire image.
+
+Avoid queuing an Assist wait for a future
+Compute signal when that Compute submission may need Assist to initialize an
+image. This would introduce a GPU dependency cycle.
+
+## Depth readback on Vulkan
+
+Use Main or Assist for `CmdDownloadImage` on depth images. Compute can perform
+this copy only when it shares the graphics queue family. Sampling a D32 image
+in a compute shader works on both queue families.
 
 ## Completion and presentation
 

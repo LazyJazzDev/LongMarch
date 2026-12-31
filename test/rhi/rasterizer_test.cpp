@@ -61,7 +61,7 @@ class RhiRasterizer : public testing::TestWithParam<BackendAPI> {
               std::vector<uint8_t> &pixels) {
     ObjPtr<IProgram> program = device->CreateProgram(desc);
     ASSERT_TRUE(program);
-    ObjPtr<IImage> image = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+    ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
     ObjPtr<IBuffer> buffer = device->CreateBuffer({vertices.size() * 8});
     ObjPtr<IBuffer> indices = device->CreateBuffer({vertices.size() * 4});
     ASSERT_TRUE(image && buffer && indices);
@@ -202,7 +202,7 @@ TEST_P(RhiRasterizer, SwitchingProgramsReappliesRasterizerStateInsideOneScope) {
   desc.rasterizer.fill_mode = FILL_MODE_WIREFRAME;
   ObjPtr<IProgram> wire = device->CreateProgram(desc);
   ASSERT_TRUE(solid && culled && back && wire);
-  ObjPtr<IImage> image = device->CreateImage({64, 64, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 64, 64});
   const float vertices[] = {-.8f, -.8f, .8f, -.8f, 0, .8f};
   ObjPtr<IBuffer> buffer = device->CreateBuffer({sizeof(vertices)});
   ASSERT_TRUE(image && buffer);

@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "grassland/rhi/backend/backend_binding_group.h"
@@ -72,7 +73,11 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                      uint64_t destination_offset,
                      uint64_t size) override;
   bool CmdBindGroup(uint32_t index, IBindingGroup *group) override;
-  bool CmdUploadImage(IImage *image, const void *data, uint64_t row_pitch, uint32_t mip_level = 0) override;
+  bool CmdUploadImage(IImage *image,
+                      const void *data,
+                      uint64_t row_pitch,
+                      uint32_t mip_level = 0,
+                      uint32_t slice = 0) override;
   bool CmdGenerateMipmaps(IImage *image, uint32_t base_mip = 0, uint32_t mip_count = 0) override;
   bool CmdBindComputeProgram(IComputeProgram *program) override;
   bool CmdDispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1) override;
@@ -112,6 +117,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                   uint64_t size);
   VulkanCommandContextImpl(IVulkanQueue *queue);
   bool ValidateGroups();
+  bool BindGroups();
   bool BindGroupVersion(uint32_t index, IVulkanBindingVersion *version);
   std::vector<IVulkanBindingVersion *> groups_;
   IProgram *program_{};
@@ -122,8 +128,8 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   IVulkanRayTracingProgram *ray_program_{};
   const PipelineLayoutDesc *binding_layout_{};
   bool graphics_scope_seen_{};
-  IVulkanImage *render_target_{};
-  AttachmentViews implicit_attachments_;
+  bool rendering_active_{};
+  IVulkanImage *previous_sampleable_depth_{};
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
@@ -136,20 +142,26 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        VkImageLayout layout,
                        VkPipelineStageFlags stages,
                        VkAccessFlags access,
-                       uint32_t first_mip = 0,
-                       uint32_t mip_count = 0);
-
+                       const ImageStateRange &range = {0, 1, 0, 1},
+                       uint32_t upload_z = UINT32_MAX);
   void AddImageBarrier(IVulkanImage *image, const ImageBarrier &barrier);
   void FlushImageBarriers(const VkMemoryBarrier *global = nullptr, VkPipelineStageFlags destination = 0);
+  void RestoreImageLayouts(IVulkanImage *image, ImageTracker &tracker, bool transfers_only);
+  bool PreparePreamble();
   std::unordered_map<IVulkanImage *, ImageTracker> image_states_;
+  std::vector<IVulkanImage *> pending_images_;
   std::vector<VkImageMemoryBarrier> image_barriers_;
   VkPipelineStageFlags image_source_stages_{}, image_destination_stages_{};
+  AttachmentViews implicit_attachments_;
+  // Late bindings inside a render pass require sampled textures to be in GENERAL.
+  std::unordered_set<IVulkanImage *> pending_transfers_;
   std::vector<IVulkanWindow *> presents_;
   IVulkanDevice *device_;
   VkCommandPool pool_{};
   VkCommandBuffer command_{};
+  VkCommandBuffer preamble_{};
 #if defined(LONGMARCH_CUDA_RUNTIME)
-  VkCommandBuffer cuda_acquire_{};
+  std::vector<VkBufferMemoryBarrier> cuda_acquires_;
 #endif
   bool submission_failed_{};
   bool reusable_{};

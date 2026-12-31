@@ -609,9 +609,9 @@ TEST_F(SoftwareBVHTest, HDRFilmDevelopmentPreservesHighlightsAndAccumulation) {
   int resets = 0;
   film.RegisterResetCallback([&]() { ++resets; });
   rhi::ObjPtr<rhi::IImage> sdr, hdr;
-  sdr = device->CreateImage({9, 3, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM});
+  sdr = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM, 9, 3});
   ASSERT_TRUE(sdr);
-  hdr = device->CreateImage({9, 3, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  hdr = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, 9, 3});
   ASSERT_TRUE(hdr);
   rhi::ObjPtr<rhi::ICommandContext> invalid = queue->CreateCommandContext();
   ASSERT_TRUE(invalid);
@@ -656,9 +656,9 @@ TEST_F(SoftwareBVHTest, HDRArtisticGradeMatchesSDRMidtonesAndPreservesHighlights
                                       {16.0f, 8.0f, 4.0f, 1.0f},      {100000.0f, 0.0f, -1.0f, 1.0f}};
   Upload(film.GetRawImage(), source);
   rhi::ObjPtr<rhi::IImage> sdr, hdr;
-  sdr = device->CreateImage({8, 1, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM});
+  sdr = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 1});
   ASSERT_TRUE(sdr);
-  hdr = device->CreateImage({8, 1, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT});
+  hdr = device->CreateImage({rhi::IMAGE_TYPE_2D, rhi::IMAGE_FORMAT_R32G32B32A32_SFLOAT, 8, 1});
   ASSERT_TRUE(hdr);
   auto encode = [](float x) { return x <= 0.0031308f ? 12.92f * x : 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f; };
   for (int transform : {0, 1, 2}) {
