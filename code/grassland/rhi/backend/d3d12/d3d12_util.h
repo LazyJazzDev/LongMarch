@@ -30,6 +30,16 @@ class ID3D12Timeline;
 class ID3D12TopLevelAccelerationStructure;
 class ID3D12Window;
 
+struct BufferScope {
+  D3D12_BARRIER_SYNC sync;
+  D3D12_BARRIER_ACCESS access;
+};
+
+void SynchronizeBuffer(ID3D12GraphicsCommandList7 *list,
+                       ID3D12Resource *resource,
+                       BufferScope before,
+                       BufferScope after);
+
 D3D12_PRIMITIVE_TOPOLOGY NativePrimitiveTopology(PrimitiveTopology topology);
 
 D3D12_BLEND NativeBlendFactor(BlendFactor factor, bool alpha = false);

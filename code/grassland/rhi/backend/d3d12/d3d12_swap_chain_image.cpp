@@ -12,8 +12,7 @@ D3D12SwapChainImageImpl::D3D12SwapChainImageImpl(ImageDesc desc,
                                                  ObjectPtr<D3D12DescriptorPool::Lease> attachment)
     : window_(window),
       generation_(generation) {
-  InitializeD3D12Image(desc, window->DeviceIdentity(), image, std::move(attachment), D3D12_RESOURCE_STATE_COMMON,
-                       window->OwnerQueue());
+  InitializeD3D12Image(desc, window->DeviceIdentity(), image, std::move(attachment), window->OwnerQueue());
 }
 
 D3D12SwapChainImageImpl::~D3D12SwapChainImageImpl() {
@@ -59,13 +58,11 @@ void D3D12SwapChainImageImpl::InitializeD3D12Image(ImageDesc desc,
                                                    const void *device,
                                                    ID3D12Resource *image,
                                                    ObjectPtr<D3D12DescriptorPool::Lease> attachment,
-                                                   D3D12_RESOURCE_STATES default_state,
                                                    ID3D12Queue *queue) {
   InitializeImage(desc, queue);
   attachment_ = std::move(attachment);
   device_ = device;
   image_ = image;
-  default_state_ = default_state;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12SwapChainImageImpl::AttachmentView() const {
@@ -91,7 +88,4 @@ ID3D12Resource *D3D12SwapChainImageImpl::NativeImage() const {
   return image_;
 }
 
-D3D12_RESOURCE_STATES D3D12SwapChainImageImpl::DefaultState() const {
-  return default_state_;
-}
 }  // namespace grassland::rhi::backend::d3d12

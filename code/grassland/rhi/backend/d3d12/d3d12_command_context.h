@@ -7,6 +7,7 @@
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/d3d12/d3d12_binding_group.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
+#include "grassland/rhi/backend/d3d12/d3d12_image_state.h"
 #include "grassland/rhi/backend/d3d12/d3d12_util.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_command_context.h"
@@ -138,33 +139,23 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareImageInitialization(SubmitInfo &info);
   void DiscardImage(ID3D12Image *image);
   bool TransitionImage(ID3D12Image *image,
-                       D3D12_RESOURCE_STATES state,
+                       D3D12_BARRIER_ACCESS access,
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 1,
                        uint32_t initialized_planes = 0);
-  bool TransitionResource(ID3D12Resource *resource,
-                          D3D12_RESOURCE_STATES state,
-                          D3D12_RESOURCE_STATES default_state,
-                          uint32_t first_mip = 0,
-                          uint32_t mip_count = 0,
-                          ID3D12Image *image = nullptr,
-                          uint32_t initialized_planes = 0);
-
-  struct ResourceState {
-    std::vector<D3D12_RESOURCE_STATES> current;
-    D3D12_RESOURCE_STATES default_state;
-    uint32_t initialized_subresources{};
-  };
-
-  std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
+  bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
+  std::unordered_map<ID3D12Resource *, D3D12_RESOURCE_STATES> buffer_states_;
+  std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
+  std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
+  ComPtr<ID3D12GraphicsCommandList7> enhanced_list_;
 
   struct PendingImage {
     ID3D12Image *image;
-    const ResourceState *state;
+    const D3D12TrackedImage *state;
   };
 
   std::vector<PendingImage> pending_images_;

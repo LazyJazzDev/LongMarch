@@ -43,7 +43,6 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
                             const void *device,
                             ID3D12Resource *image,
                             ObjectPtr<D3D12DescriptorPool::Lease> attachment,
-                            D3D12_RESOURCE_STATES default_state = D3D12_RESOURCE_STATE_COMMON,
                             ID3D12Queue *queue = nullptr);
 
  public:
@@ -57,12 +56,8 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
 
   ID3D12Resource *NativeImage() const override;
 
-  D3D12_RESOURCE_STATES DefaultState() const override;
-
  private:
   ObjectPtr<D3D12DescriptorPool::Lease> attachment_{};
   const void *device_{};
-
-  D3D12_RESOURCE_STATES default_state_{};
 };
 }  // namespace grassland::rhi::backend::d3d12
