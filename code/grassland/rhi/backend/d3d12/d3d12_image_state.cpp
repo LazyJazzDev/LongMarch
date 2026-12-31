@@ -34,19 +34,22 @@ D3D12_TEXTURE_BARRIER MakeBarrier(ID3D12Resource *resource,
   return barrier;
 }
 
-void Append(std::vector<D3D12_TEXTURE_BARRIER> &barriers, const D3D12_TEXTURE_BARRIER &barrier) {
-  if (!barriers.empty()) {
-    auto &previous = barriers.back();
-    auto &a = previous.Subresources;
-    const auto &b = barrier.Subresources;
-    if (previous.pResource == barrier.pResource && previous.AccessBefore == barrier.AccessBefore &&
-        previous.AccessAfter == barrier.AccessAfter &&
-        a.IndexOrFirstMipLevel + a.NumMipLevels == b.IndexOrFirstMipLevel) {
-      a.NumMipLevels += b.NumMipLevels;
-      return;
-    }
-  }
-  barriers.push_back(barrier);
+D3D12_TEXTURE_BARRIER NativeBarrier(ID3D12Resource *resource, const ImageBarrier &barrier) {
+  const auto &part = barrier.range;
+  return MakeBarrier(
+      resource, {part.base_mip, part.mip_count, part.base_layer, part.layer_count, part.base_plane, part.plane_count},
+      static_cast<D3D12_BARRIER_ACCESS>(barrier.before.scope.access),
+      static_cast<D3D12_BARRIER_ACCESS>(barrier.after.scope.access));
+}
+
+ImageState Usage(D3D12_BARRIER_ACCESS access) {
+  // Publish writes to both readers sharing COMMON, so changing read type is free.
+  const auto reads = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+  const auto kind = (access & reads)                               ? AccessKind::Read
+                    : access == D3D12_BARRIER_ACCESS_RENDER_TARGET ? AccessKind::OrderedWrite
+                                                                   : AccessKind::Write;
+  return {static_cast<uint32_t>(Layout(access)),
+          {D3D12_BARRIER_SYNC_ALL, static_cast<uint32_t>((access & reads) ? reads : access), kind}};
 }
 }  // namespace
 
@@ -55,8 +58,7 @@ D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource) : D3D12TrackedIma
 
 D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc)
     : resource_(resource),
-      states_(desc.MipLevels, D3D12_BARRIER_ACCESS_COMMON),
-      planes_(PlaneCount(desc.Format)) {
+      states_(desc.MipLevels, 1, PlaneCount(desc.Format), {D3D12_BARRIER_LAYOUT_COMMON, {}}) {
 }
 
 bool D3D12TrackedImage::Transition(uint32_t first_mip,
@@ -64,48 +66,22 @@ bool D3D12TrackedImage::Transition(uint32_t first_mip,
                                    D3D12_BARRIER_ACCESS access,
                                    uint32_t initialized_planes,
                                    std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
-  if (first_mip >= states_.size() || mip_count > states_.size() - first_mip)
+  auto range = states_.FullRange();
+  if (first_mip >= range.mip_count || mip_count > range.mip_count - first_mip)
     return false;
-  if (!mip_count)
-    mip_count = static_cast<uint32_t>(states_.size()) - first_mip;
-  restore_ |= Layout(access) != D3D12_BARRIER_LAYOUT_COMMON;
-  const auto plane_mask = (1u << planes_) - 1;
-  // A write followed by either read must be visible to both. A later switch
-  // between sampling and copying can then reuse the same access scope.
-  const auto reads = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
-  const auto next = (access & reads) ? reads : access;
-  for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
-    const auto before = states_[mip];
-    states_[mip] = next;
-    // COMMON marks an untouched mip. Only complete first overwrites of all
-    // planes can satisfy the image's metadata initialization requirement.
-    if (before == D3D12_BARRIER_ACCESS_COMMON) {
-      if ((initialized_planes & plane_mask) == plane_mask)
-        ++initialized_mips_;
-      if (next == reads || next == D3D12_BARRIER_ACCESS_COPY_DEST)
-        continue;
-    }
-    // Repeated UAV accesses and copies to the same mip still need ordering.
-    if (before == next && (next == reads || next == D3D12_BARRIER_ACCESS_RENDER_TARGET))
-      continue;
-    Append(barriers, MakeBarrier(resource_, {mip, 1, 0, 1, 0, planes_}, before, next));
-  }
-  return true;
+  range.base_mip = first_mip;
+  range.mip_count = mip_count ? mip_count : range.mip_count - first_mip;
+  return states_.Transition(
+      range, Usage(access), [&](const ImageBarrier &barrier) { barriers.push_back(NativeBarrier(resource_, barrier)); },
+      false, initialized_planes);
 }
 
 void D3D12TrackedImage::Restore(std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
-  if (!restore_)
-    return;
-  // Access scopes end at ExecuteCommandLists. Only persistent layout changes need a transition.
-  for (uint32_t mip = 0; mip < states_.size(); ++mip) {
-    if (Layout(states_[mip]) != D3D12_BARRIER_LAYOUT_COMMON)
-      Append(barriers, MakeBarrier(resource_, {mip, 1, 0, 1, 0, planes_}, states_[mip], D3D12_BARRIER_ACCESS_COMMON));
-  }
-  restore_ = false;
+  states_.Restore([&](const ImageBarrier &barrier) { barriers.push_back(NativeBarrier(resource_, barrier)); });
 }
 
 bool D3D12TrackedImage::FullyInitialized() const {
-  return initialized_mips_ == states_.size();
+  return states_.FullyInitialized();
 }
 
 void EmitTextureBarriers(ID3D12GraphicsCommandList7 *list, std::vector<D3D12_TEXTURE_BARRIER> &barriers) {

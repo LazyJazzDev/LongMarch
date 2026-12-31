@@ -27,25 +27,6 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
     return true;
   }
 
-  // Buffers have no layout. Each ExecuteCommandLists scope starts with no outstanding access.
-  auto [entry, first] = buffer_states_.try_emplace(resource, state);
-  if (first)
-    return true;
-  if (default_state == D3D12_RESOURCE_STATE_COPY_DEST) {
-    // Readback heaps are fixed in COPY_DEST. A resource-specific enhanced barrier on
-    // such a buffer triggers D3D12_MESSAGE_ID_BARRIER_INTEROP_INVALID_STATE. Restrict
-    // the dependency to copy writes when a readback page is reused in this list.
-    const D3D12_GLOBAL_BARRIER barrier{D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
-                                       D3D12_BARRIER_ACCESS_COPY_DEST};
-    const D3D12_BARRIER_GROUP group{D3D12_BARRIER_TYPE_GLOBAL, 1, &barrier};
-    enhanced_list_->Barrier(1, &group);
-    return true;
-  }
-  const auto previous = entry->second;
-  const auto writes = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  if (!((previous | state) & writes))
-    return true;
-
   auto scope = [&](D3D12_RESOURCE_STATES usage) -> BufferScope {
     if (usage == D3D12_RESOURCE_STATE_COPY_DEST)
       return {D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST};
@@ -67,9 +48,27 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
       reads.sync |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
     return reads;
   };
-  // Repeated UAV writes and copies also require a dependency even when the usage is unchanged.
-  SynchronizeBuffer(enhanced_list_.Get(), resource, scope(previous), scope(state));
-  entry->second = state;
+  const auto next = scope(state);
+  const auto writes = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  const ResourceAccess requested{static_cast<uint32_t>(next.sync), static_cast<uint32_t>(next.access),
+                                 (state & writes) ? AccessKind::Write : AccessKind::Read};
+  auto &current = buffer_states_[resource];
+  const auto before = current;
+  if (!TransitionAccess(current, requested))
+    return true;
+  if (default_state == D3D12_RESOURCE_STATE_COPY_DEST) {
+    // Readback heaps are fixed in COPY_DEST. A resource-specific enhanced barrier on
+    // such a buffer triggers D3D12_MESSAGE_ID_BARRIER_INTEROP_INVALID_STATE. Restrict
+    // the dependency to copy writes when a readback page is reused in this list.
+    const D3D12_GLOBAL_BARRIER barrier{D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
+                                       D3D12_BARRIER_ACCESS_COPY_DEST};
+    const D3D12_BARRIER_GROUP group{D3D12_BARRIER_TYPE_GLOBAL, 1, &barrier};
+    enhanced_list_->Barrier(1, &group);
+    return true;
+  }
+  SynchronizeBuffer(enhanced_list_.Get(), resource,
+                    {static_cast<D3D12_BARRIER_SYNC>(before.stages), static_cast<D3D12_BARRIER_ACCESS>(before.access)},
+                    next);
   return true;
 }
 }  // namespace grassland::rhi::backend::d3d12
