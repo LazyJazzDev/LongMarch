@@ -9,7 +9,15 @@
 #include <cuda_runtime_api.h>
 #endif
 
+namespace grassland::rhi {
+struct RenderingInfo;
+struct ImageView;
+}  // namespace grassland::rhi
+
 namespace grassland::rhi::backend {
+bool ValidateRenderingAttachments(const RenderingInfo &info, ImageDesc &extent);
+bool OverlapsRenderingAttachment(const RenderingInfo &info, const ImageView &view);
+
 #if defined(LONGMARCH_CUDA_RUNTIME)
 bool CheckCUDA(cudaError_t error, const char *operation);
 

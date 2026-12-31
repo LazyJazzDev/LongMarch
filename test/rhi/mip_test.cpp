@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "../../demo/rhi_hello/modules/mip/scene.h"
+#include "format_support.h"
 #include "grassland/rhi/rhi.h"
 #if defined(LONGMARCH_D3D12_ENABLED)
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
@@ -358,6 +359,236 @@ TEST_P(RhiMip, CreationResolvesChainsAndRejectsInvalidLevels) {
 #endif
 }
 
+namespace {
+ObjPtr<IProgram> CreateMipDrawProgram(IDevice *device) {
+  const std::string source = R"(
+    RHI_TEXTURE2D(0, 0, float4, source_image);
+    float4 VSMain(uint id : SV_VertexID) : SV_Position {
+      float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};
+      return float4(p[id],0,1);
+    }
+    struct Outputs { float4 first : SV_Target0; float4 second : SV_Target1; };
+    Outputs PSMain(float4 p : SV_Position) {
+      float4 color = source_image.Load(int3(uint2(p.xy) * 2, 0));
+      Outputs result;
+      result.first = color.grba;
+      result.second = color.bgra;
+      return result;
+    }
+  )";
+  ObjPtr<IShader> vs = device->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
+  if (!vs || !ps)
+    return {};
+  ProgramDesc desc;
+  desc.vertex_shader = vs.Get();
+  desc.fragment_shader = ps.Get();
+  desc.color_formats = {IMAGE_FORMAT_R8G8B8A8_UNORM, IMAGE_FORMAT_R8G8B8A8_UNORM};
+  desc.pipeline_layout.groups = {{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}}}};
+  return device->CreateProgram(desc);
+}
+}  // namespace
+
+TEST_P(RhiMip, DrawSamplesOneMipAndWritesMatchingColorAttachmentMips) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  // The selected levels are both 5x3 despite the different base sizes.
+  ObjPtr<IImage> first = device->CreateImage({11, 7, IMAGE_FORMAT_R8G8B8A8_UNORM, 3});
+  ObjPtr<IImage> second = device->CreateImage({20, 12, IMAGE_FORMAT_R8G8B8A8_UNORM, 3});
+  ObjPtr<IImage> late = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM, 2});
+  ASSERT_TRUE(queue && first && second && late);
+  auto program = CreateMipDrawProgram(device.Get());
+  ASSERT_TRUE(program);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(program->GetDesc().pipeline_layout.groups[0]);
+  ASSERT_TRUE(group);
+  ASSERT_TRUE(group->BindResource(0, ImageView{first.Get(), 0, 1}));
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands);
+  ASSERT_TRUE(commands->CmdClearImage(first.Get(), {1.f, 0.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands->CmdBeginRendering(
+      {{{first.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {1, 1, 1, 1}, 2}}}));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 5, 3, 0, 1}));
+  // The inherited scissor extends outside the selected mips. Leave the first column clear.
+  ASSERT_TRUE(commands->CmdSetScissor({1, 0, 10, 7}));
+  ASSERT_TRUE(commands->CmdBeginRendering(
+      {{{first.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 0, 0, 1}, 1},
+        {second.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 0, 0, 1}, 2}}}));
+  // Bind after beginning the pass, when Vulkan cannot change image layouts.
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdDraw(3));
+
+  // First encounter another image through a late binding. Its untouched mip 0
+  // still needs a valid source stage for the subsequent clear.
+  ASSERT_TRUE(group->BindResource(0, ImageView{late.Get(), 1, 1}));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ASSERT_TRUE(commands->CmdClearImage(late.Get(), {0.f, 0.f, 0.f, 1.f}));
+  ObjPtr<IDownloadToken> base = commands->CmdDownloadImage(first.Get());
+  ObjPtr<IDownloadToken> middle = commands->CmdDownloadImage(first.Get(), {0, 0, 0, 0, 1});
+  ObjPtr<IDownloadToken> last = commands->CmdDownloadImage(first.Get(), {0, 0, 0, 0, 2});
+  ObjPtr<IDownloadToken> other = commands->CmdDownloadImage(second.Get(), {0, 0, 0, 0, 2});
+  ASSERT_TRUE(base && middle && last && other);
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  using Pixel = std::array<uint8_t, 4>;
+  const Pixel black{0, 0, 0, 255}, red{255, 0, 0, 255}, green{0, 255, 0, 255}, blue{0, 0, 255, 255},
+      white{255, 255, 255, 255};
+  auto check = [&](IDownloadToken *download, size_t count, Pixel color, bool drawn) {
+    std::vector<Pixel> pixels(count);
+    ASSERT_EQ(download->GetSize(), count * sizeof(Pixel));
+    ASSERT_TRUE(download->CopyTo(pixels.data(), download->GetSize()));
+    for (size_t i = 0; i < count; ++i)
+      EXPECT_EQ(pixels[i], drawn && i % 5 == 0 ? black : color) << "pixel " << i;
+  };
+  check(base.Get(), 11 * 7, red, false);
+  check(middle.Get(), 5 * 3, green, true);
+  check(last.Get(), 2 * 1, white, false);
+  check(other.Get(), 5 * 3, blue, true);
+}
+
+TEST_P(RhiMip, DepthStencilAttachmentLoadsOnlyTheSelectedMip) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IImage> color = device->CreateImage({5, 3, IMAGE_FORMAT_R8G8B8A8_UNORM});
+  ASSERT_TRUE(queue && color);
+  const std::string source = R"(
+    float4 VSMain(uint id : SV_VertexID) : SV_Position {
+      float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};
+      return float4(p[id],.5,1);
+    }
+    float4 PSMain() : SV_Target0 { return float4(0,1,0,1); }
+  )";
+  ObjPtr<IShader> vs = device->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
+  ObjPtr<IShader> ps = device->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
+  ASSERT_TRUE(vs && ps);
+  bool tested = false;
+  for (auto format : {IMAGE_FORMAT_D16_UNORM, IMAGE_FORMAT_D32_SFLOAT, IMAGE_FORMAT_D24_UNORM_S8_UINT}) {
+    SCOPED_TRACE(to_string(format));
+    if (device->GetPhysicalDevice().format_features[format].max_mip_levels < 2 ||
+        (HasStencil(format) && !SupportsD24S8(device.Get(), GetParam())))
+      continue;
+    ObjPtr<IImage> depth = device->CreateImage({11, 7, format, 2});
+    ASSERT_TRUE(depth);
+    ProgramDesc desc;
+    desc.vertex_shader = vs.Get();
+    desc.fragment_shader = ps.Get();
+    desc.depth_stencil.format = format;
+    desc.depth_stencil.depth_test = desc.depth_stencil.depth_write = true;
+    if (HasStencil(format)) {
+      desc.depth_stencil.stencil_test = true;
+      desc.depth_stencil.stencil_reference = 5;
+      desc.depth_stencil.front.compare = desc.depth_stencil.back.compare = COMPARE_EQUAL;
+    }
+    ObjPtr<IProgram> program = device->CreateProgram(desc);
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(program && commands);
+    // Clear the base last. Its depth and stencil would both reject the draw at mip 1.
+    RenderingInfo info;
+    auto &ds = info.depth_stencil;
+    ds.image = depth.Get();
+    ds.depth_load_op = ds.stencil_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+    for (uint32_t mip : {1u, 0u}) {
+      ds.mip_level = mip;
+      ds.clear_value = mip ? ClearDepthStencilValue{.75f, 5} : ClearDepthStencilValue{.25f, 0};
+      ASSERT_TRUE(commands->CmdBeginRendering(info));
+      ASSERT_TRUE(commands->CmdEndRendering());
+    }
+    ds.mip_level = 1;
+    ds.depth_load_op = ds.stencil_load_op = ATTACHMENT_LOAD_OP_LOAD;
+    ds.depth_store_op = ds.stencil_store_op = ATTACHMENT_STORE_OP_DISCARD;
+    info.color_attachments = {{color.Get(), ATTACHMENT_LOAD_OP_CLEAR}};
+    ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+    ASSERT_TRUE(commands->CmdBeginRendering(info));
+    ASSERT_TRUE(commands->CmdSetViewport({0, 0, 5, 3, 0, 1}));
+    ASSERT_TRUE(commands->CmdSetScissor({0, 0, 5, 3}));
+    ASSERT_TRUE(commands->CmdDraw(3));
+    ASSERT_TRUE(commands->CmdEndRendering());
+    ObjPtr<IDownloadToken> result = commands->CmdDownloadImage(color.Get());
+    ASSERT_TRUE(result);
+    ObjPtr<IDownloadToken> base;
+    if (format == IMAGE_FORMAT_D32_SFLOAT) {
+      base = commands->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
+      ASSERT_TRUE(base);
+    }
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    if (base) {
+      float value{};
+      ASSERT_TRUE(base->CopyTo(&value, sizeof(value)));
+      EXPECT_FLOAT_EQ(value, .25f);
+    }
+    std::array<uint8_t, 4> pixels[5 * 3]{};
+    ASSERT_TRUE(result->CopyTo(pixels, sizeof(pixels)));
+    for (const auto &pixel : pixels)
+      EXPECT_EQ(pixel, (std::array<uint8_t, 4>{0, 255, 0, 255}));
+    tested = true;
+  }
+  if (!tested)
+    GTEST_SKIP() << "No depth format supports multiple mips.";
+}
+
+TEST_P(RhiMip, RejectsOutOfRangeAndMismatchedAttachmentMips) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  const ImageDesc desc{8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, 2};
+  ObjPtr<IImage> first = device->CreateImage(desc);
+  ObjPtr<IImage> second = device->CreateImage(desc);
+  ObjPtr<IImage> depth = device->CreateImage({8, 8, IMAGE_FORMAT_D32_SFLOAT});
+  ASSERT_TRUE(queue && first && second && depth);
+  auto reject = [&](const RenderingInfo &info) {
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    EXPECT_FALSE(commands->CmdBeginRendering(info));
+    EXPECT_FALSE(commands->Submit());
+  };
+  ColorAttachmentInfo color{first.Get()};
+  color.mip_level = 2;
+  reject({{color}});
+  color.mip_level = UINT32_MAX;
+  reject({{color}});
+  color.mip_level = 1;
+  reject({{color, {second.Get()}}});
+  reject({{color, color}});
+  reject({{color}, {depth.Get()}});
+  DepthStencilAttachmentInfo ds{depth.Get()};
+  ds.mip_level = 1;
+  reject({{}, ds});
+  ds.image = nullptr;
+  reject({{color}, ds});
+#if !defined(NDEBUG)
+  // The bound view starts at mip 0 but includes the selected render target at mip 1.
+  auto program = CreateMipDrawProgram(device.Get());
+  ASSERT_TRUE(program);
+  ObjPtr<IBindingGroup> group = device->CreateBindingGroup(program->GetDesc().pipeline_layout.groups[0]);
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(group && commands);
+  ASSERT_TRUE(group->BindResource(0, ImageView{first.Get(), 0, 2}));
+  ASSERT_TRUE(commands->CmdBindProgram(program.Get()));
+  ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
+  ASSERT_TRUE(commands->CmdSetViewport({0, 0, 4, 4, 0, 1}));
+  ASSERT_TRUE(commands->CmdSetScissor({0, 0, 4, 4}));
+  auto other = color;
+  other.color_attachment = second.Get();
+  ASSERT_TRUE(commands->CmdBeginRendering({{color, other}}));
+  EXPECT_FALSE(commands->CmdDraw(3));
+  EXPECT_FALSE(commands->Submit());
+#endif
+}
+
 TEST_P(RhiMip, PaddedMipUploadsSnapshotEveryLevelAndSingleUpdatesAreIsolated) {
   ObjPtr<ICore> core = CreateCore(GetParam(), {true});
   ASSERT_TRUE(core);
@@ -697,7 +928,7 @@ TEST(RhiVulkanImageView, RetiresOnlyDependentFramebuffers) {
   const ImageDesc color{4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM};
   ObjPtr<IImage> left = device->CreateImage(color);
   ObjPtr<IImage> middle = device->CreateImage(color);
-  ObjPtr<IImage> right = device->CreateImage(color);
+  ObjPtr<IImage> right = device->CreateImage({4, 4, IMAGE_FORMAT_R8G8B8A8_UNORM, 2});
   ObjPtr<IImage> unused = device->CreateImage(color);
   ObjPtr<IImage> depth = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
   ASSERT_TRUE(queue && left && middle && right && unused && depth);
@@ -722,7 +953,17 @@ TEST(RhiVulkanImageView, RetiresOnlyDependentFramebuffers) {
   ASSERT_TRUE(record(middle.Get(), right.Get()));
   depth.Release();
   middle.Release();
+  // Each level has its own framebuffer. Rebinding mip 1 must reuse its view and framebuffer.
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands);
+  for (uint32_t mip : {0u, 1u, 1u}) {
+    ColorAttachmentInfo attachment{right.Get()};
+    attachment.mip_level = mip;
+    ASSERT_TRUE(commands->CmdBeginRendering({{attachment}}));
+    ASSERT_TRUE(commands->CmdEndRendering());
+  }
   right.Release();
+  commands.Release();
 }
 
 TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
@@ -739,10 +980,17 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
     ASSERT_NE(full, VK_NULL_HANDLE);
     EXPECT_EQ(full, native->BindingView(0, levels));
     EXPECT_EQ(native->AttachmentView(), native->BindingView(0, 1));
-#if !defined(NDEBUG)
+    EXPECT_EQ(native->AttachmentView(levels), VK_NULL_HANDLE);
+    EXPECT_EQ(native->AttachmentView(UINT32_MAX), VK_NULL_HANDLE);
+    for (uint32_t mip = 1; mip < levels; ++mip) {
+      auto attachment = native->AttachmentView(mip);
+      ASSERT_NE(attachment, VK_NULL_HANDLE);
+      EXPECT_NE(attachment, native->AttachmentView(mip - 1));
+      EXPECT_EQ(attachment, native->BindingView(mip, 1));
+      EXPECT_EQ(attachment, native->AttachmentView(mip));
+    }
     EXPECT_EQ(native->BindingView(levels, 1), VK_NULL_HANDLE);
     EXPECT_EQ(native->BindingView(0, levels + 1), VK_NULL_HANDLE);
-#endif
     BindingLayoutDesc layout{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
     auto selected = native->BindingView(levels - 1, 1);
     ASSERT_NE(selected, VK_NULL_HANDLE);
@@ -785,6 +1033,21 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
     views.Reset();
     EXPECT_EQ(views.Attachment(), VK_NULL_HANDLE);
     EXPECT_EQ(views.Binding(), VK_NULL_HANDLE);
+  }
+  if (SupportsD24S8(device.Get(), BACKEND_API_VULKAN) &&
+      device->GetPhysicalDevice().format_features[IMAGE_FORMAT_D24_UNORM_S8_UINT].max_mip_levels >= 2) {
+    ObjPtr<IImage> depth = device->CreateImage({4, 4, IMAGE_FORMAT_D24_UNORM_S8_UINT, 2});
+    ASSERT_TRUE(depth);
+    auto native = QueryInterfacePtr<backend::vulkan::IVulkanImage>(depth.Get());
+    ASSERT_TRUE(native);
+    // Sampling uses depth only. Rendering also requires the stencil aspect.
+    auto sampled = native->BindingView(1, 1);
+    auto attachment = native->AttachmentView(1);
+    ASSERT_NE(sampled, VK_NULL_HANDLE);
+    ASSERT_NE(attachment, VK_NULL_HANDLE);
+    EXPECT_NE(sampled, attachment);
+    EXPECT_EQ(sampled, native->BindingView(1, 1));
+    EXPECT_EQ(attachment, native->AttachmentView(1));
   }
 }
 }  // namespace grassland::rhi

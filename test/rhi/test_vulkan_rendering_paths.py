@@ -1,7 +1,7 @@
 """Exercise native, KHR and fallback rendering on a dynamic-rendering-capable GPU.
 
 Requires the Vulkan SDK API-dump, validation and Profiles layers.
-Runs existing offscreen rasterizer tests; no desktop is required.
+Runs offscreen rasterizer and attachment mip tests; no desktop is required.
 Usage: python test_vulkan_rendering_paths.py <test_rhi>
 Profiles only constrain capabilities; the real driver still executes the commands.
 """
@@ -61,9 +61,15 @@ def check_path(executable, mode, directory):
     env["VK_LAYER_SETTINGS_PATH"] = str(directory)
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
     retirement = "RhiVulkanImageView.RetiresOnlyDependentFramebuffers"
+    tests = [
+        "Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*",
+        "Backends/RhiMip.DrawSamplesOneMipAndWritesMatchingColorAttachmentMips/*",
+        "Backends/RhiMip.DepthStencilAttachmentLoadsOnlyTheSelectedMip/*",
+        "Backends/RhiImage.IntegerAttachmentClearAndDiscardAffectOnlySelectedMips/*",
+        retirement,
+    ]
     result = subprocess.run(
-        [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
-         f":{retirement}"],
+        [str(executable), "--gtest_filter=" + ":".join(tests)],
         env=env, capture_output=True, timeout=120,
     )
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
@@ -83,9 +89,10 @@ def check_path(executable, mode, directory):
             raise RuntimeError(f"{executable.name}/{mode}: unexpected {command} usage\n{output}")
     if mode == "fallback":
         trace = output.split(f"[ RUN      ] {retirement}", 1)[-1].split(f"[       OK ] {retirement}", 1)[0]
-        # One attachment view per image. Release unused, left, depth, middle and right in order.
+        # Release unused, left, depth, middle, then both attachment views of right.
+        # Each view of right must retire its own framebuffer before the view is destroyed.
         destroyed = [batch.count("vkDestroyFramebuffer(") for batch in trace.split("vkDestroyImageView(")]
-        if trace.count("vkCreateFramebuffer(") != 3 or destroyed != [0, 2, 1, 0, 0, 0]:
+        if trace.count("vkCreateFramebuffer(") != 5 or destroyed != [0, 2, 1, 0, 1, 1, 0]:
             raise RuntimeError(f"Unexpected framebuffer reuse or retirement order: {destroyed}\n{trace}")
     for command in ("vkCreateSwapchainKHR(", "vkAcquireNextImageKHR(", "vkQueuePresentKHR(",
                     "vkCreateWin32SurfaceKHR(", "vkCreateXlibSurfaceKHR(", "vkCreateXcbSurfaceKHR(",

@@ -160,7 +160,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) override;
 
  private:
-  bool PrepareRendering(const RenderingInfo &info);
+  bool PrepareRendering(const RenderingInfo &info, ImageDesc &extent);
 
   bool RenderingMatches(const IProgram *program) const;
 

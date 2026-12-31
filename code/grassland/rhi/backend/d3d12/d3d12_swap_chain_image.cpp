@@ -68,8 +68,8 @@ void D3D12SwapChainImageImpl::InitializeD3D12Image(ImageDesc desc,
   default_state_ = default_state;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE D3D12SwapChainImageImpl::AttachmentView() const {
-  return attachment_->CPU();
+D3D12_CPU_DESCRIPTOR_HANDLE D3D12SwapChainImageImpl::AttachmentView(uint32_t mip_level) const {
+  return mip_level == 0 ? attachment_->CPU() : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
 bool D3D12SwapChainImageImpl::SupportsStorage() const {

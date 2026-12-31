@@ -296,9 +296,8 @@ PresentMode VulkanWindowImpl::GetPresentMode() const {
 }
 
 void VulkanWindowImpl::DestroySwapchain() {
-  if (auto pool = device_->RenderTargets())
-    for (const auto &views : image_views_)
-      pool->Retire(views.Attachment());
+  for (auto &views : image_views_)
+    views.Reset(device_->RenderTargets());
   image_views_.clear();
   // Main queue idle covers submitted waits; acquisition itself is a presentation-engine operation.
   for (auto &sync : acquire_sync_) {

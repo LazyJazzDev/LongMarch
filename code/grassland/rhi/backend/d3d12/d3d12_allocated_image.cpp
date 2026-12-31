@@ -62,7 +62,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
                                                  IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
-  auto attachment = CreateAttachmentView(device, image.Get());
+  auto attachment = CreateAttachmentViews(device, image.Get());
   if (!attachment)
     return nullptr;
   auto result = ObjectPtr<D3D12AllocatedImageImpl>::Adopt(
@@ -107,8 +107,8 @@ void D3D12AllocatedImageImpl::InitializeD3D12Image(ImageDesc desc,
   default_state_ = default_state;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
-  return attachment_->CPU();
+D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView(uint32_t mip_level) const {
+  return mip_level < desc_.mip_levels ? attachment_->CPU(mip_level) : D3D12_CPU_DESCRIPTOR_HANDLE{};
 }
 
 bool D3D12AllocatedImageImpl::SupportsStorage() const {

@@ -353,6 +353,47 @@ TEST_P(RhiImage, HDRUploadUsesFullPixelStrideAndRenderingPreservesHighlights) {
   }
 }
 
+TEST_P(RhiImage, IntegerAttachmentClearAndDiscardAffectOnlySelectedMips) {
+  ObjPtr<ICore> core = CreateCore(GetParam());
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  Track(device.Get());
+  if (device->GetPhysicalDevice().format_features[IMAGE_FORMAT_R32_UINT].max_mip_levels < 3)
+    GTEST_SKIP() << "R32_UINT requires three mip levels for this test.";
+  ObjPtr<IImage> image = device->CreateImage({4, 4, IMAGE_FORMAT_R32_UINT, 3});
+  ASSERT_TRUE(image);
+  if (GetParam() == BACKEND_API_D3D12 && !NativeImageSupportsStorage(image.Get()))
+    GTEST_SKIP() << "D3D12 integer clears require a UAV.";
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands);
+  std::array<uint32_t, 16> input{};
+  input.fill(0x12345678u);
+  ASSERT_TRUE(commands->CmdUploadImage(image.Get(), input.data(), 4 * sizeof(uint32_t)));
+  // The low bit would be lost if the clear went through float.
+  const ClearValue value{0x80000001u, 0u, 0u, 0u};
+  ASSERT_TRUE(commands->CmdBeginRendering(
+      {{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, value.color, 1}}}));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ASSERT_TRUE(
+      commands->CmdBeginRendering({{{image.Get(), ATTACHMENT_LOAD_OP_DISCARD, ATTACHMENT_STORE_OP_DISCARD, {}, 2}}}));
+  ASSERT_TRUE(commands->CmdEndRendering());
+  ObjPtr<IDownloadToken> base = commands->CmdDownloadImage(image.Get());
+  ObjPtr<IDownloadToken> middle = commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 1});
+  ASSERT_TRUE(base && middle);
+  ObjPtr<ISubmissionToken> done = commands->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  std::array<uint32_t, 16> unchanged{};
+  std::array<uint32_t, 4> cleared{};
+  ASSERT_TRUE(base->CopyTo(unchanged.data(), sizeof(unchanged)));
+  ASSERT_TRUE(middle->CopyTo(cleared.data(), sizeof(cleared)));
+  EXPECT_EQ(unchanged, input);
+  for (auto pixel : cleared)
+    EXPECT_EQ(pixel, value.color.uint32[0]);
+}
+
 TEST_P(RhiImage, StorageUsageFollowsNativeFormatSupport) {
   ObjPtr<ICore> core = CreateCore(GetParam());
   ASSERT_TRUE(core);
