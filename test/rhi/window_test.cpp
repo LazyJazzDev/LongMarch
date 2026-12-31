@@ -522,6 +522,14 @@ TEST_P(RhiWindow, SwapchainImagesCannotBeBoundAsTextures) {
   EXPECT_FALSE(group->BindResource(0, std::vector<IImage *>{texture.Get(), frame.Get()}));
   EXPECT_TRUE(group->BindResource(0, std::vector<IImage *>{texture.Get(), texture.Get()}));
   EXPECT_FALSE(group->BindResource(0, frame.Get()));
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+  ASSERT_TRUE(commands);
+  ColorAttachmentInfo attachment{frame.Get()};
+  attachment.mip_level = 1;
+  EXPECT_FALSE(commands->CmdBeginRendering({{attachment}}));
+  EXPECT_FALSE(commands->Submit());
 }
 
 TEST_P(RhiWindow, SwapchainRejectsAssistQueueDuringRecording) {

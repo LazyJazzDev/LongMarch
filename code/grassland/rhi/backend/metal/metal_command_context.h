@@ -114,10 +114,10 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
   IProgram *program_{};
   IMetalComputeProgram *compute_program_{};
   IMetalProgramBase *native_program_{};
-  IImage *render_target_{};
-  std::vector<ImageFormat> color_formats_;
-  std::vector<IImage *> color_targets_;
-  ImageFormat depth_format_{IMAGE_FORMAT_UNKNOWN};
+  ImageDesc target_desc_{};
+#if !defined(NDEBUG)
+  RenderingInfo rendering_;
+#endif
   std::vector<IMetalBindingVersion *> groups_;
   NS::SharedPtr<MTL::RenderCommandEncoder> encoder_;
   std::vector<std::pair<IMetalBuffer *, uint64_t>> vertex_buffers_;

@@ -222,7 +222,7 @@ bool D3D12WindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
   for (UINT i = 0; i < 3; ++i) {
     if (!Check(swapchain_->GetBuffer(i, IID_PPV_ARGS(&images_[i])), "Get swapchain buffer"))
       return false;
-    attachments_[i] = ID3D12Image::CreateAttachmentView(device_, images_[i].Get());
+    attachments_[i] = ID3D12Image::CreateAttachmentViews(device_, images_[i].Get());
     if (!attachments_[i])
       return false;
   }

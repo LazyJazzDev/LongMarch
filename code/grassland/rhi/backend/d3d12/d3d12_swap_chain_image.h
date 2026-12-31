@@ -58,7 +58,7 @@ class D3D12SwapChainImageImpl final : public Object<rhi::IImage, ID3D12SwapChain
                             ID3D12Queue *queue = nullptr);
 
  public:
-  D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
+  D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView(uint32_t mip_level) const override;
 
   bool SupportsStorage() const override;
 

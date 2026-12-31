@@ -16,14 +16,13 @@ VulkanAllocatedImageImpl::VulkanAllocatedImageImpl(IVulkanDevice *device, ImageD
 
 VulkanAllocatedImageImpl::~VulkanAllocatedImageImpl() {
   if (image_) {
-    device_->RenderTargets().Retire(image_);
-    views_.Reset();
+    views_.Reset(device_->RenderTargets());
     vmaDestroyImage(device_->Allocator(), image_, allocation_);
   }
 }
 
-VkImageView VulkanAllocatedImageImpl::AttachmentView() const {
-  return views_.Attachment();
+VkImageView VulkanAllocatedImageImpl::AttachmentView(uint32_t mip_level) const {
+  return views_.Attachment(mip_level);
 }
 
 VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip, uint32_t mip_count) {

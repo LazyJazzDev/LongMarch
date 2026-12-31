@@ -20,8 +20,8 @@ VulkanSwapChainImageImpl::VulkanSwapChainImageImpl(ImageDesc desc,
 VulkanSwapChainImageImpl::~VulkanSwapChainImageImpl() {
 }
 
-VkImageView VulkanSwapChainImageImpl::AttachmentView() const {
-  return attachment_;
+VkImageView VulkanSwapChainImageImpl::AttachmentView(uint32_t mip_level) const {
+  return mip_level == 0 ? attachment_ : VK_NULL_HANDLE;
 }
 
 VkImageView VulkanSwapChainImageImpl::BindingView(uint32_t base_mip, uint32_t mip_count) {

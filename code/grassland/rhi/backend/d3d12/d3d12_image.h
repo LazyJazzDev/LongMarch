@@ -15,8 +15,8 @@ class ID3D12Image : public IObject {
   virtual bool SupportsQueue(const ID3D12Queue *queue) const = 0;
   virtual bool SupportsStorage() const = 0;
   virtual const void *DeviceIdentity() const = 0;
-  static ObjectPtr<D3D12DescriptorPool::Lease> CreateAttachmentView(ID3D12Device *device, ID3D12Resource *image);
-  virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const = 0;
+  static ObjectPtr<D3D12DescriptorPool::Lease> CreateAttachmentViews(ID3D12Device *device, ID3D12Resource *image);
+  virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView(uint32_t mip_level = 0) const = 0;
   virtual ID3D12Resource *NativeImage() const = 0;
   virtual D3D12_RESOURCE_STATES DefaultState() const = 0;
 };

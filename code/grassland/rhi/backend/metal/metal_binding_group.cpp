@@ -12,6 +12,7 @@
 #include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_sampler.h"
 #include "grassland/rhi/backend/backend_shader_cache.h"
+#include "grassland/rhi/backend/backend_util.h"
 #include "grassland/rhi/backend/metal/metal_acceleration_structure.h"
 #include "grassland/rhi/backend/metal/metal_device.h"
 #include "grassland/rhi/backend/metal/metal_image.h"
@@ -222,20 +223,21 @@ void MetalBindingVersionImpl::Bind(MTL::RenderCommandEncoder *encoder, uint32_t 
       stages |= MTL::RenderStageFragment;
     if (!stages)
       continue;
-    for (auto &resource : references_[b]) {
-      MTL::Resource *native =
-          desc.type == BINDING_ACCELERATION_STRUCTURE
-              ? static_cast<MTL::Resource *>(rhi::QueryInterfacePtr<IMetalTopLevelAccelerationStructure>(resource.Get())
-                                                 .Get()
-                                                 ->NativeStructure())
-          : desc.type <= BINDING_RW_BYTE_ADDRESS_BUFFER
-              ? static_cast<MTL::Resource *>(rhi::QueryInterfacePtr<IMetalBuffer>(resource.Get()).Get()->NativeBuffer())
-              : static_cast<MTL::Resource *>(rhi::QueryInterfacePtr<IMetalImage>(resource.Get()).Get()->NativeImage());
-      encoder->useResource(native, usage, stages);
-    }
-    for (const auto &view : native_views_[b])
-      if (view)
+    // Declare exactly the texture views in the argument buffer. Other mips of
+    // the same image can be render attachments in this pass.
+    if (!native_views_[b].empty()) {
+      for (const auto &view : native_views_[b])
         encoder->useResource(view.get(), usage, stages);
+      continue;
+    }
+    for (const auto &resource : references_[b]) {
+      if (desc.type == BINDING_ACCELERATION_STRUCTURE) {
+        auto structure = rhi::QueryInterfacePtr<IMetalTopLevelAccelerationStructure>(resource.Get());
+        encoder->useResource(structure->NativeStructure(), usage, stages);
+      } else {
+        encoder->useResource(rhi::QueryInterfacePtr<IMetalBuffer>(resource.Get())->NativeBuffer(), usage, stages);
+      }
+    }
   }
 }
 
@@ -318,6 +320,21 @@ const BindingLayoutDesc &MetalBindingVersionImpl::GetLayout() const {
 const std::vector<std::vector<ObjectPtr<IObject>>> &MetalBindingVersionImpl::GetReferences() const {
   return references_;
 }
+
+#if !defined(NDEBUG)
+bool MetalBindingVersionImpl::UsesRenderingAttachment(const RenderingInfo &info) const {
+  for (size_t b = 0; b < native_views_.size(); ++b) {
+    for (size_t i = 0; i < native_views_[b].size(); ++i) {
+      const auto &view = native_views_[b][i];
+      const auto base = view->parentTexture() ? uint32_t(view->parentRelativeLevel()) : 0u;
+      auto image = rhi::QueryInterfacePtr<IImage>(references_[b][i].Get());
+      if (OverlapsRenderingAttachment(info, {image.Get(), base, uint32_t(view->mipmapLevelCount())}))
+        return true;
+    }
+  }
+  return false;
+}
+#endif
 
 bool MetalBindingVersionImpl::IsComplete() const {
   for (size_t i = 0; i < layout_.bindings.size(); ++i)

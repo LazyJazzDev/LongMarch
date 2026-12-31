@@ -30,6 +30,37 @@ are emitted directly by Apple's layer to stderr and may terminate the process
 before a command buffer completes; they are not forwarded through an RHI callback.
 `MTLLogState` handles shader logging and is not an API Validation callback.
 
+## Rendering to a mip
+
+`ColorAttachmentInfo::mip_level` and `DepthStencilAttachmentInfo::mip_level`
+select one mip of a 2D image on D3D12, Vulkan and Metal. Both default to zero.
+Depth and stencil share the selected level. Swapchain frames only have level zero.
+
+For an 11×7 color image and a 5×3 depth image, the following attachments
+both cover 5×3 pixels. The color image must have at least two levels.
+
+```cpp
+RenderingInfo pass;
+pass.color_attachments = {{color, ATTACHMENT_LOAD_OP_CLEAR}};
+pass.color_attachments[0].mip_level = 1;
+pass.depth_stencil.image = depth;
+pass.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
+if (!commands->CmdBeginRendering(pass))
+  return false;
+return commands->CmdEndRendering();
+```
+
+Load, clear, store and discard apply only to the selected mip. Set the viewport
+and scissor for the selected dimensions when drawing. A shader can read a
+different mip of the same image through a restricted view such as
+`ImageView{color, 0, 1}`. A full-chain view overlaps the attachment and is
+invalid for that draw. Debug builds diagnose overlapping bindings.
+
+`CmdBeginRendering` rejects out-of-range mips, duplicate attachments and
+mismatched mip dimensions in both Debug and Release. The `RhiMip` and
+`RhiImage` tests check these cases and read back neighboring levels after
+multi-target drawing, integer clears and depth/stencil operations.
+
 ## Format-aware image clears
 
 RHI uses CmdClearImage(image, ClearValue). ColorAttachmentInfo and
@@ -161,7 +192,10 @@ python test/rhi/test_vulkan_rendering_paths.py path/to/test_rhi
 
 The Python check uses the Vulkan SDK API-dump, validation and Profiles layers to
 verify core dynamic rendering, KHR dynamic rendering and render-pass fallback.
-It runs the existing offscreen winding/culling regression and rejects any WSI calls.
+It checks offscreen winding, culling, and mip rendering and rejects any WSI calls. Dynamic rendering
+must bypass the framebuffer pool. On the fallback path, the trace verifies reuse for
+compatible load operations, distinct framebuffers for reordered attachments or different mips, and
+destruction of dependent framebuffers before the corresponding image views.
 
 The RHI nbody module downloads GPU velocities asynchronously and plots a 100-bin speed
 histogram using the same binning and peak normalization as `nbody_cs`. Only one

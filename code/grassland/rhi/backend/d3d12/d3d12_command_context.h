@@ -111,7 +111,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  bool ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value);
+  bool ClearColor(ID3D12Image *image, ImageFormat format, uint32_t mip_level, const ClearColorValue &value);
   bool PrepareGroups();
 
   struct BoundGroup {

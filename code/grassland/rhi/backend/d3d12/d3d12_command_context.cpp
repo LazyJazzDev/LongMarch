@@ -14,6 +14,7 @@
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_glfw_helper.h"
 #include "grassland/rhi/backend/backend_submission_token.h"
+#include "grassland/rhi/backend/backend_util.h"
 #include "grassland/rhi/backend/backend_window.h"
 #include "grassland/rhi/backend/d3d12/d3d12_acceleration_structure.h"
 #include "grassland/rhi/backend/d3d12/d3d12_buffer.h"
@@ -33,6 +34,25 @@
 #include "grassland/rhi/rhi_ray_tracing_program.h"
 
 namespace grassland::rhi::backend::d3d12 {
+namespace {
+void DiscardSubresource(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, uint32_t index) {
+  const D3D12_DISCARD_REGION range{0, nullptr, index, 1};
+  list->DiscardResource(resource, &range);
+}
+
+void DiscardDepthStencil(ID3D12GraphicsCommandList *list,
+                         ID3D12Resource *resource,
+                         const DepthStencilAttachmentInfo &ds,
+                         bool depth,
+                         bool stencil) {
+  if (depth)
+    DiscardSubresource(list, resource, ds.mip_level);
+  // D3D12 numbers all mips of the depth plane before those of the stencil plane.
+  const auto &desc = ds.image->GetDesc();
+  if (stencil && HasStencil(desc.format))
+    DiscardSubresource(list, resource, desc.mip_levels + ds.mip_level);
+}
+}  // namespace
 
 D3D12CommandContextImpl::D3D12CommandContextImpl(ID3D12Queue *queue) : device_(queue->Owner()) {
   compute_queue_ = rhi::QueryInterfacePtr<rhi::IQueue>(queue)->GetType() == QUEUE_TYPE_COMPUTE;
@@ -164,7 +184,7 @@ bool D3D12CommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue
   if (IsDepthFormat(format) && !RequireGraphicsQueue())
     return false;
   if (IsDepthFormat(format)) {
-    if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, native->DefaultState()))
+    if (!TransitionResource(native->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, native->DefaultState(), 0, 1))
       return false;
     auto flags = D3D12_CLEAR_FLAG_DEPTH;
     if (HasStencil(format))
@@ -173,16 +193,20 @@ bool D3D12CommandContextImpl::CmdClearImage(rhi::IImage *image, const ClearValue
                                  static_cast<UINT8>(value.depth_stencil.stencil), 0, nullptr);
     return true;
   }
-  return ClearColor(native, image->GetDesc().format, value.color);
+  return ClearColor(native, format, 0, value.color);
 }
 
-bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value) {
+bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image,
+                                         ImageFormat format,
+                                         uint32_t mip_level,
+                                         const ClearColorValue &value) {
   const bool signed_integer = IsSignedIntegerFormat(format);
   const bool floating = !signed_integer && !IsUnsignedIntegerFormat(format);
   if (floating && !compute_queue_) {
-    if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState()))
+    if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState(), mip_level,
+                            1))
       return false;
-    list_->ClearRenderTargetView(image->AttachmentView(), value.float32.data(), 0, nullptr);
+    list_->ClearRenderTargetView(image->AttachmentView(mip_level), value.float32.data(), 0, nullptr);
     return true;
   }
   if (!image->SupportsStorage()) {
@@ -208,11 +232,13 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image, ImageFormat format,
     return false;
   }
   if (!RetainResource(storage.Get()) || !RetainResource(visible.Get()) ||
-      !TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, image->DefaultState()))
+      !TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, image->DefaultState(), mip_level,
+                          1))
     return false;
   D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
   view.Format = NativeImageFormat(format);
   view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  view.Texture2D.MipSlice = mip_level;
   device_->NativeDevice()->CreateUnorderedAccessView(image->NativeImage(), nullptr, &view, storage->CPU());
   device_->NativeDevice()->CopyDescriptorsSimple(1, visible->CPU(), storage->CPU(),
                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -238,8 +264,8 @@ bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image, ImageFormat format,
   if (count)
     list_->SetDescriptorHeaps(count, heaps);
   tables_dirty_ = true;
-  return compute_queue_ ||
-         TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState());
+  return compute_queue_ || TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                              image->DefaultState(), mip_level, 1);
 }
 
 bool D3D12CommandContextImpl::CmdPresent(rhi::IWindow *window) {
@@ -555,27 +581,31 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &info) {
   auto count = static_cast<UINT>(rendering_.color_attachments.size());
   for (UINT i = 0; i < count; ++i) {
     const auto &attachment = rendering_.color_attachments[i];
+    const auto mip = attachment.mip_level;
     auto image = rhi::QueryInterfacePtr<ID3D12Image>(attachment.color_attachment).Get();
     if (attachment.load_op == ATTACHMENT_LOAD_OP_CLEAR) {
-      if (!ClearColor(image, attachment.color_attachment->GetDesc().format, attachment.clear_value))
+      if (!ClearColor(image, attachment.color_attachment->GetDesc().format, mip, attachment.clear_value))
         return false;
     } else {
-      if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState()))
+      if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState(), mip, 1))
         return false;
       if (attachment.load_op == ATTACHMENT_LOAD_OP_DISCARD)
-        list_->DiscardResource(image->NativeImage(), nullptr);
+        DiscardSubresource(list_.Get(), image->NativeImage(), mip);
     }
-    colors[i] = image->AttachmentView();
+    colors[i] = image->AttachmentView(mip);
   }
-  auto depth = rhi::QueryInterfacePtr<ID3D12Image>(rendering_.depth_stencil.image).Get();
+  const auto &ds = rendering_.depth_stencil;
+  auto depth = rhi::QueryInterfacePtr<ID3D12Image>(ds.image).Get();
   D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
   if (depth) {
-    dsv = depth->AttachmentView();
-    if (!TransitionResource(depth->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depth->DefaultState()))
+    dsv = depth->AttachmentView(ds.mip_level);
+    if (!TransitionResource(depth->NativeImage(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depth->DefaultState(), ds.mip_level,
+                            1))
       return false;
-    const auto &ds = rendering_.depth_stencil;
+    DiscardDepthStencil(list_.Get(), depth->NativeImage(), ds, ds.depth_load_op == ATTACHMENT_LOAD_OP_DISCARD,
+                        ds.stencil_load_op == ATTACHMENT_LOAD_OP_DISCARD);
     UINT flags = ds.depth_load_op == ATTACHMENT_LOAD_OP_CLEAR ? D3D12_CLEAR_FLAG_DEPTH : 0;
-    if (HasStencil(rendering_.depth_stencil.image->GetDesc().format) && ds.stencil_load_op == ATTACHMENT_LOAD_OP_CLEAR)
+    if (HasStencil(ds.image->GetDesc().format) && ds.stencil_load_op == ATTACHMENT_LOAD_OP_CLEAR)
       flags |= D3D12_CLEAR_FLAG_STENCIL;
     if (flags)
       list_->ClearDepthStencilView(dsv, static_cast<D3D12_CLEAR_FLAGS>(flags), ds.clear_value.depth,
@@ -595,7 +625,14 @@ bool D3D12CommandContextImpl::CmdEndRendering() {
   }
   for (const auto &color : rendering_.color_attachments)
     if (color.store_op == ATTACHMENT_STORE_OP_DISCARD)
-      list_->DiscardResource(rhi::QueryInterfacePtr<ID3D12Image>(color.color_attachment).Get()->NativeImage(), nullptr);
+      DiscardSubresource(list_.Get(), rhi::QueryInterfacePtr<ID3D12Image>(color.color_attachment)->NativeImage(),
+                         color.mip_level);
+  const auto &ds = rendering_.depth_stencil;
+  if (ds.image &&
+      (ds.depth_store_op == ATTACHMENT_STORE_OP_DISCARD || ds.stencil_store_op == ATTACHMENT_STORE_OP_DISCARD))
+    DiscardDepthStencil(list_.Get(), rhi::QueryInterfacePtr<ID3D12Image>(ds.image)->NativeImage(), ds,
+                        ds.depth_store_op == ATTACHMENT_STORE_OP_DISCARD,
+                        ds.stencil_store_op == ATTACHMENT_STORE_OP_DISCARD);
   list_->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
   rendering_active_ = false;
   rendering_ = {};
@@ -783,7 +820,8 @@ bool D3D12CommandContextImpl::PrepareDrawBuffers(bool indexed) {
   }
   for (const auto &color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<ID3D12Image>(color.color_attachment).Get();
-    if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState()))
+    if (!TransitionResource(image->NativeImage(), D3D12_RESOURCE_STATE_RENDER_TARGET, image->DefaultState(),
+                            color.mip_level, 1))
       return false;
   }
   return true;
@@ -859,19 +897,12 @@ bool D3D12CommandContextImpl::PrepareGroups() {
           auto image = rhi::QueryInterfacePtr<ID3D12Image>(version->GetReferences()[binding_index][j].Get()).Get();
           const auto &view = version->GetImageView(binding_index, j);
 #if !defined(NDEBUG)
-          if (view.image == rendering_.depth_stencil.image) {
+          if (rendering_active_ && OverlapsRenderingAttachment(rendering_, view)) {
             recording_failed_ = true;
             return false;
           }
 #endif
           resource = image->NativeImage();
-#if !defined(NDEBUG)
-          for (auto color : rendering_.color_attachments)
-            if (color.color_attachment == rhi::QueryInterfacePtr<IImage>(image).Get()) {
-              recording_failed_ = true;
-              return false;
-            }
-#endif
           if (!TransitionResource(resource,
                                   type == BINDING_TEXTURE2D
                                       ? (compute_queue_ ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -1258,41 +1289,20 @@ bool D3D12CommandContextImpl::CmdPresentImage(IWindow *window, IImage *frame_img
 }
 
 bool D3D12CommandContextImpl::PrepareRendering(const RenderingInfo &info) {
-  auto next = info;
-  if (next.color_attachments.size() > 8 || (next.color_attachments.empty() && !next.depth_stencil.image)) {
-    recording_failed_ = true;
+  ImageDesc extent;
+  if (!ValidateRenderingAttachments(info, extent))
     return false;
-  }
-  std::vector<IImage *> images;
-  auto validate = [&](IImage *image, bool depth, AttachmentLoadOp load, AttachmentStoreOp store) {
-    auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
-    if (!native || !image->IsValid() ||
-        (native->DeviceIdentity() != DeviceIdentity() || !native->SupportsQueue(OwnerQueue())) ||
-        IsDepthFormat(image->GetDesc().format) != depth || load < ATTACHMENT_LOAD_OP_LOAD ||
-        load > ATTACHMENT_LOAD_OP_DISCARD || store < ATTACHMENT_STORE_OP_STORE || store > ATTACHMENT_STORE_OP_DISCARD)
-      return false;
-    for (auto previous : images)
-      if (previous == image || previous->GetDesc().width != image->GetDesc().width ||
-          previous->GetDesc().height != image->GetDesc().height)
-        return false;
-    images.push_back(image);
-    return RetainResource(image);
+  auto retain = [&](IImage *image) {
+    auto native = rhi::QueryInterfacePtr<ID3D12Image>(image);
+    return native && native->DeviceIdentity() == DeviceIdentity() && native->SupportsQueue(OwnerQueue()) &&
+           RetainResource(image);
   };
-  for (auto color : next.color_attachments)
-    if (!validate(color.color_attachment, false, color.load_op, color.store_op)) {
-      recording_failed_ = true;
+  for (const auto &color : info.color_attachments)
+    if (!retain(color.color_attachment))
       return false;
-    }
-  const auto &ds = next.depth_stencil;
-  if (ds.image &&
-      (!validate(ds.image, true, ds.depth_load_op, ds.depth_store_op) || ds.stencil_load_op < ATTACHMENT_LOAD_OP_LOAD ||
-       ds.stencil_load_op > ATTACHMENT_LOAD_OP_DISCARD || ds.stencil_store_op < ATTACHMENT_STORE_OP_STORE ||
-       ds.stencil_store_op > ATTACHMENT_STORE_OP_DISCARD ||
-       !(ds.clear_value.depth >= 0 && ds.clear_value.depth <= 1))) {
-    recording_failed_ = true;
+  if (info.depth_stencil.image && !retain(info.depth_stencil.image))
     return false;
-  }
-  rendering_ = std::move(next);
+  rendering_ = info;
   return true;
 }
 

@@ -14,6 +14,9 @@ class IMetalBindingVersion : public IObject {
   virtual bool IsUniquelyOwned() const noexcept = 0;
   virtual const BindingLayoutDesc &GetLayout() const = 0;
   virtual const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const = 0;
+#if !defined(NDEBUG)
+  virtual bool UsesRenderingAttachment(const RenderingInfo &info) const = 0;
+#endif
   virtual bool IsComplete() const = 0;
   virtual ObjectPtr<IMetalBindingVersion> Clone() const = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) = 0;
@@ -78,6 +81,10 @@ class MetalBindingVersionImpl final : public Object<IMetalBindingVersion> {
   const BindingLayoutDesc &GetLayout() const override;
 
   const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const override;
+
+#if !defined(NDEBUG)
+  bool UsesRenderingAttachment(const RenderingInfo &info) const override;
+#endif
 
   bool IsComplete() const override;
 

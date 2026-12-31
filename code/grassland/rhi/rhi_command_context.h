@@ -29,6 +29,8 @@ struct ColorAttachmentInfo {
   AttachmentLoadOp load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp store_op{ATTACHMENT_STORE_OP_STORE};
   ClearColorValue clear_value{};
+  // Render to this single mip. Swapchain frames only expose mip zero.
+  uint32_t mip_level{};
 };
 
 struct DepthStencilAttachmentInfo {
@@ -38,8 +40,12 @@ struct DepthStencilAttachmentInfo {
   AttachmentLoadOp stencil_load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp stencil_store_op{ATTACHMENT_STORE_OP_STORE};
   ClearDepthStencilValue clear_value{1.0f, 0};
+  // Depth and stencil use the same mip.
+  uint32_t mip_level{};
 };
 
+// Selected mips must have equal dimensions. Shader views may access other
+// mips of the same image, but must not overlap an active attachment.
 struct RenderingInfo {
   std::vector<ColorAttachmentInfo> color_attachments;
   DepthStencilAttachmentInfo depth_stencil;
@@ -91,7 +97,7 @@ class ICommandContext : public IObject {
   // Bind a Program before vertex buffers; rebind buffers after changing its layout.
   // Begin/End delimit an explicit, non-nested rendering scope. Draw requires a scope.
   // Upload, copy, standalone clear, Present and Submit require no active scope.
-  // Begin consumes attachment operations; backend attachment leases remain automatic.
+  // Begin retains attachments and selects the requested mip of each image.
   virtual IDownloadToken *CmdDownloadBuffer(IBuffer *buffer, uint64_t offset, uint64_t size) = 0;
   // D24_UNORM_S8_UINT readback is forbidden. Debug rejects it and invalidates
   // recording; Release callers must obey this precondition.
