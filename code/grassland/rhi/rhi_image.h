@@ -26,6 +26,8 @@ struct ImageSubresourceRange {
   uint32_t base_mip{}, mip_count{}, base_layer{}, layer_count{};
 };
 
+// Shader LOD and layer indices are relative to the view. Cube views select six
+// consecutive layers (+X,-X,+Y,-Y,+Z,-Z). A 3D mip has one layer across all Z.
 struct ImageViewDesc {
   ImageViewType type{IMAGE_VIEW_TYPE_2D};
   ImageViewUsage usage{IMAGE_VIEW_USAGE_SAMPLED};

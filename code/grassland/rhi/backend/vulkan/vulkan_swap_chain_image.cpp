@@ -2,7 +2,6 @@
 
 #include <utility>
 
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
 #include "grassland/rhi/backend/vulkan/vulkan_window.h"
 
 namespace grassland::rhi::backend::vulkan {
@@ -24,12 +23,8 @@ bool VulkanSwapChainImageImpl::SupportsView(const ImageViewDesc &) const {
   return false;
 }
 
-VkImageView VulkanSwapChainImageImpl::AttachmentView(uint32_t mip) {
-  return mip ? VK_NULL_HANDLE : attachment_;
-}
-
-VkImageView VulkanSwapChainImageImpl::BindingView(uint32_t, uint32_t) {
-  return VK_NULL_HANDLE;
+VkImageView VulkanSwapChainImageImpl::AttachmentView() const {
+  return attachment_;
 }
 
 bool VulkanSwapChainImageImpl::IsValid() const {

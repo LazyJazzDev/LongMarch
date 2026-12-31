@@ -9,12 +9,10 @@ namespace grassland::rhi::backend::d3d12 {
 D3D12AllocatedImageImpl::D3D12AllocatedImageImpl(ID3D12Device *device,
                                                  ImageDesc desc,
                                                  ComPtr<ID3D12Resource> image,
-                                                 ComPtr<D3D12MA::Allocation> allocation,
-                                                 ObjectPtr<D3D12DescriptorPool::Lease> attachment)
+                                                 ComPtr<D3D12MA::Allocation> allocation)
     : allocation_(std::move(allocation)),
       image_(std::move(image)),
       desc_(desc),
-      attachment_(std::move(attachment)),
       device_(device) {
 }
 
@@ -74,21 +72,10 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
                                                   &allocation, IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
-  ObjectPtr<D3D12DescriptorPool::Lease> attachment;
-  if (single_layer) {
-    attachment = CreateAttachmentView(device, image.Get());
-    if (!attachment)
-      return nullptr;
-  }
-  auto result =
-      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
-  if (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
-    // The default allocator zeroes committed resources. Only placed targets need a GPU operation.
-    if (result->allocation_->GetHeap())
-      result->initialization_.kind = ImageInitialization::PlacedTarget;
-    else if (!(info.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
-      result->initialization_.kind = ImageInitialization::DirectOnly;
-  }
+  auto result = new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation));
+  result->needs_initialization_ =
+      result->allocation_->GetHeap() &&
+      (info.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
   return result;
 }
 
@@ -104,20 +91,16 @@ const ImageDesc &D3D12AllocatedImageImpl::GetDesc() const {
   return desc_;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
-  return attachment_ ? attachment_->CPU() : D3D12_CPU_DESCRIPTOR_HANDLE{};
-}
-
 bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
-ImageInitialization D3D12AllocatedImageImpl::PendingInitialization() const {
-  return initialization_;
+bool D3D12AllocatedImageImpl::NeedsInitialization() const {
+  return needs_initialization_;
 }
 
 void D3D12AllocatedImageImpl::MarkInitialized() {
-  initialization_ = {};
+  needs_initialization_ = false;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
@@ -128,7 +111,4 @@ ID3D12Resource *D3D12AllocatedImageImpl::NativeImage() const {
   return image_.Get();
 }
 
-void D3D12AllocatedImageImpl::MarkAssistInitialization(uint64_t value) {
-  initialization_ = {ImageInitialization::AssistExecuted, value};
-}
 }  // namespace grassland::rhi::backend::d3d12

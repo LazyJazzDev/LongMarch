@@ -11,11 +11,10 @@
 #include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_sampler.h"
 #include "grassland/rhi/backend/d3d12/d3d12_acceleration_structure.h"
-#include "grassland/rhi/backend/d3d12/d3d12_allocated_image.h"
 #include "grassland/rhi/backend/d3d12/d3d12_buffer.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
+#include "grassland/rhi/backend/d3d12/d3d12_image.h"
 #include "grassland/rhi/backend/d3d12/d3d12_sampler.h"
-#include "grassland/rhi/backend/d3d12/d3d12_swap_chain_image.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_buffer.h"
 #include "grassland/rhi/rhi_device.h"
@@ -28,7 +27,6 @@ D3D12BindingVersionImpl::D3D12BindingVersionImpl(ID3D12Device *device, const Bin
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   offsets_.resize(layout_.bindings.size());
   references_.resize(layout_.bindings.size());
-  image_views_.resize(layout_.bindings.size());
   uint32_t resource = 0, sampler = 0;
   for (size_t i = 0; i < layout_.bindings.size(); ++i) {
     const auto &binding = layout_.bindings[i];
@@ -36,8 +34,6 @@ D3D12BindingVersionImpl::D3D12BindingVersionImpl(ID3D12Device *device, const Bin
     offsets_[i] = offset;
     offset += binding.count;
     references_[i].resize(binding.count);
-    if (IsImageBinding(binding.type))
-      image_views_[i].resize(binding.count);
   }
 }
 
@@ -70,7 +66,6 @@ ObjectPtr<ID3D12BindingVersion> D3D12BindingVersionImpl::Clone() const {
   if (!copy)
     return {};
   copy->references_ = references_;
-  copy->image_views_ = image_views_;
   auto native = device_->NativeDevice();
   for (size_t i = 0; i < layout_.bindings.size(); ++i) {
     const bool sampler = layout_.bindings[i].type == BINDING_SAMPLER;
@@ -165,35 +160,20 @@ bool D3D12BindingVersionImpl::Write(size_t binding_index,
 
 bool D3D12BindingVersionImpl::Write(size_t binding_index,
                                     uint32_t first_element,
-                                    const std::vector<ImageBinding> &images) {
-  auto desc = BindingViewDesc(layout_.bindings[binding_index].type);
-  // Validate the whole update before changing any descriptor in a live version.
-  for (const auto &view : images) {
-    auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
-    if (!image || image->DeviceIdentity() != device_ || rhi::QueryInterfacePtr<ID3D12SwapChainImage>(view.image))
+                                    const std::vector<IImageView *> &images) {
+  // Validate all views before overwriting any descriptor in a live version.
+  for (auto view : images) {
+    auto image = rhi::QueryInterfacePtr<ID3D12Image>(view->BorrowedImage());
+    if (!image || image->DeviceIdentity() != device_ || !rhi::QueryInterfacePtr<ID3D12ImageView>(view))
       return false;
-    if (view.object) {
-      if (!rhi::QueryInterfacePtr<ID3D12ImageView>(view.object.Get()))
-        return false;
-    } else if (!SupportsShaderImageView(device_, image.Get(), view.image->GetDesc().format, desc.usage)) {
-      return false;
-    }
   }
   for (size_t i = 0; i < images.size(); ++i) {
-    const auto &view = images[i];
+    auto native = rhi::QueryInterfacePtr<ID3D12ImageView>(images[i]);
     auto target = resources_->CPU(offsets_[binding_index] + first_element + uint32_t(i));
-    if (view.object) {
-      auto native = rhi::QueryInterfacePtr<ID3D12ImageView>(view.object.Get());
-      device_->NativeDevice()->CopyDescriptorsSimple(1, target, native->Descriptor(),
-                                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    } else {
-      auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image);
-      desc.range = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
-      WriteShaderImageView(device_, image.Get(), view.image->GetDesc(), desc, target);
-    }
+    device_->NativeDevice()->CopyDescriptorsSimple(1, target, native->Descriptor(),
+                                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   }
   UpdateBindingReferences(references_[binding_index], first_element, images);
-  std::copy(images.begin(), images.end(), image_views_[binding_index].begin() + first_element);
   return true;
 }
 
@@ -268,10 +248,6 @@ const std::vector<std::vector<ObjectPtr<IObject>>> &D3D12BindingVersionImpl::Get
   return references_;
 }
 
-const ImageView &D3D12BindingVersionImpl::GetImageView(size_t binding, uint32_t element) const {
-  return image_views_[binding][element];
-}
-
 bool D3D12BindingVersionImpl::IsComplete() const {
   return IsBindingComplete(references_);
 }
@@ -320,15 +296,8 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
   return WriteBinding(version_, binding_index, first_element, values);
 }
 
-bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
-                                         const std::vector<ImageView> &images,
-                                         uint32_t first_element) {
-  size_t binding_index;
-  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
-  if (!desc)
-    return false;
-  auto values = ResolveImageBindings(images, desc->type);
-  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+IImageView *D3D12BindingGroupImpl::CreateBindingView(IImage *image, const ImageViewDesc &desc) const {
+  return D3D12ImageViewImpl::Create(device_, image, desc);
 }
 
 bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
@@ -336,10 +305,8 @@ bool D3D12BindingGroupImpl::BindResource(uint32_t binding,
                                          uint32_t first_element) {
   size_t binding_index;
   const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
-  if (!desc)
-    return false;
-  auto values = ResolveImageBindings(images, desc->type);
-  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+  return desc && ValidateImageBindings(images, desc->type) &&
+         WriteBinding(version_, binding_index, first_element, images);
 }
 
 bool D3D12BindingGroupImpl::BindResource(uint32_t binding,

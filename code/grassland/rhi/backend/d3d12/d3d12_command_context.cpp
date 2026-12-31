@@ -40,8 +40,6 @@ D3D12CommandContextImpl::D3D12CommandContextImpl(ID3D12Queue *queue) : device_(q
 }
 
 D3D12CommandContextImpl::~D3D12CommandContextImpl() {
-  if (init_list_)
-    device_->RecycleCommandResources(std::move(init_allocator_), std::move(init_list_));
   if (reusable_) {
     if (!closed_)
       reusable_ = SUCCEEDED(list_->Close());
@@ -72,7 +70,7 @@ void D3D12CommandContextImpl::TransitionImage(ID3D12Image *image,
                                               bool initializes_view) {
   auto resource = image->NativeImage();
   auto [entry, inserted] = image_states_.try_emplace(resource, resource);
-  if (inserted && image->PendingInitialization().kind != ImageInitialization::None)
+  if (inserted && image->NeedsInitialization())
     pending_images_.push_back({image, &entry->second});
   entry->second.Transition(range, access, initializes_view, texture_barriers_);
   EmitTextureBarriers(enhanced_list_.Get(), texture_barriers_);
@@ -99,35 +97,15 @@ void DiscardColor(ID3D12GraphicsCommandList *list, ID3D12Image *image, const Col
 }
 }  // namespace
 
-D3D12_CPU_DESCRIPTOR_HANDLE D3D12CommandContextImpl::ColorView(ID3D12Image *image,
-                                                               const ImageDesc &desc,
-                                                               const ImageView &view,
-                                                               UINT slot) {
-  const bool single_layer = IsSingleLayer2D(desc);
-  if (single_layer && !view.base_mip)
-    return image->AttachmentView();
-  // RTV descriptors are consumed while recording. Keep one scratch slot per
-  // simultaneous attachment, independent of the number of layers and mips.
-  if (!color_views_) {
-    color_views_ = device_->RTVPool().Acquire(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
-    if (!color_views_) {
-      recording_failed_ = true;
-      return {};
-    }
-  }
-  const auto rtv = ColorImageView(desc, view);
-  auto handle = color_views_->CPU(slot);
-  device_->NativeDevice()->CreateRenderTargetView(image->NativeImage(), &rtv, handle);
-  return handle;
-}
-
-bool D3D12CommandContextImpl::CmdClearImage(const ImageView &requested, const ClearValue &value) {
+bool D3D12CommandContextImpl::CmdClearImage(IImage *image,
+                                            const ImageSubresourceRange &requested,
+                                            const ClearValue &value) {
   auto view = requested;
-  if (!NormalizeClearView(view)) {
+  if (!NormalizeClearRange(image, view)) {
     recording_failed_ = true;
     return false;
   }
-  const auto native = rhi::QueryInterfacePtr<ID3D12Image>(view.image).Get();
+  const auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
 #if !defined(NDEBUG)
   if (rendering_active_) {
     recording_failed_ = true;
@@ -142,38 +120,53 @@ bool D3D12CommandContextImpl::CmdClearImage(const ImageView &requested, const Cl
 #endif
   if (!RetainResource(native))
     return false;
-  const auto format = view.image->GetDesc().format;
+  const auto format = image->GetDesc().format;
   if (!IsDepthFormat(format))
-    return ClearColor(native, view, value.color);
+    return ClearColor(native, image->GetDesc(), view, value.color);
   if (!RequireGraphicsQueue())
     return false;
+  auto attachment = rhi::QueryInterfacePtr<ID3D12ImageView>(implicit_attachments_.Get(device_, image));
+  if (!attachment) {
+    recording_failed_ = true;
+    return false;
+  }
   TransitionImage(native, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, {0, 1, 0, 1}, true);
   auto flags = D3D12_CLEAR_FLAG_DEPTH;
   if (HasStencil(format))
     flags = static_cast<D3D12_CLEAR_FLAGS>(flags | D3D12_CLEAR_FLAG_STENCIL);
-  list_->ClearDepthStencilView(native->AttachmentView(), flags, value.depth_stencil.depth,
+  list_->ClearDepthStencilView(attachment->Descriptor(), flags, value.depth_stencil.depth,
                                static_cast<UINT8>(value.depth_stencil.stencil), 0, nullptr);
   return true;
 }
 
 bool D3D12CommandContextImpl::ClearColor(ID3D12Image *image,
-                                         const ImageView &view,
+                                         const ImageDesc &desc,
+                                         const ImageSubresourceRange &view,
                                          const ClearColorValue &value,
                                          D3D12_CPU_DESCRIPTOR_HANDLE target) {
-  const auto &desc = view.image->GetDesc();
   const auto format = desc.format;
   const bool signed_integer = IsSignedIntegerFormat(format);
   const bool floating = !signed_integer && !IsUnsignedIntegerFormat(format);
-  auto transition = [&](D3D12_BARRIER_ACCESS access) {
-    TransitionImage(image, access, {view.base_mip, view.mip_count, view.base_layer, view.layer_count}, true);
-  };
+  auto transition = [&](D3D12_BARRIER_ACCESS access) { TransitionImage(image, access, view, true); };
   if (floating && !compute_queue_ && (target.ptr || SupportsColorView(image, desc))) {
+    // A standalone clear can cover multiple layers or a volume. D3D12 consumes
+    // its CPU descriptor immediately, so one scratch slot suffices for every mip.
+    if (!target.ptr && !clear_rtv_) {
+      clear_rtv_ = device_->RTVPool().Acquire(1);
+      if (!clear_rtv_) {
+        recording_failed_ = true;
+        return false;
+      }
+    }
     transition(D3D12_BARRIER_ACCESS_RENDER_TARGET);
     auto level = view;
     for (uint32_t i = 0; i < view.mip_count; ++i, ++level.base_mip) {
-      auto rtv = target.ptr ? target : ColorView(image, desc, level, 0);
-      if (!rtv.ptr)
-        return false;
+      auto rtv = target;
+      if (!rtv.ptr) {
+        const auto descriptor = ColorImageView(desc, level);
+        rtv = clear_rtv_->CPU();
+        device_->NativeDevice()->CreateRenderTargetView(image->NativeImage(), &descriptor, rtv);
+      }
       list_->ClearRenderTargetView(rtv, value.float32.data(), 0, nullptr);
     }
     return true;
@@ -288,70 +281,38 @@ bool D3D12CommandContextImpl::EndRecording() {
   return closed_;
 }
 
-bool D3D12CommandContextImpl::PrepareImageInitialization() {
-  // The first list recorded need not be the first submitted. Recheck while submitting.
-  ComPtr<ID3D12GraphicsCommandList> init;
-  ComPtr<ID3D12GraphicsCommandList7> enhanced_init;
-  ObjectPtr<ID3D12CommandContext> assist_owner;
-  D3D12CommandContextImpl *assist_context = nullptr;
-  auto assist = device_->GetNativeQueue(QUEUE_TYPE_ASSIST);
-  uint64_t wait_value = 0;
-  bool needs_signal = false;
-  for (const auto &[image, tracked] : pending_images_) {
-    const auto pending = image->PendingInitialization();
-    if (pending.kind == ImageInitialization::None)
-      continue;
-    if (pending.kind == ImageInitialization::AssistExecuted) {
-      needs_signal |= !pending.assist_value;
-      wait_value = std::max(wait_value, pending.assist_value);
-      continue;
-    }
-    if (compute_queue_ && !image->SupportsStorage()) {
-      // Only Compute can take this path. Assist is a DIRECT queue and never
-      // acquires the Compute submission mutex, so the lock order is one-way.
-      if (!assist_context) {
-        if (!assist || !(assist_context = Create(assist)))
-          return false;
-        assist_owner = ObjectPtr<ID3D12CommandContext>::Adopt(assist_context);
-      }
-      if (!assist_context->RetainResource(image))
-        return false;
-      InitializeImageMetadata(assist_context->enhanced_list_.Get(), image->NativeImage());
-      assist_context->assist_initializations_.push_back(image);
-      continue;
-    }
-    if (pending.kind == ImageInitialization::DirectOnly || tracked->FullyInitialized())
-      continue;
-    if (!init && (!device_->AcquireCommandResources(init_allocator_, init, list_->GetType()) ||
-                  !Check(init.As(&enhanced_init), "Query image initialization command list")))
-      return false;
-    InitializeImageMetadata(enhanced_init.Get(), image->NativeImage());
-  }
-  if (init && !Check(init->Close(), "Close image initialization list"))
-    return false;
-  init_list_ = std::move(init);
-  if (assist_context) {
-    // A normal submission owns the allocator, list and images through Assist retirement,
-    // even if enqueueing a subsequent wait or the originating submission fails.
-    auto token = assist->Submit(assist_owner, {});
-    if (!token)
-      return false;
-    wait_value = rhi::QueryInterfacePtr<ISubmissionToken>(token.Get())->GetEvent().value;
-  } else if (needs_signal && queue_ != assist) {
-    // The discard is already in flight. A fresh signal on the same queue
-    // covers all prior initializations without ever repeating a discard.
-    std::lock_guard<std::mutex> lock(assist->QueueMutex());
-    wait_value = assist->NextSerial();
-    if (!Check(assist->NativeQueue()->Signal(assist->GetTimeline()->NativeFence(), wait_value),
-               "Signal previous image initialization"))
-      return false;
-  }
-  return !wait_value || queue_ == assist ||
-         Check(queue_->NativeQueue()->Wait(assist->GetTimeline()->NativeFence(), wait_value),
-               "Wait for image initialization");
+void D3D12CommandContextImpl::DiscardImage(ID3D12Image *image) {
+  InitializeImageMetadata(enhanced_list_.Get(), image->NativeImage());
 }
 
-ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const SubmitInfo &info, Event signal) {
+bool D3D12CommandContextImpl::PrepareImageInitialization(SubmitInfo &info) {
+  ObjectPtr<D3D12CommandContextImpl> assist;
+  for (const auto &[image, tracked] : pending_images_) {
+    // Another context may have initialized the image since recording.
+    if (!image->NeedsInitialization() || tracked->FullyInitialized())
+      continue;
+    const bool use_assist = compute_queue_ && !image->SupportsStorage();
+    auto &commands = use_assist ? assist : init_commands_;
+    if (!commands) {
+      auto queue = use_assist ? device_->GetNativeQueue(QUEUE_TYPE_ASSIST) : queue_;
+      commands = ObjectPtr<D3D12CommandContextImpl>::Adopt(Create(queue));
+    }
+    if (!commands || (use_assist && !commands->RetainResource(image)))
+      return false;
+    commands->DiscardImage(image);
+  }
+  if (init_commands_ && !init_commands_->Seal())
+    return false;
+  if (assist) {
+    ObjPtr<ISubmissionToken> submission = assist->Submit();
+    if (!submission)
+      return false;
+    info.waits.push_back(submission->GetEvent());
+  }
+  return true;
+}
+
+ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(SubmitInfo &info, Event signal) {
   auto queue = queue_;
 #if !defined(NDEBUG)
   if (!presents_.empty() && !glfw::IsWindowThread()) {
@@ -364,7 +325,7 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
   }
 #endif
   {
-    if (!pending_images_.empty() && !PrepareImageInitialization())
+    if (!pending_images_.empty() && !PrepareImageInitialization(info))
       return SUBMIT_RESULT_REJECTED;
     for (const auto &wait : info.waits) {
       auto timeline = rhi::QueryInterfacePtr<ID3D12Timeline>(wait.timeline).Get();
@@ -372,8 +333,12 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
         return SUBMIT_RESULT_REJECTED;
     }
     submission_failed_ = true;
-    ID3D12CommandList *lists[] = {init_list_.Get(), list_.Get()};
-    queue->NativeQueue()->ExecuteCommandLists(init_list_ ? 2 : 1, init_list_ ? lists : lists + 1);
+    ID3D12CommandList *lists[2];
+    UINT count = 0;
+    if (init_commands_)
+      lists[count++] = init_commands_->list_.Get();
+    lists[count++] = list_.Get();
+    queue->NativeQueue()->ExecuteCommandLists(count, lists);
     MarkSubmitted();
     for (const auto &pending : pending_images_)
       pending.image->MarkInitialized();
@@ -387,8 +352,6 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
     }
     submission_failed_ =
         !Check(queue->NativeQueue()->Signal(queue->GetTimeline()->NativeFence(), signal.value), "Queue::Signal");
-    for (auto *image : assist_initializations_)
-      image->MarkAssistInitialization(submission_failed_ ? 0 : signal.value);
     if (!presented)
       submission_failed_ = true;
   }
@@ -608,22 +571,27 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
     return false;
   }
   const auto &info = *resolved;
-  auto retain = [&](IImage *image, IImageView *view, D3D12_CPU_DESCRIPTOR_HANDLE &descriptor) -> ID3D12Image * {
+  auto retain = [&](IImage *image, IImageView *view, D3D12_CPU_DESCRIPTOR_HANDLE &descriptor, uint32_t mip = 0,
+                    uint32_t slice = 0) -> ID3D12Image * {
     auto native = rhi::QueryInterfacePtr<ID3D12Image>(image);
     if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) {
       recording_failed_ = true;
       return nullptr;
     }
-    if (view) {
-      auto attachment = rhi::QueryInterfacePtr<ID3D12ImageView>(view);
-      if (!attachment || !RetainResource(view)) {
+    if (auto frame = rhi::QueryInterfacePtr<ID3D12SwapChainImage>(image)) {
+      if (!RetainResource(image))
+        return nullptr;
+      descriptor = frame->AttachmentView();
+    } else {
+      if (view && !RetainResource(view))
+        return nullptr;
+      auto attachment =
+          rhi::QueryInterfacePtr<ID3D12ImageView>(view ? view : implicit_attachments_.Get(device_, image, mip, slice));
+      if (!attachment) {
         recording_failed_ = true;
         return nullptr;
       }
       descriptor = attachment->Descriptor();
-    } else if (!RetainResource(image)) {
-      recording_failed_ = true;
-      return nullptr;
     }
     return native.Get();
   };
@@ -631,24 +599,18 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
   auto count = static_cast<UINT>(info.color_attachments.size());
   for (UINT i = 0; i < count; ++i) {
     const auto &attachment = info.color_attachments[i];
-    auto image = retain(attachment.color_attachment, attachment.view, colors[i]);
+    auto image =
+        retain(attachment.color_attachment, attachment.view, colors[i], attachment.mip_level, attachment.slice);
     const auto &desc = attachment.color_attachment->GetDesc();
-    if (!image || !SupportsColorView(image, desc)) {
-      recording_failed_ = true;
+    if (!image)
       return false;
-    }
-    const ImageView view{attachment.color_attachment, attachment.mip_level, 1, attachment.slice, 1};
-    if (!attachment.view)
-      colors[i] = ColorView(image, desc, view, i);
-    if (!colors[i].ptr)
-      return false;
+    const ImageSubresourceRange view{attachment.mip_level, 1, attachment.slice, 1};
     if (attachment.load_op == ATTACHMENT_LOAD_OP_CLEAR) {
-      if (!ClearColor(image, view, attachment.clear_value, colors[i]))
+      if (!ClearColor(image, desc, view, attachment.clear_value, colors[i]))
         return false;
     } else {
       const bool discard = attachment.load_op == ATTACHMENT_LOAD_OP_DISCARD;
-      TransitionImage(image, D3D12_BARRIER_ACCESS_RENDER_TARGET, {attachment.mip_level, 1, attachment.slice, 1},
-                      discard);
+      TransitionImage(image, D3D12_BARRIER_ACCESS_RENDER_TARGET, view, discard);
       if (discard)
         DiscardColor(list_.Get(), image, attachment);
     }
@@ -665,8 +627,6 @@ bool D3D12CommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
     if (!depth)
       return false;
     TransitionImage(depth, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, {0, 1, 0, 1}, clear);
-    if (!ds.view)
-      dsv = depth->AttachmentView();
     if (flags)
       list_->ClearDepthStencilView(dsv, static_cast<D3D12_CLEAR_FLAGS>(flags), ds.clear_value.depth,
                                    static_cast<UINT8>(ds.clear_value.stencil), 0, nullptr);
@@ -976,21 +936,23 @@ bool D3D12CommandContextImpl::PrepareGroups() {
                   buffer->DefaultState()))
             return false;
         } else {
-          const auto &view = version->GetImageView(binding_index, j);
-          auto image = rhi::QueryInterfacePtr<ID3D12Image>(view.image).Get();
+          auto view = static_cast<IImageView *>(object);
+          auto source = view->BorrowedImage();
+          const auto &range = view->GetDesc().range;
+          auto image = rhi::QueryInterfacePtr<ID3D12Image>(source).Get();
 #if !defined(NDEBUG)
-          if (view.image == rendering_.depth_stencil.image && !view.base_mip) {
+          if (source == rendering_.depth_stencil.image && !range.base_mip) {
             recording_failed_ = true;
             return false;
           }
           for (const auto &color : rendering_.color_attachments)
-            if (color.color_attachment == view.image && color.mip_level - view.base_mip < view.mip_count) {
+            if (color.color_attachment == source && ImageRangeContains(range, color.mip_level, color.slice)) {
               recording_failed_ = true;
               return false;
             }
 #endif
           TransitionImage(image, uav ? D3D12_BARRIER_ACCESS_UNORDERED_ACCESS : D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                          {view.base_mip, view.mip_count, view.base_layer, view.layer_count});
+                          range);
         }
       }
     }
@@ -1059,15 +1021,15 @@ bool D3D12CommandContextImpl::CmdUploadImage(IImage *image,
   }
 #endif
   ImageDesc level;
-  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || slice >= level.depth_or_layers) {
+  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || IsDepthFormat(level.format) ||
+      slice >= level.depth_or_layers) {
     recording_failed_ = true;
     return false;
   }
   auto native = rhi::QueryInterfacePtr<ID3D12Image>(image).Get();
 #if !defined(NDEBUG)
   if (!native || (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !image->IsValid() ||
-      !data || sealed_ || rendering_active_ || IsDepthFormat(level.format) ||
-      row_pitch < uint64_t(level.width) * ImageFormatSize(level.format) ||
+      !data || sealed_ || rendering_active_ || row_pitch < uint64_t(level.width) * ImageFormatSize(level.format) ||
       (level.height - 1) > (SIZE_MAX - uint64_t(level.width) * ImageFormatSize(level.format)) / row_pitch) {
     recording_failed_ = true;
     return false;

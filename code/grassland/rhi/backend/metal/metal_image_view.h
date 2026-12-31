@@ -16,8 +16,6 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::metal::IMetalImageView,
 namespace grassland::rhi::backend::metal {
 MTL::TextureType NativeTextureType(ImageViewType type);
 bool SupportsCubeArray(MTL::Device *device);
-// Both explicit views and legacy bindings pass a normalized range.
-NS::SharedPtr<MTL::Texture> CreateMetalTextureView(IMetalDevice *device, IImage *image, const ImageViewDesc &desc);
 
 class MetalImageViewImpl final : public Object<rhi::IImageView, IMetalImageView> {
  public:

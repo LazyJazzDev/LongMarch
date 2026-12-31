@@ -135,11 +135,11 @@ TEST(RhiMetal, TierOneStorageBindingWritesSelectedMip) {
   ASSERT_TRUE(commands);
   std::vector<uint8_t> zero(8 * 8 * 4, 0);
   ASSERT_TRUE(commands->CmdUploadImage(image.Get(), zero.data(), 32));
-  ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 1, 1}));
+  ASSERT_TRUE(group->BindResource(0, image.Get(), {1, 1}));
   ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
   ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
   // Recorded bindings must retain the view even after the group changes.
-  ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), 0, 1}));
+  ASSERT_TRUE(group->BindResource(0, image.Get(), {0, 1}));
   ASSERT_TRUE(commands->CmdDispatch(1, 1, 1));
   ObjPtr<IDownloadToken> base = commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 0});
   ObjPtr<IDownloadToken> mip = commands->CmdDownloadImage(image.Get(), {0, 0, 0, 0, 1});

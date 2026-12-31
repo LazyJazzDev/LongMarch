@@ -12,6 +12,12 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::vulkan::IVulkanImageView,
 
 namespace grassland::rhi::backend::vulkan {
 
+VkImageView CreateNativeImageView(VkDevice device,
+                                  VkImage image,
+                                  ImageFormat format,
+                                  const ImageViewDesc &desc,
+                                  VkImageAspectFlags aspect);
+
 class IVulkanImageView : public IObject {
  public:
   virtual VkImageView NativeView() const = 0;
@@ -40,9 +46,6 @@ class IVulkanImage : public IObject {
   virtual bool SupportsStorage() const = 0;
   virtual const void *DeviceIdentity() const = 0;
   virtual bool SupportsView(const ImageViewDesc &desc) const = 0;
-  // Borrowed default views for legacy all-layer bindings and single-layer attachments.
-  virtual VkImageView AttachmentView(uint32_t mip = 0) = 0;
-  virtual VkImageView BindingView(uint32_t base_mip = 0, uint32_t mip_count = 0) = 0;
   virtual VkImage NativeImage() const = 0;
   virtual VkImageAspectFlags Aspect() const = 0;
   virtual VkImageLayout DefaultLayout() const = 0;

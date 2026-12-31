@@ -68,8 +68,8 @@ bool GenerateMipChain(ICommandContext *commands,
     return false;
   for (uint32_t mip = base_mip + 1; mip < base_mip + mip_count; ++mip) {
     ImageDesc level;
-    if (!ImageMipDesc(desc, mip, level) || !group->BindResource(0, ImageView{image, mip - 1, 1}) ||
-        !group->BindResource(1, ImageView{image, mip, 1}) || !commands->CmdBindGroup(0, group.Get()) ||
+    if (!ImageMipDesc(desc, mip, level) || !group->BindResource(0, image, {mip - 1, 1}) ||
+        !group->BindResource(1, image, {mip, 1}) || !commands->CmdBindGroup(0, group.Get()) ||
         !commands->CmdDispatch((level.width + 7) / 8, (level.height + 7) / 8, 1))
       return false;
   }

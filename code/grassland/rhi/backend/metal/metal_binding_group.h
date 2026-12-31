@@ -6,10 +6,6 @@
 
 namespace grassland::rhi::backend::metal {
 bool ValidateMetalBindingLayout(MTL::Device *device, const BindingLayoutDesc &layout);
-#if !defined(NDEBUG)
-// An image slot retains either the underlying image or an explicit view.
-IImage *BoundImage(IObject *reference);
-#endif
 
 class IMetalBindingVersion : public IObject {
  public:
@@ -17,12 +13,12 @@ class IMetalBindingVersion : public IObject {
   virtual const BindingLayoutDesc &GetLayout() const = 0;
   virtual const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const = 0;
 #if !defined(NDEBUG)
-  virtual bool UsesImageMip(IImage *image, uint32_t mip) const = 0;
+  virtual bool UsesImageSubresource(IImage *image, uint32_t mip, uint32_t layer) const = 0;
 #endif
   virtual bool IsComplete() const = 0;
   virtual ObjectPtr<IMetalBindingVersion> Clone() const = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) = 0;
-  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) = 0;
+  virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<IImageView *> &values) = 0;
   virtual bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) = 0;
   virtual bool Write(size_t binding_index,
                      uint32_t first_element,
@@ -76,14 +72,14 @@ class MetalBindingVersionImpl final : public Object<IMetalBindingVersion> {
 
   const std::vector<std::vector<ObjectPtr<IObject>>> &GetReferences() const override;
 #if !defined(NDEBUG)
-  bool UsesImageMip(IImage *image, uint32_t mip) const override;
+  bool UsesImageSubresource(IImage *image, uint32_t mip, uint32_t layer) const override;
 #endif
 
   bool IsComplete() const override;
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<BufferView> &values) override;
 
-  bool Write(size_t binding_index, uint32_t first_element, const std::vector<ImageBinding> &values) override;
+  bool Write(size_t binding_index, uint32_t first_element, const std::vector<IImageView *> &values) override;
 
   bool Write(size_t binding_index, uint32_t first_element, const std::vector<ISampler *> &values) override;
 
@@ -95,7 +91,8 @@ class MetalBindingVersionImpl final : public Object<IMetalBindingVersion> {
   BindingLayoutDesc layout_;
   // Indexed by sorted layout binding, then array element.
   std::vector<std::vector<ObjectPtr<IObject>>> references_;
-  std::vector<std::vector<NS::SharedPtr<MTL::Texture>>> native_views_;
+  // Borrowed from the corresponding IImageView in references_.
+  std::vector<std::vector<MTL::Texture *>> native_views_;
 };
 
 class MetalBindingGroupImpl final : public Object<rhi::IBindingGroup, IMetalBindingGroup> {
@@ -112,7 +109,6 @@ class MetalBindingGroupImpl final : public Object<rhi::IBindingGroup, IMetalBind
 
   bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) override;
 
-  bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) override;
   bool BindResource(uint32_t binding, const std::vector<IImageView *> &images, uint32_t first_element = 0) override;
 
   bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) override;
@@ -123,6 +119,7 @@ class MetalBindingGroupImpl final : public Object<rhi::IBindingGroup, IMetalBind
 
  private:
   MetalBindingGroupImpl(IMetalDevice *device, ObjectPtr<Version> version);
+  IImageView *CreateBindingView(IImage *image, const ImageViewDesc &desc) const override;
 
   IMetalDevice *device_;
   BindingLayoutDesc layout_;

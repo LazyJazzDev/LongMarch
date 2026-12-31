@@ -14,6 +14,10 @@
 #include "grassland/rhi/rhi_image.h"
 
 namespace grassland::rhi::backend {
+bool ImageRangeContains(const ImageSubresourceRange &range, uint32_t mip, uint32_t layer) {
+  return mip - range.base_mip < range.mip_count && layer - range.base_layer < range.layer_count;
+}
+
 bool IsStorageImageBinding(BindingType type) {
   return type >= BINDING_RW_TEXTURE2D && type <= BINDING_RW_TEXTURE3D;
 }
@@ -27,8 +31,7 @@ bool IsImageBinding(BindingType type) {
 }
 
 namespace {
-template <typename Range>
-bool NormalizeRange(Range &view, const ImageDesc &desc, bool sampled) {
+bool NormalizeRange(ImageSubresourceRange &view, const ImageDesc &desc, bool sampled) {
   const uint32_t layers = desc.type == IMAGE_TYPE_3D ? 1 : desc.depth_or_layers;
   if (view.base_mip >= desc.mip_levels || view.base_layer >= layers)
     return false;
@@ -40,11 +43,12 @@ bool NormalizeRange(Range &view, const ImageDesc &desc, bool sampled) {
 }
 }  // namespace
 
-bool NormalizeClearView(ImageView &view) {
-  if (!view.image || !view.image->IsValid())
+bool NormalizeClearRange(IImage *image, ImageSubresourceRange &range) {
+  if (!image || !image->IsValid())
     return false;
-  const auto &desc = view.image->GetDesc();
-  return NormalizeRange(view, desc, false) && (!IsDepthFormat(desc.format) || (!view.base_mip && view.mip_count == 1));
+  const auto &desc = image->GetDesc();
+  return NormalizeRange(range, desc, false) &&
+         (!IsDepthFormat(desc.format) || (!range.base_mip && range.mip_count == 1));
 }
 
 bool NormalizeImageView(IImage *image, ImageViewDesc &desc) {
@@ -114,39 +118,27 @@ ImageViewDesc BindingViewDesc(BindingType type) {
   return desc;
 }
 
-namespace {
-ImageView BindingRange(IImage *image, const ImageSubresourceRange &range) {
-  return {image, range.base_mip, range.mip_count, range.base_layer, range.layer_count};
-}
-}  // namespace
-
-std::vector<ImageBinding> ResolveImageBindings(const std::vector<ImageView> &images, BindingType type) {
+bool ValidateImageBindings(const std::vector<IImageView *> &views, BindingType type) {
   if (!IsImageBinding(type))
-    return {};
-  auto desc = BindingViewDesc(type);
-  std::vector<ImageBinding> result;
-  result.reserve(images.size());
-  for (const auto &view : images) {
-    desc.range = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
-    if (!NormalizeImageView(view.image, desc))
-      return {};
-    result.push_back({BindingRange(view.image, desc.range), {}});
-  }
-  return result;
-}
-
-std::vector<ImageBinding> ResolveImageBindings(const std::vector<IImageView *> &views, BindingType type) {
-  if (!IsImageBinding(type))
-    return {};
+    return false;
   const auto required = BindingViewDesc(type);
-  std::vector<ImageBinding> result;
-  result.reserve(views.size());
-  for (auto view : views) {
+  for (auto view : views)
     if (!view || view->GetDesc().type != required.type || view->GetDesc().usage != required.usage)
-      return {};
-    result.push_back({BindingRange(view->BorrowedImage(), view->GetDesc().range), ObjectPtr<IImageView>::Retain(view)});
+      return false;
+  return true;
+}
+
+IImageView *AttachmentViews::Get(IObject *device, IImage *image, uint32_t mip, uint32_t slice) {
+  auto &view = views_[{image, mip, slice}];
+  if (!view) {
+    auto owner = rhi::QueryInterfacePtr<IDevice>(device);
+    if (!owner)
+      return nullptr;
+    const auto usage = IsDepthFormat(image->GetDesc().format) ? IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT
+                                                              : IMAGE_VIEW_USAGE_COLOR_ATTACHMENT;
+    view = ObjectPtr<IImageView>::Adopt(owner->CreateImageView(image, {IMAGE_VIEW_TYPE_2D, usage, {mip, 1, slice, 1}}));
   }
-  return result;
+  return view.Get();
 }
 
 namespace {
@@ -285,9 +277,7 @@ bool IsBindingComplete(const std::vector<std::vector<ObjectPtr<IObject>>> &refer
 template <typename T>
 void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &slots, uint32_t first, const std::vector<T> &values) {
   const auto resource = [](const T &value) -> IObject * {
-    if constexpr (std::is_same_v<T, ImageBinding>)
-      return value.object ? static_cast<IObject *>(value.object.Get()) : static_cast<IObject *>(value.image);
-    else if constexpr (std::is_same_v<T, BufferView>)
+    if constexpr (std::is_same_v<T, BufferView>)
       return value.buffer;
     else
       return value;
@@ -299,7 +289,7 @@ void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &slots, uint32_t fi
 }
 
 template void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &, uint32_t, const std::vector<BufferView> &);
-template void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &, uint32_t, const std::vector<ImageBinding> &);
+template void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &, uint32_t, const std::vector<IImageView *> &);
 template void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &, uint32_t, const std::vector<ISampler *> &);
 template void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &,
                                       uint32_t,

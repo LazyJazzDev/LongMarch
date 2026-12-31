@@ -4,12 +4,7 @@
 #include <cassert>
 #include <utility>
 
-#if defined(LONGMARCH_D3D12_ENABLED)
-#include "grassland/rhi/backend/d3d12/d3d12_image_state.h"
-#endif
-#if defined(LONGMARCH_VULKAN_ENABLED)
-#include "grassland/rhi/backend/vulkan/vulkan_image_state.h"
-#endif
+#include "grassland/rhi/backend/backend_resource_state.h"
 
 namespace grassland::rhi::backend {
 template <class State>
@@ -232,10 +227,5 @@ void ImageStateTracker<State>::UpdateDense(Row &row,
 }
 
 template class ImageStateTracker<uint32_t>;
-#if defined(LONGMARCH_D3D12_ENABLED)
-template class ImageStateTracker<d3d12::D3D12ImageState>;
-#endif
-#if defined(LONGMARCH_VULKAN_ENABLED)
-template class ImageStateTracker<vulkan::VulkanImageState>;
-#endif
+template class ImageStateTracker<ImageState>;
 }  // namespace grassland::rhi::backend

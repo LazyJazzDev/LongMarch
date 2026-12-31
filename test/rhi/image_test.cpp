@@ -517,7 +517,7 @@ TEST_P(RhiImage, ExplicitViewAttachmentsSelectSingleSubresources) {
   sampled.Release();
   image.Release();
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
-  ASSERT_TRUE(commands && commands->CmdClearImage({color->BorrowedImage(), 1, 1}, {0.f, 1.f, 0.f, 1.f}));
+  ASSERT_TRUE(commands && commands->CmdClearImage(color->BorrowedImage(), {1, 1}, {0.f, 1.f, 0.f, 1.f}));
   ASSERT_TRUE(commands->CmdBeginRendering(info));
   auto *borrowed = color->BorrowedImage();
   color.Release();
@@ -587,7 +587,225 @@ TEST_P(RhiImage, StorageUsageFollowsNativeFormatSupport) {
 }
 
 #if defined(LONGMARCH_D3D12_ENABLED)
-TEST(RhiD3D12Image, AttachmentLeasesFollowImagesRetainedByCommands) {
+TEST(RhiD3D12Image, FirstUsePreservesMipsInSubmissionOrder) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> main = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ASSERT_TRUE(main && compute);
+  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+  auto direct = native->GetNativeQueue(QUEUE_TYPE_MAIN)->GetTimeline()->NativeFence();
+  auto assist = native->GetNativeQueue(QUEUE_TYPE_ASSIST)->GetTimeline()->NativeFence();
+
+  for (bool compute_first : {false, true}) {
+    const auto before = direct->GetCompletedValue();
+    ObjPtr<IImage> color = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 3});
+    ASSERT_TRUE(color);
+    // Record the consumer first. Only the producer may initialize the whole image.
+    ObjPtr<ICommandContext> read = (compute_first ? main : compute)->CreateCommandContext();
+    ASSERT_TRUE(read);
+    if (compute_first) {
+      RenderingInfo pass{{{color.Get(), ATTACHMENT_LOAD_OP_DISCARD, ATTACHMENT_STORE_OP_DISCARD}}};
+      ASSERT_TRUE(read->CmdBeginRendering(pass) && read->CmdEndRendering());
+    }
+    ASSERT_TRUE(read->CmdClearImage(color.Get(), {0.f, 0.f, 1.f, 1.f}));
+    ASSERT_TRUE(read->CmdGenerateMipmaps(color.Get(), 0, 2));
+    ObjPtr<IDownloadToken> blue = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1, 1});
+    ObjPtr<IDownloadToken> red = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1, 2});
+    ASSERT_TRUE(blue && red);
+
+    const uint32_t pixel = 0xff0000ffu;
+    ObjPtr<ICommandContext> write = (compute_first ? compute : main)->CreateCommandContext();
+    ASSERT_TRUE(write && write->CmdUploadImage(color.Get(), &pixel, sizeof(pixel), 2));
+    ObjPtr<ISubmissionToken> initial = write->Submit();
+    ASSERT_TRUE(initial);
+    ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
+    ASSERT_TRUE(done && done->WaitHost());
+    // Both Main and Compute can discard this UAV texture in the original submission.
+    EXPECT_EQ(direct->GetCompletedValue(), before + 1);
+    EXPECT_EQ(assist->GetCompletedValue(), 0u);
+    uint32_t value{};
+    ASSERT_TRUE(blue->CopyTo(&value, sizeof(value)));
+    EXPECT_EQ(value, 0xffff0000u);
+    ASSERT_TRUE(red->CopyTo(&value, sizeof(value)));
+    EXPECT_EQ(value, pixel);
+  }
+}
+
+TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ObjPtr<IQueue> assist = device->GetQueue(QUEUE_TYPE_ASSIST);
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 7, 3});
+  ASSERT_TRUE(compute && assist && depth);
+  auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(depth.Get());
+  if (!target->NeedsInitialization())
+    GTEST_SKIP() << "The allocator used a committed texture for this small depth target";
+  {
+    ObjPtr<ICommandContext> abandoned = assist->CreateCommandContext();
+    ASSERT_TRUE(abandoned && abandoned->CmdClearImage(depth.Get(), ClearDepthStencilValue{.25f, 0}));
+  }
+  ObjPtr<IImage> cleared = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 7, 3});
+  ObjPtr<ICommandContext> write = assist->CreateCommandContext();
+  ASSERT_TRUE(cleared && write && write->CmdClearImage(cleared.Get(), ClearDepthStencilValue{.75f, 0}));
+  ObjPtr<ISubmissionToken> initial = write->Submit();
+  ASSERT_TRUE(initial && initial->WaitHost());
+  ObjPtr<ICommandContext> read = compute->CreateCommandContext();
+  ASSERT_TRUE(read);
+  ObjPtr<IDownloadToken> first = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
+  ObjPtr<IDownloadToken> result = read->CmdDownloadImage(cleared.Get(), {0, 0, 1, 1});
+  ASSERT_TRUE(first && result && target->NeedsInitialization());
+
+  // An explicit wait on an older Assist event must not hide the new dependency.
+  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+  auto queue = native->GetNativeQueue(QUEUE_TYPE_ASSIST);
+  backend::d3d12::ComPtr<ID3D12Fence> gate;
+  ASSERT_TRUE(SUCCEEDED(native->NativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+  {
+    std::lock_guard<std::mutex> lock(queue->QueueMutex());
+    ASSERT_TRUE(SUCCEEDED(queue->NativeQueue()->Wait(gate.Get(), 1)));
+  }
+  ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const auto completed = native->GetNativeQueue(QUEUE_TYPE_COMPUTE)->GetTimeline()->NativeFence()->GetCompletedValue();
+  ASSERT_TRUE(SUCCEEDED(gate->Signal(1)));
+  ASSERT_TRUE(done);
+  EXPECT_LT(completed, done->GetEvent().value);
+  ASSERT_TRUE(done->WaitHost());
+  EXPECT_EQ(queue->GetTimeline()->NativeFence()->GetCompletedValue(), initial->GetEvent().value + 1);
+  EXPECT_FALSE(target->NeedsInitialization());
+  float value{};
+  ASSERT_TRUE(first->CopyTo(&value, sizeof(value)));
+  ASSERT_TRUE(result->CopyTo(&value, sizeof(value)));
+  EXPECT_FLOAT_EQ(value, .75f);
+}
+
+TEST(RhiD3D12Image, CommittedDepthDoesNotRequireDirectFirstUse) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  // Larger than the default D3D12MA block. Read only the smallest mip.
+  ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 4096, 4096, 1, 13});
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ASSERT_TRUE(depth && compute);
+  ASSERT_FALSE(QueryInterfacePtr<backend::d3d12::ID3D12Image>(depth.Get())->NeedsInitialization());
+  ObjPtr<ICommandContext> read = compute->CreateCommandContext();
+  ASSERT_TRUE(read);
+  ObjPtr<IDownloadToken> result = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1, 12});
+  ASSERT_TRUE(result);
+  ObjPtr<ISubmissionToken> done = read->Submit();
+  ASSERT_TRUE(done && done->WaitHost());
+  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+  EXPECT_EQ(native->GetNativeQueue(QUEUE_TYPE_ASSIST)->GetTimeline()->NativeFence()->GetCompletedValue(), 0u);
+  // Check that the operation is legal, without depending on the initial texel value.
+  float value{};
+  ASSERT_TRUE(result->CopyTo(&value, sizeof(value)));
+}
+
+TEST(RhiD3D12Image, OnlyFullFirstComputeUploadsBypassAssistWithoutUav) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  const auto adapters = core->GetPhysicalDevices();
+  // RGB32 lacks a typed UAV but can be a render target on WARP.
+  for (size_t i = 0; i < adapters.size(); ++i) {
+    if (adapters[i].format_features[IMAGE_FORMAT_R32G32B32_UINT].max_mip_levels < 2)
+      continue;
+    SCOPED_TRACE(adapters[i].name);
+    ObjPtr<IDevice> device = core->CreateDevice(static_cast<int32_t>(i));
+    ASSERT_TRUE(device);
+    auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{DXGI_FORMAT_R32G32B32_UINT};
+    ASSERT_TRUE(SUCCEEDED(
+        native->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))));
+    if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+      continue;
+    if (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+      continue;
+    ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+    ASSERT_TRUE(compute);
+    auto assist = native->GetNativeQueue(QUEUE_TYPE_ASSIST)->GetTimeline()->NativeFence();
+    const std::array<uint32_t, 12> pixels{};
+    const std::array<uint32_t, 3> pixel{5, 7, 11};
+    enum class FirstUse { AllMips, OneMip, ReadBeforeUpload };
+    for (auto use : {FirstUse::AllMips, FirstUse::OneMip, FirstUse::ReadBeforeUpload}) {
+      const auto before = assist->GetCompletedValue();
+      ObjPtr<IImage> image = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R32G32B32_UINT, 2, 2, 1, 2});
+      ASSERT_TRUE(image);
+      auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(image.Get());
+      if (!target->NeedsInitialization())
+        GTEST_SKIP() << "The allocator used a committed RGB32_UINT texture";
+      ObjPtr<ICommandContext> upload = compute->CreateCommandContext();
+      ASSERT_TRUE(upload);
+      if (use == FirstUse::ReadBeforeUpload) {
+        ObjPtr<IDownloadToken> early = upload->CmdDownloadImage(image.Get());
+        ASSERT_TRUE(early);
+      }
+      if (use != FirstUse::OneMip)
+        ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixels.data(), sizeof(pixels) / 2));
+      ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), 1));
+      ObjPtr<ISubmissionToken> done = upload->Submit();
+      ASSERT_TRUE(done && done->WaitHost());
+      EXPECT_FALSE(target->NeedsInitialization());
+      EXPECT_EQ(assist->GetCompletedValue(), before + (use != FirstUse::AllMips));
+
+      // A later access to mip zero must not discard the previously uploaded mip one.
+      ObjPtr<ICommandContext> read = compute->CreateCommandContext();
+      ASSERT_TRUE(read);
+      ObjPtr<IDownloadToken> base = read->CmdDownloadImage(image.Get());
+      ObjPtr<IDownloadToken> mip = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 1});
+      ASSERT_TRUE(base && mip);
+      ObjPtr<ISubmissionToken> readback = read->Submit();
+      ASSERT_TRUE(readback && readback->WaitHost());
+      EXPECT_EQ(assist->GetCompletedValue(), before + (use != FirstUse::AllMips));
+      std::array<uint32_t, 3> result{};
+      ASSERT_TRUE(mip->CopyTo(result.data(), sizeof(result)));
+      EXPECT_EQ(result, pixel);
+    }
+    return;
+  }
+  GTEST_SKIP() << "No RGB32_UINT render target without typed UAV support is available";
+}
+
+TEST(RhiD3D12Image, PartialDepthStencilClearInitializesTheWholeImage) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> queue = device->GetQueue(QUEUE_TYPE_MAIN);
+  ASSERT_TRUE(queue);
+  for (bool depth_clear : {false, true}) {
+    ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D24_UNORM_S8_UINT, 4, 4, 1, 2});
+    ASSERT_TRUE(depth);
+    auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(depth.Get());
+    const auto pending = target->NeedsInitialization();
+    // The RHI upload API has no depth/stencil plane selection.
+    const std::array<uint32_t, 16> pixels{};
+    ObjPtr<ICommandContext> upload = queue->CreateCommandContext();
+    ASSERT_TRUE(upload);
+    EXPECT_FALSE(upload->CmdUploadImage(depth.Get(), pixels.data(), 4 * sizeof(uint32_t)));
+    EXPECT_FALSE(ObjPtr<ISubmissionToken>(upload->Submit()));
+    EXPECT_EQ(target->NeedsInitialization(), pending);
+
+    ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
+    RenderingInfo pass;
+    pass.depth_stencil.image = depth.Get();
+    pass.depth_stencil.depth_load_op = depth_clear ? ATTACHMENT_LOAD_OP_CLEAR : ATTACHMENT_LOAD_OP_DISCARD;
+    pass.depth_stencil.stencil_load_op = depth_clear ? ATTACHMENT_LOAD_OP_DISCARD : ATTACHMENT_LOAD_OP_CLEAR;
+    ASSERT_TRUE(commands && commands->CmdBeginRendering(pass) && commands->CmdEndRendering());
+    EXPECT_EQ(target->NeedsInitialization(), pending);
+    ObjPtr<ISubmissionToken> done = commands->Submit();
+    ASSERT_TRUE(done && done->WaitHost());
+    EXPECT_FALSE(target->NeedsInitialization());
+  }
+}
+
+TEST(RhiD3D12Image, AttachmentLeasesFollowViewsRetainedByCommands) {
   ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -596,22 +814,31 @@ TEST(RhiD3D12Image, AttachmentLeasesFollowImagesRetainedByCommands) {
   ObjPtr<IImage> color = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_R8G8B8A8_UNORM, 8, 8});
   ObjPtr<IImage> depth = device->CreateImage({IMAGE_TYPE_2D, IMAGE_FORMAT_D32_SFLOAT, 8, 8});
   ASSERT_TRUE(color && depth);
-  auto handle = rhi::QueryInterfacePtr<backend::d3d12::ID3D12Image>(color.Get()).Get()->AttachmentView().ptr;
+  EXPECT_EQ(owner->RTVPool().GetPageCounts().second, 0u);
+  EXPECT_EQ(owner->DSVPool().GetPageCounts().second, 0u);
+  ObjPtr<IImageView> target =
+      device->CreateImageView(color.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT});
+  ObjPtr<IImageView> z =
+      device->CreateImageView(depth.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT});
+  ASSERT_TRUE(target && z);
+  auto handle = rhi::QueryInterfacePtr<backend::d3d12::ID3D12ImageView>(target.Get())->Descriptor().ptr;
   EXPECT_NE(handle, 0u);
   EXPECT_EQ(owner->RTVPool().GetPageCounts().second, 1u);
   EXPECT_EQ(owner->DSVPool().GetPageCounts().second, 1u);
   ObjPtr<ICommandContext> commands = ObjPtr<IQueue>(device->GetQueue(QUEUE_TYPE_MAIN))->CreateCommandContext();
   ASSERT_TRUE(commands);
-  ASSERT_TRUE(commands->CmdClearImage(color.Get(), {0.0f, 0.0f, 0.0f, 1.0f}));
   RenderingInfo rendering;
-  rendering.color_attachments = {{color.Get(), ATTACHMENT_LOAD_OP_LOAD, ATTACHMENT_STORE_OP_STORE}};
-  rendering.depth_stencil.image = depth.Get();
+  auto &attachment = rendering.color_attachments.emplace_back();
+  attachment.view = target.Get();
+  attachment.load_op = ATTACHMENT_LOAD_OP_CLEAR;
+  rendering.depth_stencil.view = z.Get();
   rendering.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;
   ASSERT_TRUE(commands->CmdBeginRendering(rendering));
   ASSERT_TRUE(commands->CmdEndRendering());
-  EXPECT_EQ(rhi::QueryInterfacePtr<backend::d3d12::ID3D12Image>(color.Get()).Get()->AttachmentView().ptr, handle);
-  color.Release();
-  depth.Release();
+  EXPECT_EQ(rhi::QueryInterfacePtr<backend::d3d12::ID3D12ImageView>(target.Get())->Descriptor().ptr, handle);
+  target.Release();
+  z.Release();
+  // Images stay alive while the recording is abandoned. Only the recording owns the views.
   EXPECT_EQ(owner->RTVPool().GetPageCounts().second, 1u);
   EXPECT_EQ(owner->DSVPool().GetPageCounts().second, 1u);
   commands.Release();

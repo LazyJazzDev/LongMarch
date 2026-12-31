@@ -147,9 +147,10 @@ class ICommandContext : public IObject {
   // Clears color, or depth and stencil (if present), according to the image format.
   // Compute queues reject depth/stencil clears; color clears may be unavailable
   // for formats without native storage support. Main/Assist retain graphics clears.
-  // The pointer overload clears mip zero, including all layers, faces or Z slices.
+  // Omitting the range clears mip zero across all layers, faces or Z slices.
+  // Zero counts select one mip and all remaining layers. Color ranges may span multiple mips.
   bool CmdClearImage(IImage *image, const ClearValue &value);
-  virtual bool CmdClearImage(const ImageView &view, const ClearValue &value) = 0;
+  virtual bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) = 0;
   // Presents the target window's next image fixed at this call. Multiple windows
   // may be presented by one context; a preceding clear is not required.
   // Draw the latest UpdateImGui once onto a linear Rec.709 target (white = 1).

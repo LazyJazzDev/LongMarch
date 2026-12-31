@@ -72,13 +72,15 @@ bool MetalCommandContextImpl::RequireGraphicsQueue() {
   return false;
 }
 
-bool MetalCommandContextImpl::CmdClearImage(const ImageView &requested, const ClearValue &value) {
-  auto view = requested;
-  if (!NormalizeClearView(view)) {
+bool MetalCommandContextImpl::CmdClearImage(IImage *image,
+                                            const ImageSubresourceRange &requested,
+                                            const ClearValue &value) {
+  auto range = requested;
+  if (!NormalizeClearRange(image, range)) {
     recording_failed_ = true;
     return false;
   }
-  auto native = rhi::QueryInterfacePtr<IMetalImage>(view.image);
+  auto native = rhi::QueryInterfacePtr<IMetalImage>(image);
 #if !defined(NDEBUG)
   if (encoder_) {
     recording_failed_ = true;
@@ -109,7 +111,7 @@ bool MetalCommandContextImpl::CmdClearImage(const ImageView &requested, const Cl
     encoder->endEncoding();
     return true;
   };
-  const auto &desc = view.image->GetDesc();
+  const auto &desc = image->GetDesc();
   if (IsDepthFormat(desc.format)) {
     if (!RequireGraphicsQueue())
       return false;
@@ -136,19 +138,19 @@ bool MetalCommandContextImpl::CmdClearImage(const ImageView &requested, const Cl
   const bool volume = desc.type == IMAGE_TYPE_3D;
   // A layered pass clears all selected slices at once. Older Apple GPUs need one pass per slice.
   const bool layered =
-      (volume || view.layer_count > 1) && (device_->NativeDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
-                                           device_->NativeDevice()->supportsFamily(MTL::GPUFamilyMac1));
-  for (uint32_t mip = view.base_mip; mip < view.base_mip + view.mip_count; ++mip) {
+      (volume || range.layer_count > 1) && (device_->NativeDevice()->supportsFamily(MTL::GPUFamilyApple5) ||
+                                            device_->NativeDevice()->supportsFamily(MTL::GPUFamilyMac1));
+  for (uint32_t mip = range.base_mip; mip < range.base_mip + range.mip_count; ++mip) {
     if (mip)
       color->setLevel(mip);
-    const uint32_t slices = volume ? std::max(1u, desc.depth_or_layers >> mip) : view.layer_count;
+    const uint32_t slices = volume ? std::max(1u, desc.depth_or_layers >> mip) : range.layer_count;
     if (layered)
       pass->setRenderTargetArrayLength(slices);
     for (uint32_t i = 0; i < (layered ? 1u : slices); ++i) {
       if (volume && !layered)
         color->setDepthPlane(i);
       else if (!volume && desc.depth_or_layers > 1)
-        color->setSlice(view.base_layer + i);
+        color->setSlice(range.base_layer + i);
       if (!encode())
         return false;
     }
@@ -410,7 +412,8 @@ bool MetalCommandContextImpl::CmdBindGroup(uint32_t index, IBindingGroup *group)
     const auto type = version->GetLayout().bindings[binding].type;
     if (IsImageBinding(type)) {
       for (const auto &reference : version->GetReferences()[binding]) {
-        auto image = rhi::QueryInterfacePtr<IMetalImage>(BoundImage(reference.Get()));
+        auto view = rhi::QueryInterfacePtr<IImageView>(reference.Get());
+        auto image = rhi::QueryInterfacePtr<IMetalImage>(view->BorrowedImage());
         if (!image || !image->SupportsQueue(OwnerQueue())) {
           recording_failed_ = true;
           return false;
@@ -566,18 +569,20 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
   const auto &info = *resolved;
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto pass = MTL::RenderPassDescriptor::renderPassDescriptor();
-  auto attachment = [&](IImage *image, IImageView *view) -> MTL::Texture * {
-    if (view) {
-      auto native = rhi::QueryInterfacePtr<IMetalImageView>(view);
-      if (!native || native->Owner() != device_ || !RetainResource(view))
-        return nullptr;
-      return native->NativeTexture();
-    }
+  auto attachment = [&](IImage *image, IImageView *view, uint32_t mip = 0, uint32_t slice = 0) -> MTL::Texture * {
     auto native = rhi::QueryInterfacePtr<IMetalImage>(image);
-    if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()) ||
-        !RetainResource(native.Get()))
+    if (!native || native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue()))
       return nullptr;
-    return native->NativeImage();
+    if (view) {
+      if (!RetainResource(view))
+        return nullptr;
+    } else if (rhi::QueryInterfacePtr<IMetalSwapChainImage>(image)) {
+      return RetainResource(native.Get()) ? native->NativeImage() : nullptr;
+    } else {
+      view = implicit_attachments_.Get(device_, image, mip, slice);
+    }
+    auto selected = rhi::QueryInterfacePtr<IMetalImageView>(view);
+    return selected && selected->Owner() == device_ ? selected->NativeTexture() : nullptr;
   };
   const MTL::LoadAction loads[] = {MTL::LoadActionLoad, MTL::LoadActionClear, MTL::LoadActionDontCare};
   auto store = [](AttachmentStoreOp op) {
@@ -586,22 +591,17 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
 
   for (size_t i = 0; i < info.color_attachments.size(); ++i) {
     const auto &a = info.color_attachments[i];
-    auto texture = attachment(a.color_attachment, a.view);
+    auto texture = attachment(a.color_attachment, a.view, a.mip_level, a.slice);
     if (!texture) {
       recording_failed_ = true;
       return false;
     }
 #if !defined(NDEBUG)
     color_formats_.push_back(a.color_attachment->GetDesc().format);
-    attachment_mips_.emplace_back(a.color_attachment, a.mip_level);
+    attachments_.emplace_back(a.color_attachment, a.mip_level, a.slice);
 #endif
     auto color = pass->colorAttachments()->object(i);
     color->setTexture(texture);
-    // An explicit texture view already starts at the selected mip and slice.
-    if (!a.view && a.mip_level)
-      color->setLevel(a.mip_level);
-    if (!a.view && a.slice)
-      color->setSlice(a.slice);
     color->setLoadAction(loads[a.load_op]);
     color->setStoreAction(store(a.store_op));
     if (a.load_op == ATTACHMENT_LOAD_OP_CLEAR)
@@ -618,7 +618,7 @@ bool MetalCommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
     const auto format = ds.image->GetDesc().format;
 #if !defined(NDEBUG)
     depth_format_ = format;
-    attachment_mips_.emplace_back(ds.image, 0);
+    attachments_.emplace_back(ds.image, 0, 0);
 #endif
     auto depth = pass->depthAttachment();
     depth->setTexture(texture);
@@ -658,7 +658,7 @@ bool MetalCommandContextImpl::CmdEndRendering() {
 #if !defined(NDEBUG)
   color_formats_.clear();
   depth_format_ = IMAGE_FORMAT_UNKNOWN;
-  attachment_mips_.clear();
+  attachments_.clear();
 #endif
   return true;
 }
@@ -756,8 +756,8 @@ bool MetalCommandContextImpl::ValidateGroups() {
 #if !defined(NDEBUG)
     if (!groups_[i])
       continue;
-    for (const auto &[image, mip] : attachment_mips_) {
-      if (groups_[i]->UsesImageMip(image, mip)) {
+    for (const auto &[image, mip, layer] : attachments_) {
+      if (groups_[i]->UsesImageSubresource(image, mip, layer)) {
         recording_failed_ = true;
         return false;
       }

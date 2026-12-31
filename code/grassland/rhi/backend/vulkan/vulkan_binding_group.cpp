@@ -22,17 +22,6 @@
 #include "grassland/rhi/rhi_image.h"
 
 namespace grassland::rhi::backend::vulkan {
-namespace {
-bool UsesDefaultBindingView(const ImageView &view, ImageViewType type) {
-  const auto &desc = view.image->GetDesc();
-  if (view.mip_count != 1 && view.mip_count != desc.mip_levels)
-    return false;
-  if (desc.type == IMAGE_TYPE_3D)
-    return type == IMAGE_VIEW_TYPE_3D;
-  return view.layer_count == desc.depth_or_layers &&
-         type == (desc.depth_or_layers == 1 ? IMAGE_VIEW_TYPE_2D : IMAGE_VIEW_TYPE_2D_ARRAY);
-}
-}  // namespace
 
 VkDescriptorSetLayout CreateBindingLayout(VkDevice device, const BindingLayoutDesc &layout) {
   std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -97,12 +86,9 @@ VulkanBindingVersionImpl::VulkanBindingVersionImpl(IVulkanDevice *device, const 
       layout_(layout) {
   std::sort(layout_.bindings.begin(), layout_.bindings.end(), [](auto a, auto b) { return a.binding < b.binding; });
   references_.resize(layout_.bindings.size());
-  image_views_.resize(layout_.bindings.size());
   for (size_t i = 0; i < layout_.bindings.size(); ++i) {
     const auto &binding = layout_.bindings[i];
     references_[i].resize(binding.count);
-    if (IsImageBinding(binding.type))
-      image_views_[i].resize(binding.count);
   }
 }
 
@@ -133,7 +119,6 @@ ObjectPtr<IVulkanBindingVersion> VulkanBindingVersionImpl::Clone() const {
   if (!copy)
     return {};
   copy->references_ = references_;
-  copy->image_views_ = image_views_;
   // Only populated slots have descriptors that may be copied.
   std::vector<VkCopyDescriptorSet> copies;
   for (size_t i = 0; i < layout_.bindings.size(); ++i) {
@@ -191,28 +176,17 @@ bool VulkanBindingVersionImpl::Write(size_t binding_index,
 
 bool VulkanBindingVersionImpl::Write(size_t binding_index,
                                      uint32_t first_element,
-                                     const std::vector<ImageBinding> &images) {
+                                     const std::vector<IImageView *> &images) {
   const auto &binding = layout_.bindings[binding_index];
   auto device = device_->NativeDevice();
   std::vector<VkDescriptorImageInfo> infos;
   infos.reserve(images.size());
-  const bool storage = IsStorageImageBinding(binding.type);
-  for (const auto &view : images) {
-    auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image);
-    if (!image || image->DeviceIdentity() != device_ || (storage && !image->SupportsStorage()))
+  for (auto view : images) {
+    auto native = rhi::QueryInterfacePtr<IVulkanImageView>(view);
+    auto image = rhi::QueryInterfacePtr<IVulkanImage>(view->BorrowedImage());
+    if (!native || !image || image->DeviceIdentity() != device_)
       return false;
-    VkImageView handle{};
-    if (view.object) {
-      auto native = rhi::QueryInterfacePtr<IVulkanImageView>(view.object.Get());
-      if (!native)
-        return false;
-      handle = native->NativeView();
-    } else {
-      handle = image->BindingView(view.base_mip, view.mip_count);
-    }
-    if (!handle)
-      return false;
-    infos.push_back({VK_NULL_HANDLE, handle, VK_IMAGE_LAYOUT_GENERAL});
+    infos.push_back({VK_NULL_HANDLE, native->NativeView(), VK_IMAGE_LAYOUT_GENERAL});
   }
   VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
   write.dstSet = Set();
@@ -223,7 +197,6 @@ bool VulkanBindingVersionImpl::Write(size_t binding_index,
   write.pImageInfo = infos.data();
   vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
   UpdateBindingReferences(references_[binding_index], first_element, images);
-  std::copy(images.begin(), images.end(), image_views_[binding_index].begin() + first_element);
   return true;
 }
 
@@ -335,10 +308,6 @@ const std::vector<std::vector<ObjectPtr<IObject>>> &VulkanBindingVersionImpl::Ge
   return references_;
 }
 
-const ImageView &VulkanBindingVersionImpl::GetImageView(size_t binding, uint32_t element) const {
-  return image_views_[binding][element];
-}
-
 bool VulkanBindingVersionImpl::IsComplete() const {
   return IsBindingComplete(references_);
 }
@@ -387,27 +356,8 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
   return WriteBinding(version_, binding_index, first_element, values);
 }
 
-bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
-                                          const std::vector<ImageView> &images,
-                                          uint32_t first_element) {
-  size_t binding_index;
-  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
-  if (!desc)
-    return false;
-  auto values = ResolveImageBindings(images, desc->type);
-  if (values.empty())
-    return false;
-  auto view_desc = BindingViewDesc(desc->type);
-  for (auto &value : values) {
-    if (UsesDefaultBindingView(value, view_desc.type))
-      continue;
-    // Arbitrary legacy ranges live exactly as long as their captured binding versions.
-    view_desc.range = {value.base_mip, value.mip_count, value.base_layer, value.layer_count};
-    value.object = ObjectPtr<IImageView>::Adopt(VulkanImageViewImpl::Create(device_, value.image, view_desc));
-    if (!value.object)
-      return false;
-  }
-  return WriteBinding(version_, binding_index, first_element, values);
+IImageView *VulkanBindingGroupImpl::CreateBindingView(IImage *image, const ImageViewDesc &desc) const {
+  return VulkanImageViewImpl::Create(device_, image, desc);
 }
 
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
@@ -415,10 +365,8 @@ bool VulkanBindingGroupImpl::BindResource(uint32_t binding,
                                           uint32_t first_element) {
   size_t binding_index;
   const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
-  if (!desc)
-    return false;
-  auto values = ResolveImageBindings(images, desc->type);
-  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+  return desc && ValidateImageBindings(images, desc->type) &&
+         WriteBinding(version_, binding_index, first_element, images);
 }
 
 bool VulkanBindingGroupImpl::BindResource(uint32_t binding,

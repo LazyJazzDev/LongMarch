@@ -91,7 +91,7 @@ Git objects locally; fresh clones do not download the old asset repository.
   - Desktop development with C++
 
   Then everything should be installed automatically.
-- For D3D12, use Windows SDK headers with `ID3D12GraphicsCommandList7` and `ID3D12Device10` (tested with 10.0.26100.0). The [D3D12 device list](docs/rhi-queues.md#image-state-and-first-use) requires Enhanced Barriers support from the runtime and driver.
+- The D3D12 backend requires Enhanced Barriers and the Windows SDK interfaces `ID3D12GraphicsCommandList7` and `ID3D12Device10` (tested with 10.0.26100.0). Adapters missing runtime or driver support are excluded from the device list.
 - [[optional] Vulkan SDK](https://vulkan.lunarg.com/sdk/home): Vulkan is the latest cross-platform graphics API. Since D3D12 is available on Windows, this is optional. Install the SDK [Caution: not the Runtime (RT)] via the official **SDK installer**. You should be able to run `vulkaninfo` command in a new terminal after installation. **No optional components are needed for this project**.
 - [[optional] CUDA Toolkit](https://developer.nvidia.com/cuda-downloads): CUDA is optional, however, some functions such as most of the GPU-accelerated physics simulation features will require CUDA. Install the toolkit with the official **exe (local)** installer. You should be able to run `nvcc --version` command in a new terminal after installation.
 

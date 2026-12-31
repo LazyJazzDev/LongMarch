@@ -15,6 +15,7 @@ class ID3D12SwapChainImage : public ID3D12Image {
                                       uint64_t generation,
                                       ID3D12Resource *image,
                                       ObjectPtr<D3D12DescriptorPool::Lease> attachment);
+  virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const = 0;
   virtual HRESULT Present() = 0;
 };
 
@@ -60,14 +61,12 @@ class D3D12SwapChainImageImpl final : public Object<rhi::IImage, ID3D12SwapChain
   D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
 
   bool SupportsStorage() const override;
-  ImageInitialization PendingInitialization() const override;
+  bool NeedsInitialization() const override;
   void MarkInitialized() override;
 
   const void *DeviceIdentity() const override;
 
   ID3D12Resource *NativeImage() const override;
-
-  void MarkAssistInitialization(uint64_t value) override;
 
  private:
   ObjectPtr<D3D12DescriptorPool::Lease> attachment_{};

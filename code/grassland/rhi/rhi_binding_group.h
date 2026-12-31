@@ -65,25 +65,9 @@ struct BufferView {
   uint64_t offset{}, size{};
 };
 
-// Borrowed subresources. A zero mip_count selects the remaining sampled levels
-// or one level for storage and clear. A zero layer_count selects the remaining
-// array layers or cube faces. Shader LOD and layer indices are view-relative.
-// Texture2D and RWTexture2D select any single 2D layer without a shader layer index.
-// Cube and cube array views start at any layer of a square 2D image. Each cube
-// uses six consecutive layers (+X,-X,+Y,-Y,+Z,-Z). Volume Z is not an array layer.
-struct ImageView {
-  IImage *image{};
-  uint32_t base_mip{};
-  uint32_t mip_count{};
-  uint32_t base_layer{};
-  uint32_t layer_count{};
-};
-
 // Creation allocates the layout without populating resources. BindResource writes
 // slots and retains resources. CmdBindGroup captures the current version; later
 // writes never change recorded commands. CPU access to a group is externally synchronized.
-// Serialize BindResource and CmdBeginRendering calls using the same image
-// across groups and contexts. Both operations may update the image's view cache.
 class IBindingGroup : public IObject {
  public:
   virtual const BindingLayoutDesc &GetLayout() const = 0;
@@ -93,15 +77,16 @@ class IBindingGroup : public IObject {
   virtual bool BindResource(uint32_t binding, const std::vector<BufferView> &buffers, uint32_t first_element = 0) = 0;
   // Explicit views must match both the slot's shape and its sampled/storage usage.
   virtual bool BindResource(uint32_t binding, const std::vector<IImageView *> &views, uint32_t first_element = 0) = 0;
-  virtual bool BindResource(uint32_t binding, const std::vector<ImageView> &images, uint32_t first_element = 0) = 0;
   virtual bool BindResource(uint32_t binding, const std::vector<ISampler *> &samplers, uint32_t first_element = 0) = 0;
 
   // Convenience overloads forward to the virtual array operations above.
   bool BindResource(uint32_t binding, IBuffer *buffer);
   bool BindResource(uint32_t binding, const BufferView &buffer);
+  // Image overloads create a view using the binding's shape and usage. Pass an
+  // existing IImageView to share its native descriptor across updates.
   bool BindResource(uint32_t binding, IImage *image);
+  bool BindResource(uint32_t binding, IImage *image, const ImageSubresourceRange &range);
   bool BindResource(uint32_t binding, IImageView *view);
-  bool BindResource(uint32_t binding, const ImageView &image);
   bool BindResource(uint32_t binding, ISampler *sampler);
   bool BindResource(uint32_t binding, ITopLevelAccelerationStructure *structure);
   bool BindResource(uint32_t binding, const std::vector<IBuffer *> &buffers, uint32_t first_element = 0);
@@ -109,5 +94,8 @@ class IBindingGroup : public IObject {
 
  protected:
   ~IBindingGroup() override = default;
+
+ private:
+  virtual IImageView *CreateBindingView(IImage *image, const ImageViewDesc &desc) const = 0;
 };
 }  // namespace grassland::rhi

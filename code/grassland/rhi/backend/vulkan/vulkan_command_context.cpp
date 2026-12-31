@@ -88,13 +88,15 @@ bool VulkanCommandContextImpl::RequireGraphicsQueue() {
   return false;
 }
 
-bool VulkanCommandContextImpl::CmdClearImage(const ImageView &requested, const ClearValue &value) {
+bool VulkanCommandContextImpl::CmdClearImage(IImage *image,
+                                             const ImageSubresourceRange &requested,
+                                             const ClearValue &value) {
   auto view = requested;
-  if (!NormalizeClearView(view)) {
+  if (!NormalizeClearRange(image, view)) {
     recording_failed_ = true;
     return false;
   }
-  const auto native = rhi::QueryInterfacePtr<IVulkanImage>(view.image).Get();
+  const auto native = rhi::QueryInterfacePtr<IVulkanImage>(image).Get();
 #if !defined(NDEBUG)
   if (rendering_active_) {
     recording_failed_ = true;
@@ -107,7 +109,7 @@ bool VulkanCommandContextImpl::CmdClearImage(const ImageView &requested, const C
     return false;
   }
 #endif
-  const auto format = view.image->GetDesc().format;
+  const auto format = image->GetDesc().format;
   if ((IsDepthFormat(format) && !RequireGraphicsQueue()) || !RetainResource(native))
     return false;
   if (!TransitionImage(native, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -539,23 +541,17 @@ bool VulkanCommandContextImpl::CmdBeginRendering(const RenderingInfo &input) {
       recording_failed_ = true;
       return nullptr;
     }
-    if (!object && IsSingleLayer2D(image->GetDesc())) {
-      if (RetainResource(native))
-        view = native->AttachmentView(mip);
-    } else if (object) {
-      auto attachment_view = rhi::QueryInterfacePtr<IVulkanImageView>(object);
-      if (attachment_view && RetainResource(object))
-        view = attachment_view->NativeView();
+    if (auto frame = rhi::QueryInterfacePtr<IVulkanSwapChainImage>(image)) {
+      if (!RetainResource(image))
+        return nullptr;
+      view = frame->AttachmentView();
     } else {
-      // Repeated passes on the same implicit slice share a view within this recording.
-      auto &cached = layer_attachments_[{native, mip, slice}];
-      if (!cached) {
-        auto selected = ObjectPtr<IImageView>::Adopt(VulkanImageViewImpl::Create(
-            device_, image, {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {mip, 1, slice, 1}}));
-        if (selected && RetainResource(selected.Get()))
-          cached = rhi::QueryInterfacePtr<IVulkanImageView>(selected.Get())->NativeView();
-      }
-      view = cached;
+      if (object && !RetainResource(object))
+        return nullptr;
+      auto attachment_view = rhi::QueryInterfacePtr<IVulkanImageView>(
+          object ? object : implicit_attachments_.Get(device_, image, mip, slice));
+      if (attachment_view)
+        view = attachment_view->NativeView();
     }
     if (!view) {
       recording_failed_ = true;
@@ -823,7 +819,7 @@ bool VulkanCommandContextImpl::CmdEndRendering() {
   // state inside the scope. Invalidate read-only shortcuts so the next use emits
   // its dependency; the next rendering scope already has a global dependency.
   for (auto &[buffer, state] : buffer_states_)
-    state = {VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    state = VulkanAccess(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
   rendering_active_ = false;
   for (const auto &color : rendering_.color_attachments) {
     auto image = rhi::QueryInterfacePtr<IVulkanImage>(color.color_attachment).Get();
@@ -848,39 +844,26 @@ bool VulkanCommandContextImpl::TransitionBuffer(IVulkanBuffer *buffer,
   if (rendering_active_) {
 #if defined(LONGMARCH_CUDA_RUNTIME)
     if (QueryInterfacePtr<ICUDABuffer>(buffer))
-      buffer_states_.try_emplace(buffer, BufferState{stages, access});
+      buffer_states_.try_emplace(buffer, VulkanAccess(stages, access));
 #endif
     return true;
   }  // Graphics buffer accesses are synchronized by the explicit scope boundaries.
-  auto known = buffer_states_.find(buffer);
-  // Prior submissions establish availability/visibility through EndRecording's
-  // global dependency or the submission's semaphore waits. Until graphics may
-  // introduce untracked buffer accesses, first use needs no duplicate barrier.
-  if (!graphics_scope_seen_ && known == buffer_states_.end()) {
-    buffer_states_.emplace(buffer, BufferState{stages, access});
+  // Resources first seen after a render pass may have untracked graphics accesses.
+  auto [entry, inserted] = buffer_states_.try_emplace(buffer);
+  auto &state = entry->second;
+  if (inserted && graphics_scope_seen_)
+    state = VulkanAccess(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+  if (!TransitionAccess(state, VulkanAccess(stages, access)))
     return true;
-  }
-  constexpr VkAccessFlags reads =
-      VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-  if (known != buffer_states_.end() && (known->second.access & ~reads) == 0 && (access & ~reads) == 0) {
-    if ((access & ~known->second.access) == 0 && (stages & ~known->second.stages) == 0)
-      return true;
-    // A new read usage needs visibility of earlier writes too (e.g. vertex -> index).
-    access |= known->second.access;
-    stages |= known->second.stages;
-  }
-  auto &state = buffer_states_
-                    .try_emplace(buffer, BufferState{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT})
-                    .first->second;
+  // Keep the broader source scope so new readers can also see earlier writes.
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-  barrier.dstAccessMask = access;
+  barrier.dstAccessMask = state.access;
   barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   barrier.buffer = buffer->NativeBuffer();
   barrier.size = VK_WHOLE_SIZE;
-  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stages, 0, 0, nullptr, 1, &barrier, 0, nullptr);
-  state = {stages, access};
+  vkCmdPipelineBarrier(command_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, state.stages, 0, 0, nullptr, 1, &barrier, 0,
+                       nullptr);
   return true;
 }
 
@@ -896,7 +879,8 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image,
   }
 #endif
   ImageDesc level;
-  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || slice >= level.depth_or_layers) {
+  if (!ImageMipDesc(image->GetDesc(), mip_level, level) || IsDepthFormat(level.format) ||
+      slice >= level.depth_or_layers) {
     recording_failed_ = true;
     return false;
   }
@@ -905,8 +889,8 @@ bool VulkanCommandContextImpl::CmdUploadImage(IImage *image,
   const uint64_t packed = uint64_t(level.width) * pixel_size;
 #if !defined(NDEBUG)
   if (sealed_ || rendering_active_ || !native || !image->IsValid() ||
-      (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data ||
-      IsDepthFormat(level.format) || row_pitch < packed || (level.height - 1) > (SIZE_MAX - packed) / row_pitch) {
+      (native->DeviceIdentity() != device_ || !native->SupportsQueue(OwnerQueue())) || !data || row_pitch < packed ||
+      (level.height - 1) > (SIZE_MAX - packed) / row_pitch) {
     recording_failed_ = true;
     return false;
   }
@@ -989,10 +973,11 @@ bool VulkanCommandContextImpl::BindGroupVersion(uint32_t index, IVulkanBindingVe
         if (!TransitionBuffer(buffer, stages, b.type == BINDING_UNIFORM_BUFFER ? VK_ACCESS_UNIFORM_READ_BIT : access))
           return false;
       } else {
-        const auto &view = native->GetImageView(binding_index, i);
-        auto image = rhi::QueryInterfacePtr<IVulkanImage>(view.image).Get();
+        auto view = static_cast<IImageView *>(object);
+        const auto &range = view->GetDesc().range;
+        auto image = rhi::QueryInterfacePtr<IVulkanImage>(view->BorrowedImage()).Get();
         if (!TransitionImage(image, VK_IMAGE_LAYOUT_GENERAL, stages, access,
-                             {view.base_mip, view.mip_count, view.base_layer, view.layer_count}))
+                             {range.base_mip, range.mip_count, range.base_layer, range.layer_count}))
           return false;
       }
     }
@@ -1021,14 +1006,15 @@ bool VulkanCommandContextImpl::ValidateGroups() {
         if (!IsImageBinding(type))
           continue;
         for (uint32_t element = 0; element < layout.bindings[binding_index].count; ++element) {
-          const auto &view = groups_[i]->GetImageView(binding_index, element);
-          if (view.image == rendering_.depth_stencil.image && !view.base_mip) {
+          auto view = static_cast<IImageView *>(groups_[i]->GetReferences()[binding_index][element].Get());
+          auto image = view->BorrowedImage();
+          const auto &range = view->GetDesc().range;
+          if (image == rendering_.depth_stencil.image && !range.base_mip) {
             recording_failed_ = true;
             return false;
           }
           for (const auto &color : rendering_.color_attachments)
-            if (color.color_attachment == view.image && color.mip_level >= view.base_mip &&
-                color.mip_level < view.base_mip + view.mip_count) {
+            if (color.color_attachment == image && ImageRangeContains(range, color.mip_level, color.slice)) {
               recording_failed_ = true;
               return false;
             }

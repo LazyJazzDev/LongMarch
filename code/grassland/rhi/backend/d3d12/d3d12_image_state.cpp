@@ -23,12 +23,8 @@ uint32_t Layers(const D3D12_RESOURCE_DESC &desc) {
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
 }
 
-uint32_t Count(const ImageStateRange &range) {
-  return range.mip_count * range.layer_count * range.plane_count;
-}
-
 D3D12_TEXTURE_BARRIER MakeBarrier(ID3D12Resource *resource,
-                                  const ImageStateRange &range,
+                                  const D3D12_BARRIER_SUBRESOURCE_RANGE &range,
                                   D3D12_BARRIER_ACCESS before,
                                   D3D12_BARRIER_ACCESS after) {
   D3D12_TEXTURE_BARRIER barrier{};
@@ -38,38 +34,35 @@ D3D12_TEXTURE_BARRIER MakeBarrier(ID3D12Resource *resource,
   barrier.LayoutBefore = Layout(before);
   barrier.LayoutAfter = Layout(after);
   barrier.pResource = resource;
-  barrier.Subresources = {range.base_mip,    range.mip_count,  range.base_layer,
-                          range.layer_count, range.base_plane, range.plane_count};
+  barrier.Subresources = range;
   return barrier;
 }
 
-void Append(std::vector<D3D12_TEXTURE_BARRIER> &barriers, const D3D12_TEXTURE_BARRIER &barrier) {
-  if (!barriers.empty()) {
-    auto &previous = barriers.back();
-    auto &a = previous.Subresources;
-    const auto &b = barrier.Subresources;
-    if (previous.pResource == barrier.pResource && previous.AccessBefore == barrier.AccessBefore &&
-        previous.AccessAfter == barrier.AccessAfter && a.FirstArraySlice == b.FirstArraySlice &&
-        a.NumArraySlices == b.NumArraySlices && a.FirstPlane == b.FirstPlane && a.NumPlanes == b.NumPlanes &&
-        a.IndexOrFirstMipLevel + a.NumMipLevels == b.IndexOrFirstMipLevel) {
-      a.NumMipLevels += b.NumMipLevels;
-      return;
-    }
-  }
-  barriers.push_back(barrier);
+D3D12_TEXTURE_BARRIER NativeBarrier(ID3D12Resource *resource, const ImageBarrier &barrier) {
+  const auto &part = barrier.range;
+  return MakeBarrier(
+      resource, {part.base_mip, part.mip_count, part.base_layer, part.layer_count, part.base_plane, part.plane_count},
+      static_cast<D3D12_BARRIER_ACCESS>(barrier.before.scope.access),
+      static_cast<D3D12_BARRIER_ACCESS>(barrier.after.scope.access));
+}
+
+ImageState Usage(D3D12_BARRIER_ACCESS access) {
+  // Publish writes to both readers sharing COMMON, so changing read type is free.
+  const auto reads = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+  const auto kind = (access & reads)                               ? AccessKind::Read
+                    : access == D3D12_BARRIER_ACCESS_RENDER_TARGET ? AccessKind::OrderedWrite
+                                                                   : AccessKind::Write;
+  return {static_cast<uint32_t>(Layout(access)),
+          {D3D12_BARRIER_SYNC_ALL, static_cast<uint32_t>((access & reads) ? reads : access), kind}};
 }
 }  // namespace
-
-bool D3D12ImageState::operator==(const D3D12ImageState &other) const {
-  return access == other.access;
-}
 
 D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource) : D3D12TrackedImage(resource, resource->GetDesc()) {
 }
 
 D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc)
     : resource_(resource),
-      states_(desc.MipLevels, Layers(desc), PlaneCount(desc.Format), D3D12ImageState{}) {
+      states_(desc.MipLevels, Layers(desc), PlaneCount(desc.Format), {D3D12_BARRIER_LAYOUT_COMMON, {}}) {
 }
 
 void D3D12TrackedImage::Transition(const ImageSubresourceRange &view,
@@ -78,41 +71,17 @@ void D3D12TrackedImage::Transition(const ImageSubresourceRange &view,
                                    std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
   const ImageStateRange range{
       view.base_mip, view.mip_count, view.base_layer, view.layer_count, 0, states_.FullRange().plane_count};
-  restore_ |= Layout(access) != D3D12_BARRIER_LAYOUT_COMMON;
-  states_.Update(range, [&](const ImageStateRange &part, const D3D12ImageState &prior) {
-    const auto before = prior.access;
-    // COMMON as an access value denotes an untouched range. Never assign it during recording.
-    if (initializes_view && before == D3D12_BARRIER_ACCESS_COMMON)
-      initialized_ += Count(part);
-    const auto reads = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
-    // A write followed by either read must make it visible to both, so a later
-    // SRV / copy-source change can reuse the same access scope.
-    const auto next = (access & reads) ? reads : access;
-    if (next == reads && (before == reads || before == D3D12_BARRIER_ACCESS_COMMON))
-      return D3D12ImageState{reads};
-    // An ExecuteCommandLists boundary permits a first copy in COMMON without a barrier.
-    // Sequential writes (including UAV clears and copies to the same mip of a volume) need ordering.
-    if (!(before == D3D12_BARRIER_ACCESS_COMMON && access == D3D12_BARRIER_ACCESS_COPY_DEST) &&
-        !(before == D3D12_BARRIER_ACCESS_RENDER_TARGET && before == access))
-      Append(barriers, MakeBarrier(resource_, part, before, next));
-    return D3D12ImageState{next};
-  });
+  states_.Transition(
+      range, Usage(access), [&](const ImageBarrier &barrier) { barriers.push_back(NativeBarrier(resource_, barrier)); },
+      false, initializes_view ? (1u << range.plane_count) - 1u : 0u);
 }
 
 void D3D12TrackedImage::Restore(std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
-  if (!restore_)
-    return;
-  // Access scopes end at ExecuteCommandLists. Only persistent layout changes need a transition.
-  states_.Update(states_.FullRange(), [&](const ImageStateRange &part, const D3D12ImageState &prior) {
-    if (Layout(prior.access) != D3D12_BARRIER_LAYOUT_COMMON)
-      Append(barriers, MakeBarrier(resource_, part, prior.access, D3D12_BARRIER_ACCESS_COMMON));
-    return D3D12ImageState{};
-  });
-  restore_ = false;
+  states_.Restore([&](const ImageBarrier &barrier) { barriers.push_back(NativeBarrier(resource_, barrier)); });
 }
 
 bool D3D12TrackedImage::FullyInitialized() const {
-  return initialized_ == Count(states_.FullRange());
+  return states_.FullyInitialized();
 }
 
 void EmitTextureBarriers(ID3D12GraphicsCommandList7 *list, std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
@@ -132,7 +101,7 @@ void InitializeImageMetadata(ID3D12GraphicsCommandList7 *list, ID3D12Resource *r
                       : (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                           ? D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE
                           : D3D12_BARRIER_ACCESS_RENDER_TARGET;
-  const ImageStateRange all{0, desc.MipLevels, 0, Layers(desc), 0, PlaneCount(desc.Format)};
+  const D3D12_BARRIER_SUBRESOURCE_RANGE all{0, desc.MipLevels, 0, Layers(desc), 0, PlaneCount(desc.Format)};
   auto barrier = MakeBarrier(resource, all, D3D12_BARRIER_ACCESS_NO_ACCESS, access);
   barrier.SyncBefore = D3D12_BARRIER_SYNC_NONE;
   barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_UNDEFINED;

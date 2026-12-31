@@ -13,10 +13,8 @@ VulkanAllocatedImageImpl::VulkanAllocatedImageImpl(IVulkanDevice *device, ImageD
 }
 
 VulkanAllocatedImageImpl::~VulkanAllocatedImageImpl() {
-  if (image_) {
-    views_.Reset(device_->RenderTargets());
+  if (image_)
     vmaDestroyImage(device_->Allocator(), image_, allocation_);
-  }
 }
 
 bool VulkanAllocatedImageImpl::SupportsView(const ImageViewDesc &desc) const {
@@ -34,18 +32,6 @@ bool VulkanAllocatedImageImpl::SupportsView(const ImageViewDesc &desc) const {
     default:
       return false;
   }
-}
-
-VkImageView VulkanAllocatedImageImpl::AttachmentView(uint32_t mip) {
-  if (!IsSingleLayer2D(desc_))
-    return VK_NULL_HANDLE;
-  if (!mip)
-    return views_.Attachment();
-  return (usage_ & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? views_.Binding(mip, 1) : VK_NULL_HANDLE;
-}
-
-VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip, uint32_t mip_count) {
-  return views_.Binding(base_mip, mip_count);
 }
 
 bool VulkanAllocatedImageImpl::IsValid() const {
@@ -135,10 +121,6 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   if (!Check(vmaCreateImage(device->Allocator(), &info, &memory, &image->image_, &image->allocation_, nullptr),
              "Allocate image"))
-    return nullptr;
-  const auto view_type = volume ? VK_IMAGE_VIEW_TYPE_3D : single ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-  if (!image->views_.Initialize(device->NativeDevice(), image->image_, desc.format, true, desc.mip_levels, view_type,
-                                info.arrayLayers))
     return nullptr;
   return image.release();
 }

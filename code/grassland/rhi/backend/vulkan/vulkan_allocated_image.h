@@ -1,6 +1,5 @@
 #pragma once
 #include "grassland/rhi/backend/vulkan/vulkan_image.h"
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
 typedef struct VmaAllocation_T *VmaAllocation;
 
@@ -22,15 +21,12 @@ class VulkanAllocatedImageImpl final : public Object<rhi::IImage, IVulkanImage> 
   bool SupportsStorage() const override;
   VkImage NativeImage() const override;
   bool SupportsView(const ImageViewDesc &desc) const override;
-  VkImageView AttachmentView(uint32_t mip) override;
-  VkImageView BindingView(uint32_t base_mip, uint32_t mip_count) override;
 
  private:
   VulkanAllocatedImageImpl(IVulkanDevice *device, ImageDesc desc);
   IVulkanDevice *device_;
   ImageDesc desc_{};
   VkImage image_{};
-  VulkanImageViews views_;
   VkImageUsageFlags usage_{};
   bool cube_compatible_{};
   bool pending_initialization_{true};

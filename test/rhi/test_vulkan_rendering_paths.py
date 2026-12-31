@@ -67,6 +67,7 @@ def check_path(executable, mode, directory):
         [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
          ":Backends/RhiPCF.LateBindingSamplesPreviousDepthAndPreservesUntouchedMip/*"
          ":Backends/RhiImage.ExplicitView*/*:RhiVulkanImageView.SubmissionRetainsSelectedAttachment"
+         ":RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"
          ":Backends/RhiPCF.BindsNonOverlappingDepthMipBeforeAndDuringRendering/*"
          ":Backends/RhiMip.DimensionsDrawCapturesCubeArrayFaceRange/*"
          ":Backends/RhiMip.DimensionsDrawToSelectedMipAndLayers/*"
@@ -100,17 +101,23 @@ def check_path(executable, mode, directory):
     if any("vkCmdPipelineBarrier(" in gap for gap in gaps[:-1]) or "vkCmdPipelineBarrier(" not in gaps[-1]:
         raise RuntimeError("Expected only the overlapping upload to require a barrier")
     trace = output.split(f"[ RUN      ] {implicit}", 1)[-1].split(f"[       OK ] {implicit}", 1)[0]
-    # One default view, then two layer views per recording, independent of pass count.
-    if trace.count("vkCreateImageView(") != 5 or trace.count("vkDestroyImageView(") != 5:
+    # Two implicit layer views per recording, independent of pass count. The image owns no views.
+    if trace.count("vkCreateImageView(") != 4 or trace.count("vkDestroyImageView(") != 4:
         raise RuntimeError(f"Unexpected implicit layer view lifetime\n{trace}")
     if mode == "fallback":
         if trace.count("vkCreateFramebuffer(") != 4 or trace.count("vkDestroyFramebuffer(") != 4:
             raise RuntimeError(f"Unexpected implicit layer framebuffer lifetime\n{trace}")
         trace = output.split(f"[ RUN      ] {retirement}", 1)[-1].split(f"[       OK ] {retirement}", 1)[0]
-        # Retire the unused view, each slice, the array, shared depth, and two remaining colors.
+        # Retire the unused view, each slice, shared depth, and two remaining colors.
         destroyed = [batch.count("vkDestroyFramebuffer(") for batch in trace.split("vkDestroyImageView(")]
-        if trace.count("vkCreateFramebuffer(") != 4 or destroyed != [0, 2, 1, 0, 1, 0, 0, 0]:
+        if trace.count("vkCreateFramebuffer(") != 4 or destroyed != [0, 2, 1, 1, 0, 0, 0]:
             raise RuntimeError(f"Unexpected framebuffer reuse or retirement order: {destroyed}\n{trace}")
+    ownership = "RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"
+    trace = output.split(f"[ RUN      ] {ownership}", 1)[-1].split(f"[       OK ] {ownership}", 1)[0]
+    # Two independent full views, two single-level views and one intermediate range.
+    # Reusing the explicit full view across binding groups does not create another native view.
+    if trace.count("vkCreateImageView(") != 5 or trace.count("vkDestroyImageView(") != 5:
+        raise RuntimeError(f"Unexpected number of shader views\n{trace}")
     for command in ("vkCreateSwapchainKHR(", "vkAcquireNextImageKHR(", "vkQueuePresentKHR(",
                     "vkCreateWin32SurfaceKHR(", "vkCreateXlibSurfaceKHR(", "vkCreateXcbSurfaceKHR(",
                     "vkCreateWaylandSurfaceKHR(", "vkCreateMetalSurfaceEXT("):

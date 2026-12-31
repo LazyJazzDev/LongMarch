@@ -1,22 +1,22 @@
 #pragma once
 #include <array>
-#include <map>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
-#include "grassland/rhi/backend/backend_image_state.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
+#include "grassland/rhi/backend/backend_resource_state.h"
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
-#include "grassland/rhi/backend/vulkan/vulkan_image_state.h"
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_command_context.h"
 #include "grassland/rhi/rhi_ray_tracing_program.h"
 
 namespace grassland::rhi::backend::vulkan {
+ResourceAccess VulkanAccess(VkPipelineStageFlags stages, VkAccessFlags access);
+
 class IVulkanCommandContext : public IObject {
  public:
   typedef enum {
@@ -97,7 +97,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
+  bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -135,13 +135,8 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool EndRecording();
   bool TransitionBuffer(IVulkanBuffer *buffer, VkPipelineStageFlags stages, VkAccessFlags access);
 
-  struct BufferState {
-    VkPipelineStageFlags stages;
-    VkAccessFlags access;
-  };
-
-  std::unordered_map<IVulkanBuffer *, BufferState> buffer_states_;
-  using ImageTracker = ImageStateTracker<VulkanImageState>;
+  std::unordered_map<IVulkanBuffer *, ResourceAccess> buffer_states_;
+  using ImageTracker = TrackedImage;
   ImageTracker &TrackImage(IVulkanImage *image);
   bool TransitionImage(IVulkanImage *image,
                        VkImageLayout layout,
@@ -149,10 +144,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        VkAccessFlags access,
                        const ImageStateRange &range = {0, 1, 0, 1},
                        uint32_t upload_z = UINT32_MAX);
-  void AddImageBarrier(IVulkanImage *image,
-                       const ImageStateRange &range,
-                       const VulkanImageState &before,
-                       const VulkanImageState &after);
+  void AddImageBarrier(IVulkanImage *image, const ImageBarrier &barrier);
   void FlushImageBarriers(const VkMemoryBarrier *global = nullptr, VkPipelineStageFlags destination = 0);
   void RestoreImageLayouts(IVulkanImage *image, ImageTracker &tracker, bool transfers_only);
   bool PreparePreamble();
@@ -160,8 +152,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   std::vector<IVulkanImage *> pending_images_;
   std::vector<VkImageMemoryBarrier> image_barriers_;
   VkPipelineStageFlags image_source_stages_{}, image_destination_stages_{};
-  // Only for implicit layer attachments. resources_ keeps the referenced views alive.
-  std::map<std::tuple<IVulkanImage *, uint32_t, uint32_t>, VkImageView> layer_attachments_;
+  AttachmentViews implicit_attachments_;
   // Late bindings inside a render pass require sampled textures to be in GENERAL.
   std::unordered_set<IVulkanImage *> pending_transfers_;
   std::vector<IVulkanWindow *> presents_;

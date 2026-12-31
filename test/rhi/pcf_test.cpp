@@ -192,7 +192,7 @@ TEST_P(RhiPCF, LateBindingSamplesPreviousDepthAndPreservesUntouchedMip) {
   ObjPtr<IProgram> program = device_->CreateProgram(desc);
   ObjPtr<IBindingGroup> group = device_->CreateBindingGroup(layout);
   ASSERT_TRUE(program && group && group->BindResource(0, depth.Get()));
-  ASSERT_TRUE(group->BindResource(1, ImageView{texture.Get(), 1, 1}));
+  ASSERT_TRUE(group->BindResource(1, texture.Get(), {1, 1}));
 
   ObjPtr<ICommandContext> commands = queue->CreateCommandContext();
   RenderingInfo clear;
@@ -254,7 +254,7 @@ TEST_P(RhiPCF, BindsNonOverlappingDepthMipBeforeAndDuringRendering) {
   desc.pipeline_layout.groups = {{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_FRAGMENT}}}};
   ObjPtr<IProgram> program = device_->CreateProgram(desc);
   ObjPtr<IBindingGroup> group = device_->CreateBindingGroup(desc.pipeline_layout.groups[0]);
-  ASSERT_TRUE(program && group && group->BindResource(0, ImageView{depth.Get(), 1, 1}));
+  ASSERT_TRUE(program && group && group->BindResource(0, depth.Get(), {1, 1}));
   RenderingInfo render;
   render.depth_stencil.image = depth.Get();
   render.depth_stencil.depth_load_op = ATTACHMENT_LOAD_OP_CLEAR;

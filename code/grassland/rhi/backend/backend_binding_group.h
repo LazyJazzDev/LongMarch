@@ -1,13 +1,20 @@
 #pragma once
+#include <map>
+#include <tuple>
+
 #include "grassland/rhi/backend/backend_util.h"
 #include "grassland/rhi/rhi_binding_group.h"
 #include "grassland/rhi/rhi_command_context.h"
 
 namespace grassland::rhi::backend {
-// The normalized range tracks hazards on the underlying image. When present,
-// the view owns the native descriptor and is retained by the binding version.
-struct ImageBinding : ImageView {
-  ObjectPtr<IImageView> object;
+// Ordinary attachment shorthand shares explicit views only within one recording.
+// The context owns this cache, so an image never holds a reference back to its views.
+class AttachmentViews {
+ public:
+  IImageView *Get(IObject *device, IImage *image, uint32_t mip = 0, uint32_t slice = 0);
+
+ private:
+  std::map<std::tuple<IImage *, uint32_t, uint32_t>, ObjectPtr<IImageView>> views_;
 };
 
 struct MappedBinding {
@@ -39,14 +46,15 @@ bool WriteBinding(ObjectPtr<Version> &version, size_t binding, uint32_t first, c
 template <typename T>
 void UpdateBindingReferences(std::vector<ObjectPtr<IObject>> &slots, uint32_t first, const std::vector<T> &values);
 
+// The range of a created view has explicit, nonzero counts.
+bool ImageRangeContains(const ImageSubresourceRange &range, uint32_t mip, uint32_t layer);
 bool IsStorageImageBinding(BindingType type);
 bool WritableBinding(BindingType type);
 bool IsImageBinding(BindingType type);
-bool NormalizeClearView(ImageView &view);
+bool NormalizeClearRange(IImage *image, ImageSubresourceRange &range);
 ImageViewDesc BindingViewDesc(BindingType type);
 bool NormalizeImageView(IImage *image, ImageViewDesc &desc);
-std::vector<ImageBinding> ResolveImageBindings(const std::vector<ImageView> &images, BindingType type);
-std::vector<ImageBinding> ResolveImageBindings(const std::vector<IImageView *> &views, BindingType type);
+bool ValidateImageBindings(const std::vector<IImageView *> &views, BindingType type);
 const RenderingInfo *ResolveRendering(const RenderingInfo &input,
                                       RenderingInfo &storage,
                                       uint32_t &width,

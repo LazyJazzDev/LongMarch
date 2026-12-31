@@ -1,7 +1,9 @@
 #pragma once
 #include <array>
+#include <tuple>
 #include <unordered_map>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/metal/metal_acceleration_structure.h"
 #include "grassland/rhi/backend/metal/metal_binding_group.h"
@@ -87,7 +89,7 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
+  bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -118,10 +120,11 @@ class MetalCommandContextImpl final : public Object<rhi::ICommandContext, IMetal
   IProgram *program_{};
   IMetalComputeProgram *compute_program_{};
   IMetalProgramBase *native_program_{};
+  AttachmentViews implicit_attachments_;
   uint32_t target_width_{}, target_height_{};
 #if !defined(NDEBUG)
   std::vector<ImageFormat> color_formats_;
-  std::vector<std::pair<IImage *, uint32_t>> attachment_mips_;
+  std::vector<std::tuple<IImage *, uint32_t, uint32_t>> attachments_;
   ImageFormat depth_format_{IMAGE_FORMAT_UNKNOWN};
 #endif
   std::vector<IMetalBindingVersion *> groups_;

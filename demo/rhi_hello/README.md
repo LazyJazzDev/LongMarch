@@ -61,10 +61,17 @@ commands->CmdUploadImage(texture.Get(), level2, level2_pitch, 2);     // 单级
 commands->CmdGenerateMipmaps(texture.Get());                          // 从第 0 级生成后续全部级别
 commands->CmdGenerateMipmaps(texture.Get(), 2, 3);                    // 读取第 2 级，生成第 3、4 级
 ObjPtr<IDownloadToken> result = commands->CmdDownloadImage(texture.Get(), {0, 0, 0, 0, 3});
-group->BindResource(0, ImageView{texture.Get(), 2, 3});                 // 采样第 2～4 级
+group->BindResource(0, texture.Get(), {2, 3});                        // 采样第 2～4 级
+// 对常用范围可创建设备视图并在多个绑定组中复用。
+ObjPtr<IImageView> view = device->CreateImageView(
+    texture.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {2, 3}});
+if (!view || !group->BindResource(0, view.Get()))
+  return false;
 ```
 
-`ImageView::mip_count = 0` 对采样绑定表示剩余全部级别，对存储绑定表示单级；存储绑定只能选择一级。旧的 `IImage*` 绑定继续有效，采样时可见整条链，存储时选择第 0 级。着色器 LOD 0 相对于视图的 `base_mip`。绑定组保存已解析范围，修改绑定组不会改变已录制命令。
+`ImageSubresourceRange::mip_count = 0` 对采样绑定表示剩余全部级别，对存储绑定表示单级。存储视图只能选择一级。着色器 LOD 0 相对于视图的 `base_mip`。原先传入 `ImageView{image, base_mip, mip_count}` 的地方改为 `BindResource(binding, image, {base_mip, mip_count})`，或传入显式创建的 `IImageView *`。
+
+`IImageView` 持有底层图像。直接绑定 `IImage *` 时，后端按槽位类型创建视图。绑定组保留视图，`CmdBindGroup` 捕获当前版本，后续换绑不会改变已录制命令。颜色和深度模板附件可以只指定 `.view`，命令上下文会保留所用视图。清除指定 mip 时调用 `CmdClearImage(image, {base_mip, mip_count}, value)`。
 
 采样器可独立设置 `min_filter`、`mag_filter`、`mip_filter`，`address_u/v/w`，`min_lod`、`max_lod`、`mip_lod_bias` 和 `max_anisotropy`。单个 filter 参数的构造函数直接设置三项过滤字段；默认均为 LINEAR，不再提供 `.filter` 字段或 INHERIT 值。各向异性大于 1 时三个过滤参数须为 LINEAR。
 
@@ -97,8 +104,8 @@ sampling.compare_op = COMPARE_LESS_EQUAL;
 
 `compare_enable` 默认为 false；`compare_op` 默认为 LESS_EQUAL。比较方向为 shader 参考值与纹理深度的比较，八种运算（包括 NEVER / ALWAYS）均可显式选择。Shader 使用 `RHI_COMPARISON_SAMPLER(group, binding, name)` 或其 `_ARRAY` 版本声明 `SamplerComparisonState`，配合 `SampleCmpLevelZero`；C++ 绑定仍为 `BINDING_SAMPLER`。普通 `RHI_SAMPLER` 配合关闭比较的采样器，比较声明配合开启比较的采样器，调用方应保持一致。
 
-`IMAGE_FORMAT_D32_SFLOAT` 支持作为 `BINDING_TEXTURE2D`，不能作为存储纹理。用作深度附件时，着色器视图不能包含第 0 级。若纹理有多个 mip，可在渲染开始前或渲染中绑定 `ImageView{depth.Get(), 1, 1}`，仅访问第 1 级。采样第 0 级前须先结束深度 pass。Metal 比较采样要求 Apple3 或 Mac2 GPU family，需在 Metal 设备上验证。Shader 翻译代码变化会更新离线缓存 ABI，外部移动应用需要重新准备 shader bundle。
+`IMAGE_FORMAT_D32_SFLOAT` 支持作为 `BINDING_TEXTURE2D`，不能作为存储纹理。用作深度附件时，着色器视图不能包含第 0 级。若纹理有多个 mip，可在渲染开始前或渲染中绑定 `group->BindResource(0, depth.Get(), {1, 1})`，仅访问第 1 级。采样第 0 级前须先结束深度 pass。Metal 比较采样要求 Apple3 或 Mac2 GPU family，需在 Metal 设备上验证。Shader 翻译代码变化会更新离线缓存 ABI，外部移动应用需要重新准备 shader bundle。
 
-Vulkan 图像缓存自己的绑定视图。原生默认类型覆盖全部层时，兼容的 mip 0 视图复用附件视图，其他单级视图按 mip 索引，完整链使用独立槽位。其余视图按类型、mip 和层范围缓存，同一范围的 Cube、CubeArray 和 2DArray 可以同时使用。BindingVersion 保留图像引用，保证已录制命令继续使用原视图。调用方应串行化同一图像上的 BindResource 和 CmdBeginRendering 操作，缓存内部不加锁。
+频繁复用同一范围时，建议创建一次显式视图并重复绑定。普通图像不持有视图。Vulkan 传统渲染路径会在附件视图释放前销毁引用它的 framebuffer。
 
 所有构建都会检查图像形状、传输的 mip 与切片边界、绑定槽位和图像视图的维度及 mip 范围。Debug 还会检查采样器参数、附件同时采样等错误。Release 调用方仍须保证设备归属、行跨度和调用顺序正确。

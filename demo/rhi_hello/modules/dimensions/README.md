@@ -16,7 +16,7 @@
 
 绑定组保留所绑定的视图。命令在 `CmdBindGroup` 时捕获当前绑定版本，在 `CmdBeginRendering` 时保留附件。前端可以随后释放句柄或更改绑定。批量绑定失败时原有绑定保持不变。放弃未提交的录制会解除对应引用。已提交的录制会保留资源直到执行完成并退役。设备仍需由调用方保持存活。
 
-旧的 `IImage *` 和 `ImageView{image, base_mip, mip_count, base_layer, layer_count}` 绑定入口仍可使用，形状和用途由绑定槽推断。高频重复使用的非默认范围建议在初始化时创建一次 `IImageView` 并复用。交换链帧仅使用默认颜色附件入口，不接受自定义视图。
+`BindResource(binding, image)` 和 `BindResource(binding, image, range)` 根据槽位推断形状与用途，创建 `IImageView` 后再绑定。原来使用 `ImageView{image, base_mip, mip_count, base_layer, layer_count}` 的地方改为分别传入图像和 `ImageSubresourceRange`。需要不同范围的数组槽可传入 `std::vector<IImageView *>`。普通图像不缓存原生视图。高频使用的范围可以预建视图并复用，未指定视图的普通附件由命令上下文在本次录制内复用。交换链帧仅使用默认颜色附件入口，不接受自定义视图。
 
 | 资源类型 | 视图要求 | C++ BindingType | Slang 宏 | 采样坐标 |
 | --- | --- | --- | --- | --- |
@@ -68,7 +68,7 @@ if (!group->BindResource(2, volume.Get()))
 
 - `CmdUploadImage(image, data, row_pitch, mip_level, slice)` 每次上传指定 mip 的完整 XY 平面，行跨度以字节计，允许行尾填充。默认 mip 和 slice 都是 0。传入数据必须覆盖所有行，函数会立即复制输入。
 - `CmdDownloadImage(image, {x, y, width, height, mip_level, slice})` 读回一个平面内的矩形。提交成功并等待 GPU 完成后再用 `CopyTo` 取出紧密排列的行。录制失败时放弃该上下文。
-- `mip_levels = 0` 只分配完整链。立方体和数组仅缩小 XY，体纹理还将深度缩小为 `max(1, depth >> mip)`。可用 `ImageMipDesc` 查询当前层级。手动填充所有会被采样的层级，或通过 `ImageView` 限定访问范围。自动生成 mip 和深度附件仍限单层二维资源。
+- `mip_levels = 0` 只分配完整链。立方体和数组仅缩小 XY，体纹理还将深度缩小为 `max(1, depth >> mip)`。可用 `ImageMipDesc` 查询当前层级。手动填充所有会被采样的层级，或通过 `IImageView` 限定访问范围。自动生成 mip 和深度附件仍限单层二维资源。
 
 ## 读写、视图和清除
 
@@ -78,7 +78,7 @@ if (!group->BindResource(2, volume.Get()))
 | 二维数组、Cube、CubeArray | `BINDING_RW_TEXTURE2DARRAY` | `RHI_RW_TEXTURE2DARRAY` | 单个 mip，可选连续层或面 |
 | 体纹理 | `BINDING_RW_TEXTURE3D` | `RHI_RW_TEXTURE3D` | 单个 mip 的完整体积，着色器按 XYZ 寻址 |
 
-`ImageView{image, base_mip, mip_count, base_layer, layer_count}` 的层号和 LOD 从视图起点重新计数。省略层数或填 0 选到末层。采样时省略 mip 数选到末级，读写和清除默认选一级。清除允许显式指定多级。三维纹理只有一个数组层，Z 不受层范围控制。
+使用 `ImageSubresourceRange{base_mip, mip_count, base_layer, layer_count}` 指定视图范围。着色器的层号和 LOD 从视图起点重新计数。省略层数或填 0 选到末层。采样时省略 mip 数选到末级，读写和清除默认选一级。清除允许显式指定多级。三维纹理只有一个数组层，Z 不受层范围控制。
 
 Cube 和 CubeArray 都按 +X、−X、+Y、−Y、+Z、−Z 的顺序排列每组六个面。绑定任意单层或单面时可使用 `Texture2D` 或 `RWTexture2D`，着色器直接使用二维坐标。显式指定 `layer_count = 1`，只有最后一层可以省略层数。要在着色器中按层号寻址，使用 `Texture2DArray` 或 `RWTexture2DArray`。
 
@@ -101,11 +101,11 @@ void Main(uint3 id : SV_DispatchThreadID) {
 }
 ~~~
 
-`CmdClearImage(image, value)` 清除 mip 0 的所有层、面或 Z 切片。按范围清除使用同一个 `ImageView`。渲染附件每次选择一个 mip 的单层或单面，可将同图不同层同时设为多个颜色输出。附件按所选 mip 的尺寸匹配。3D 纹理支持独立清除和计算写入，不能作为颜色附件。
+`CmdClearImage(image, value)` 清除 mip 0 的所有层、面或 Z 切片。按范围清除使用 `CmdClearImage(image, range, value)`，可一次选择多个 mip。渲染附件每次选择一个 mip 的单层或单面，可将同图不同层同时设为多个颜色输出。附件按所选 mip 的尺寸匹配。3D 纹理支持独立清除和计算写入，不能作为颜色附件。
 
 ~~~cpp
 // 只清除第 2、3 层，不会改变其他层。
-if (!commands->CmdClearImage(ImageView{array, 1, 1, 2, 2}, {0.f, 0.f, 0.f, 1.f}))
+if (!commands->CmdClearImage(array, {1, 1, 2, 2}, {0.f, 0.f, 0.f, 1.f}))
   return false;
 ObjPtr<IImageView> output = device->CreateImageView(
     cube, {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {1, 1, 4, 1}});
@@ -123,8 +123,7 @@ return commands->CmdEndRendering();
 
 - 颜色附件的 `view` 与 `color_attachment`、额外的 mip 或 slice 偏移互斥。深度模板附件同样从 `view` 或 `image` 二选一，只能使用单层二维图的第 0 级。
 - 图像格式及设备能力决定可用的存储写入和颜色附件。检查创建、绑定和录制的返回值。使用参数缓冲区 Tier 1 的 macOS 设备不支持存储纹理绑定，iOS 目标使用独立的可写纹理槽位。
-- 同一次计算可读取和写入同一 mip 的不同数组层。写视图不得与其他访问范围重叠。图形绘制时不要把活动颜色附件所在的 mip 同时绑定给着色器，即使选择了不同的层。可以采样同一图像的其他 mip。
-- 对同一张图像的 `BindResource` 和 `CmdBeginRendering` 调用要在 CPU 上串行执行，创建视图可能更新图像内部缓存。
+- 同一次计算可读取和写入同一 mip 的不同数组层。写视图不得与其他访问范围重叠。绘制时可以采样同一图像的其他 mip 或同一 mip 的其他层。着色器视图不能包含正在写入的附件子资源。
 
 ## 为什么用一个 slice 参数
 
@@ -149,7 +148,7 @@ return commands->CmdEndRendering();
 
 D3D12 和 Vulkan 共用四级状态追踪。整图状态一致时只存一份，局部修改后按 mip 和平面拆分。每个 mip 只在层状态不同时分出连续区间，区间过多才将该行展开成稠密数组。相邻区间会合并，状态趋同时逐级收回。体纹理同一 mip 的 Z 切片共用布局。重复写入同一子资源时仍保留必要的访问依赖。
 
-首次使用按实际提交顺序判断。Vulkan 将初始布局转换放在当前提交的前置命令缓冲区。D3D12 在当前队列执行必要的元数据初始化，Compute 无法初始化的非 UAV 渲染目标和深度模板图像统一交给 Assist，Compute 在 GPU 上等待其信号。详见[队列约定](../../../../docs/rhi-queues.md#image-state-and-first-use)。
+首次使用按实际提交顺序判断。Vulkan 将初始布局转换放在当前提交的前置命令缓冲区。D3D12 在首次完整覆盖所有子资源时跳过额外的元数据初始化。仍需初始化时优先使用当前队列，Compute 无法处理的图像交给 Assist，Compute 在 GPU 上等待其信号。详见[队列约定](../../../../docs/rhi-queues.md#image-state-and-first-use)。
 
 Vulkan 数组各层首次上传使用 GENERAL，互不重叠的切片可乱序写入。体纹理按递增 Z 上传完整 XY 平面时复用传输布局。进入渲染作用域前将附件转换到目标布局，恢复其他待采样纹理的 GENERAL 布局，允许在作用域内首次绑定。
 

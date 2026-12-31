@@ -73,8 +73,8 @@ bool D3D12SwapChainImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
 }
 
-ImageInitialization D3D12SwapChainImageImpl::PendingInitialization() const {
-  return {};
+bool D3D12SwapChainImageImpl::NeedsInitialization() const {
+  return false;
 }
 
 void D3D12SwapChainImageImpl::MarkInitialized() {
@@ -88,6 +88,4 @@ ID3D12Resource *D3D12SwapChainImageImpl::NativeImage() const {
   return image_;
 }
 
-void D3D12SwapChainImageImpl::MarkAssistInitialization(uint64_t) {
-}
 }  // namespace grassland::rhi::backend::d3d12

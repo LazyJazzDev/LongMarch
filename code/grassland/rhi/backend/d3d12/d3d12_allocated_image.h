@@ -17,28 +17,30 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   static IImage *Create(ID3D12Device *device, const ImageDesc &desc);
   ~D3D12AllocatedImageImpl() override;
   bool IsValid() const override;
-  bool SupportsQueue(const ID3D12Queue *queue) const override;
-  const ImageDesc &GetDesc() const override;
-  D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
-  bool SupportsStorage() const override;
-  ImageInitialization PendingInitialization() const override;
-  void MarkInitialized() override;
-  const void *DeviceIdentity() const override;
-  ID3D12Resource *NativeImage() const override;
-  void MarkAssistInitialization(uint64_t value) override;
 
  private:
   D3D12AllocatedImageImpl(ID3D12Device *device,
                           ImageDesc desc,
                           ComPtr<ID3D12Resource> image,
-                          ComPtr<D3D12MA::Allocation> allocation,
-                          ObjectPtr<D3D12DescriptorPool::Lease> attachment);
+                          ComPtr<D3D12MA::Allocation> allocation);
   ComPtr<D3D12MA::Allocation> allocation_;
   ComPtr<ID3D12Resource> image_;
 
   ImageDesc desc_{};
-  ImageInitialization initialization_{};
-  ObjectPtr<D3D12DescriptorPool::Lease> attachment_{};
+  bool needs_initialization_{};
   const void *device_{};
+
+ public:
+  bool SupportsQueue(const ID3D12Queue *queue) const override;
+
+  const ImageDesc &GetDesc() const override;
+
+  bool SupportsStorage() const override;
+  bool NeedsInitialization() const override;
+  void MarkInitialized() override;
+
+  const void *DeviceIdentity() const override;
+
+  ID3D12Resource *NativeImage() const override;
 };
 }  // namespace grassland::rhi::backend::d3d12

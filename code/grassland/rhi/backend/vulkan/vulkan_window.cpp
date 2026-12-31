@@ -225,7 +225,7 @@ ObjectPtr<IVulkanImage> VulkanWindowImpl::AcquireNativeFrame() {
     return {};
   }
   return ObjectPtr<IVulkanImage>::Adopt(
-      IVulkanSwapChainImage::Create(desc_, this, images_[current_image_], image_views_[current_image_].Attachment()));
+      IVulkanSwapChainImage::Create(desc_, this, images_[current_image_], image_views_[current_image_]));
 }
 
 VkSemaphore VulkanWindowImpl::RenderSemaphore() const {
@@ -296,9 +296,13 @@ PresentMode VulkanWindowImpl::GetPresentMode() const {
 }
 
 void VulkanWindowImpl::DestroySwapchain() {
-  if (auto pool = device_->RenderTargets())
-    for (const auto &views : image_views_)
-      pool->Retire(views.Attachment());
+  for (auto view : image_views_) {
+    if (!view)
+      continue;
+    if (auto pool = device_->RenderTargets())
+      pool->Retire(view);
+    vkDestroyImageView(device_->NativeDevice(), view, nullptr);
+  }
   image_views_.clear();
   // Main queue idle covers submitted waits; acquisition itself is a presentation-engine operation.
   for (auto &sync : acquire_sync_) {
@@ -413,7 +417,10 @@ bool VulkanWindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
     return false;
   image_views_.resize(images_.size());
   for (size_t i = 0; i < images_.size(); ++i) {
-    if (!image_views_[i].Initialize(device, images_[i], image_format, false))
+    image_views_[i] = CreateNativeImageView(device, images_[i], image_format,
+                                            {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_COLOR_ATTACHMENT, {0, 1, 0, 1}},
+                                            VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!image_views_[i])
       return false;
   }
   acquire_sync_.resize(images_.size() + 1);

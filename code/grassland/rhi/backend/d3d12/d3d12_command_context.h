@@ -1,9 +1,9 @@
 #pragma once
 #include <array>
-#include <memory>
 #include <unordered_map>
 #include <vector>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/d3d12/d3d12_binding_group.h"
@@ -30,7 +30,7 @@ class ID3D12CommandContext : public IObject {
   virtual void MarkSubmitted() = 0;
   virtual bool WasSubmitted() const = 0;
   virtual void UpdatePresentedImages() = 0;
-  virtual SubmitResult SubmitNative(const SubmitInfo &info, Event signal) = 0;
+  virtual SubmitResult SubmitNative(SubmitInfo &info, Event signal) = 0;
   virtual SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) = 0;
 };
 
@@ -95,10 +95,10 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(const ImageView &view, const ClearValue &value) override;
+  bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
-  SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
+  SubmitResult SubmitNative(SubmitInfo &info, Event signal) override;
   SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) override;
 
  private:
@@ -114,9 +114,9 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  D3D12_CPU_DESCRIPTOR_HANDLE ColorView(ID3D12Image *image, const ImageDesc &desc, const ImageView &view, UINT slot);
   bool ClearColor(ID3D12Image *image,
-                  const ImageView &view,
+                  const ImageDesc &desc,
+                  const ImageSubresourceRange &view,
                   const ClearColorValue &value,
                   D3D12_CPU_DESCRIPTOR_HANDLE target = {});
   bool PrepareGroups();
@@ -131,7 +131,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<BoundGroup> groups_;
-  ObjectPtr<D3D12DescriptorPool::Lease> color_views_;
+  AttachmentViews implicit_attachments_;
+  ObjectPtr<D3D12DescriptorPool::Lease> clear_rtv_;
   ObjectPtr<D3D12DescriptorPool::Lease> clear_views_;
   std::array<D3D12TransientDescriptorPool::Lease *, 2> descriptor_pages_{};
   std::array<uint32_t, 2> descriptor_used_{};
@@ -149,20 +150,20 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
-  bool PrepareImageInitialization();
+  bool PrepareImageInitialization(SubmitInfo &info);
+  void DiscardImage(ID3D12Image *image);
   bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
   void TransitionImage(ID3D12Image *image,
                        D3D12_BARRIER_ACCESS access,
                        const ImageSubresourceRange &range,
                        bool initializes_view = false);
-  std::unordered_map<ID3D12Resource *, D3D12_RESOURCE_STATES> buffer_states_;
+  std::unordered_map<ID3D12Resource *, ResourceAccess> buffer_states_;
   std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
   std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
-
   ComPtr<ID3D12GraphicsCommandList7> enhanced_list_;
 
   struct PendingImage {
@@ -171,9 +172,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<PendingImage> pending_images_;
-  std::vector<ID3D12Image *> assist_initializations_;
-  ComPtr<ID3D12CommandAllocator> init_allocator_;
-  ComPtr<ID3D12GraphicsCommandList> init_list_;
+  ObjectPtr<D3D12CommandContextImpl> init_commands_;
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
   bool reusable_{};

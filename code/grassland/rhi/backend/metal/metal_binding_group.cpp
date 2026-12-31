@@ -145,28 +145,20 @@ bool MetalBindingVersionImpl::Write(size_t b, uint32_t first, const std::vector<
   return true;
 }
 
-bool MetalBindingVersionImpl::Write(size_t b, uint32_t first, const std::vector<ImageBinding> &values) {
-  auto desc = BindingViewDesc(layout_.bindings[b].type);
-  std::vector<NS::SharedPtr<MTL::Texture>> views;
-  views.reserve(values.size());
-  for (const auto &view : values) {
-    if (view.object) {
-      auto native = rhi::QueryInterfacePtr<IMetalImageView>(view.object.Get());
-      if (!native || native->Owner() != device_)
-        return false;
-      views.push_back(NS::RetainPtr(native->NativeTexture()));
-    } else {
-      desc.range = {view.base_mip, view.mip_count, view.base_layer, view.layer_count};
-      views.push_back(CreateMetalTextureView(device_, view.image, desc));
-    }
-    if (!views.back())
+bool MetalBindingVersionImpl::Write(size_t b, uint32_t first, const std::vector<IImageView *> &values) {
+  std::vector<MTL::Texture *> textures;
+  textures.reserve(values.size());
+  for (auto *view : values) {
+    auto native = rhi::QueryInterfacePtr<IMetalImageView>(view);
+    if (!native || native->Owner() != device_)
       return false;
+    textures.push_back(native->NativeTexture());
   }
-  const bool discrete = discrete_storage_ && desc.usage == IMAGE_VIEW_USAGE_STORAGE;
+  const bool discrete = discrete_storage_ && IsStorageImageBinding(layout_.bindings[b].type);
   for (size_t i = 0; i < values.size(); ++i) {
     if (!discrete)
-      encoder_->setTexture(views[i].get(), offsets_[b] + first + i);
-    native_views_[b][first + i] = std::move(views[i]);
+      encoder_->setTexture(textures[i], offsets_[b] + first + i);
+    native_views_[b][first + i] = textures[i];
   }
   UpdateBindingReferences(references_[b], first, values);
   return true;
@@ -198,20 +190,14 @@ bool MetalBindingVersionImpl::Write(size_t b,
 }
 
 #if !defined(NDEBUG)
-IImage *BoundImage(IObject *reference) {
-  if (auto view = rhi::QueryInterfacePtr<IImageView>(reference))
-    return view->BorrowedImage();
-  return rhi::QueryInterfacePtr<IImage>(reference).Get();
-}
-
-bool MetalBindingVersionImpl::UsesImageMip(IImage *image, uint32_t mip) const {
+bool MetalBindingVersionImpl::UsesImageSubresource(IImage *image, uint32_t mip, uint32_t layer) const {
   for (size_t b = 0; b < native_views_.size(); ++b) {
     for (size_t i = 0; i < native_views_[b].size(); ++i) {
-      if (BoundImage(references_[b][i].Get()) != image)
+      auto view = rhi::QueryInterfacePtr<IImageView>(references_[b][i].Get());
+      if (!view || view->BorrowedImage() != image)
         continue;
-      const auto &view = native_views_[b][i];
-      const auto base = view->parentRelativeLevel();
-      if (mip >= base && mip - base < view->mipmapLevelCount())
+      const auto &range = view->GetDesc().range;
+      if (ImageRangeContains(range, mip, layer))
         return true;
     }
   }
@@ -222,7 +208,7 @@ bool MetalBindingVersionImpl::UsesImageMip(IImage *image, uint32_t mip) const {
 MTL::Resource *MetalBindingVersionImpl::BoundResource(size_t binding, size_t element) const {
   // Use the exact texture encoded in the argument buffer, including mip and layer restrictions.
   if (!native_views_[binding].empty())
-    return native_views_[binding][element].get();
+    return native_views_[binding][element];
   auto resource = references_[binding][element].Get();
   if (layout_.bindings[binding].type == BINDING_ACCELERATION_STRUCTURE)
     return rhi::QueryInterfacePtr<IMetalTopLevelAccelerationStructure>(resource)->NativeStructure();
@@ -248,7 +234,7 @@ void MetalBindingVersionImpl::Bind(MTL::RenderCommandEncoder *encoder, uint32_t 
     // SPIRV-Cross emits discrete writable textures only for our iOS target.
     if (writable && !native_views_[b].empty() && discrete_storage_) {
       for (uint32_t i = 0; i < desc.count; ++i) {
-        auto texture = native_views_[b][i].get();
+        auto texture = native_views_[b][i];
         if (stages & MTL::RenderStageVertex)
           encoder->setVertexTexture(texture, offsets_[b] + i);
         if (stages & MTL::RenderStageFragment)
@@ -273,7 +259,7 @@ void MetalBindingVersionImpl::Bind(MTL::ComputeCommandEncoder *encoder, uint32_t
     const bool writable = WritableBinding(desc.type);
     if (writable && !native_views_[b].empty() && discrete_storage_) {
       for (uint32_t i = 0; i < desc.count; ++i)
-        encoder->setTexture(native_views_[b][i].get(), offsets_[b] + i);
+        encoder->setTexture(native_views_[b][i], offsets_[b] + i);
     }
     MTL::ResourceUsage usage = MTL::ResourceUsageRead;
     if (writable)
@@ -358,15 +344,8 @@ bool MetalBindingGroupImpl::BindResource(uint32_t binding,
   return WriteBinding(version_, binding_index, first_element, values);
 }
 
-bool MetalBindingGroupImpl::BindResource(uint32_t binding,
-                                         const std::vector<ImageView> &images,
-                                         uint32_t first_element) {
-  size_t binding_index;
-  const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
-  if (!desc)
-    return false;
-  auto values = ResolveImageBindings(images, desc->type);
-  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+IImageView *MetalBindingGroupImpl::CreateBindingView(IImage *image, const ImageViewDesc &desc) const {
+  return MetalImageViewImpl::Create(device_, image, desc);
 }
 
 bool MetalBindingGroupImpl::BindResource(uint32_t binding,
@@ -374,10 +353,8 @@ bool MetalBindingGroupImpl::BindResource(uint32_t binding,
                                          uint32_t first_element) {
   size_t binding_index;
   const auto *desc = FindBinding(layout_, binding, first_element, images.size(), binding_index);
-  if (!desc)
-    return false;
-  auto values = ResolveImageBindings(images, desc->type);
-  return !values.empty() && WriteBinding(version_, binding_index, first_element, values);
+  return desc && ValidateImageBindings(images, desc->type) &&
+         WriteBinding(version_, binding_index, first_element, images);
 }
 
 bool MetalBindingGroupImpl::BindResource(uint32_t binding,

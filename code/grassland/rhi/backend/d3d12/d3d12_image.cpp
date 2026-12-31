@@ -41,7 +41,7 @@ ObjectPtr<D3D12DescriptorPool::Lease> ID3D12Image::CreateAttachmentView(ID3D12De
   return lease;
 }
 
-D3D12_RENDER_TARGET_VIEW_DESC ColorImageView(const ImageDesc &image, const ImageView &view) {
+D3D12_RENDER_TARGET_VIEW_DESC ColorImageView(const ImageDesc &image, const ImageSubresourceRange &view) {
   D3D12_RENDER_TARGET_VIEW_DESC rtv{};
   rtv.Format = NativeImageFormat(image.format);
   if (IsSingleLayer2D(image)) {
@@ -57,6 +57,7 @@ D3D12_RENDER_TARGET_VIEW_DESC ColorImageView(const ImageDesc &image, const Image
   return rtv;
 }
 
+namespace {
 bool SupportsShaderImageView(ID3D12Device *device, ID3D12Image *image, ImageFormat format, ImageViewUsage usage) {
   if (usage == IMAGE_VIEW_USAGE_STORAGE)
     return image->SupportsStorage();
@@ -98,13 +99,13 @@ void WriteShaderImageView(ID3D12Device *device,
   device->NativeDevice()->CreateShaderResourceView(image->NativeImage(), &srv, target);
 }
 
+}  // namespace
+
 D3D12ImageViewImpl::D3D12ImageViewImpl(IImage *image,
                                        const ImageViewDesc &desc,
-                                       D3D12_CPU_DESCRIPTOR_HANDLE handle,
                                        ObjectPtr<D3D12DescriptorPool::Lease> lease)
     : image_(ObjectPtr<IImage>::Retain(image)),
       desc_(desc),
-      handle_(handle),
       lease_(std::move(lease)) {
 }
 
@@ -117,32 +118,27 @@ rhi::IImageView *D3D12ImageViewImpl::Create(ID3D12Device *device, IImage *image,
   const auto &source = image->GetDesc();
   const auto &range = desc.range;
   ObjectPtr<D3D12DescriptorPool::Lease> lease;
-  D3D12_CPU_DESCRIPTOR_HANDLE handle{};
-  if (desc.usage == IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT ||
-      (desc.usage == IMAGE_VIEW_USAGE_COLOR_ATTACHMENT && IsSingleLayer2D(source) && !range.base_mip)) {
-    // Default RTV/DSV leases are already owned by the retained image.
-    handle = native->AttachmentView();
+  if (desc.usage == IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT) {
+    lease = ID3D12Image::CreateAttachmentView(device, native->NativeImage());
+    if (!lease)
+      return nullptr;
   } else if (desc.usage == IMAGE_VIEW_USAGE_COLOR_ATTACHMENT) {
     if (!(native->NativeImage()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
       return nullptr;
     lease = device->RTVPool().Acquire(1);
     if (!lease)
       return nullptr;
-    handle = lease->CPU();
-    const auto rtv = ColorImageView(source, {image, range.base_mip, 1, range.base_layer, 1});
-    device->NativeDevice()->CreateRenderTargetView(native->NativeImage(), &rtv, handle);
+    const auto rtv = ColorImageView(source, range);
+    device->NativeDevice()->CreateRenderTargetView(native->NativeImage(), &rtv, lease->CPU());
   } else {
     if (!SupportsShaderImageView(device, native.Get(), source.format, desc.usage))
       return nullptr;
     lease = device->ResourceDescriptorStorage().Acquire(1);
     if (!lease)
       return nullptr;
-    handle = lease->CPU();
-    WriteShaderImageView(device, native.Get(), source, desc, handle);
+    WriteShaderImageView(device, native.Get(), source, desc, lease->CPU());
   }
-  if (!handle.ptr)
-    return nullptr;
-  return new D3D12ImageViewImpl(image, desc, handle, std::move(lease));
+  return new D3D12ImageViewImpl(image, desc, std::move(lease));
 }
 
 IImage *D3D12ImageViewImpl::BorrowedImage() const {
@@ -154,7 +150,7 @@ const ImageViewDesc &D3D12ImageViewImpl::GetDesc() const {
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12ImageViewImpl::Descriptor() const {
-  return handle_;
+  return lease_->CPU();
 }
 
 }  // namespace grassland::rhi::backend::d3d12

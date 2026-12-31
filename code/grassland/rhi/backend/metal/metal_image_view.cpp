@@ -24,6 +24,7 @@ bool SupportsCubeArray(MTL::Device *device) {
   return device->supportsFamily(MTL::GPUFamilyApple4) || device->supportsFamily(MTL::GPUFamilyMac1);
 }
 
+namespace {
 NS::SharedPtr<MTL::Texture> CreateMetalTextureView(IMetalDevice *device, IImage *image, const ImageViewDesc &desc) {
   auto native = rhi::QueryInterfacePtr<IMetalImage>(image);
   if (!native || native->DeviceIdentity() != device || rhi::QueryInterfacePtr<IMetalSwapChainImage>(image) ||
@@ -40,6 +41,7 @@ NS::SharedPtr<MTL::Texture> CreateMetalTextureView(IMetalDevice *device, IImage 
                                                  NS::Range::Make(range.base_mip, range.mip_count),
                                                  NS::Range::Make(range.base_layer, range.layer_count)));
 }
+}  // namespace
 
 MetalImageViewImpl::MetalImageViewImpl(IMetalDevice *device,
                                        IImage *image,
