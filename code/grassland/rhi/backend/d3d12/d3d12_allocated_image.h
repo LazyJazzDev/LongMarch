@@ -22,31 +22,18 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   D3D12AllocatedImageImpl(ID3D12Device *device,
                           ImageDesc desc,
                           ComPtr<ID3D12Resource> image,
-                          ComPtr<D3D12MA::Allocation> allocation,
-                          ObjectPtr<D3D12DescriptorPool::Lease> attachment);
+                          ComPtr<D3D12MA::Allocation> allocation);
   ComPtr<D3D12MA::Allocation> allocation_;
   ComPtr<ID3D12Resource> image_;
 
-  void InitializeImage(ImageDesc desc, ID3D12Queue *queue = nullptr);
+  ImageDesc desc_{};
+  bool needs_initialization_{};
+  const void *device_{};
 
  public:
   bool SupportsQueue(const ID3D12Queue *queue) const override;
 
   const ImageDesc &GetDesc() const override;
-
- private:
-  ImageDesc desc_{};
-  bool needs_initialization_{};
-  ID3D12Queue *queue_{};
-
-  void InitializeD3D12Image(ImageDesc desc,
-                            const void *device,
-                            ID3D12Resource *image,
-                            ObjectPtr<D3D12DescriptorPool::Lease> attachment,
-                            ID3D12Queue *queue = nullptr);
-
- public:
-  D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const override;
 
   bool SupportsStorage() const override;
   bool NeedsInitialization() const override;
@@ -55,9 +42,5 @@ class D3D12AllocatedImageImpl final : public Object<rhi::IImage, ID3D12Image> {
   const void *DeviceIdentity() const override;
 
   ID3D12Resource *NativeImage() const override;
-
- private:
-  ObjectPtr<D3D12DescriptorPool::Lease> attachment_{};
-  const void *device_{};
 };
 }  // namespace grassland::rhi::backend::d3d12

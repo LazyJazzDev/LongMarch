@@ -2,6 +2,7 @@
 #include <array>
 
 #include "grassland/rhi/rhi_acceleration_structure.h"
+#include "grassland/rhi/rhi_binding_group.h"
 #include "grassland/rhi/rhi_download_token.h"
 #include "grassland/rhi/rhi_object.h"
 #include "grassland/rhi/rhi_ray_tracing_program.h"
@@ -29,6 +30,10 @@ struct ColorAttachmentInfo {
   AttachmentLoadOp load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp store_op{ATTACHMENT_STORE_OP_STORE};
   ClearColorValue clear_value{};
+  // Render to a single 2D mip.
+  uint32_t mip_level{};
+  // Alternatively provide a color view alone, with no image or mip override.
+  IImageView *view{};
 };
 
 struct DepthStencilAttachmentInfo {
@@ -38,6 +43,8 @@ struct DepthStencilAttachmentInfo {
   AttachmentLoadOp stencil_load_op{ATTACHMENT_LOAD_OP_LOAD};
   AttachmentStoreOp stencil_store_op{ATTACHMENT_STORE_OP_STORE};
   ClearDepthStencilValue clear_value{1.0f, 0};
+  // Alternatively provide a depth/stencil view alone.
+  IImageView *view{};
 };
 
 struct RenderingInfo {
@@ -132,7 +139,10 @@ class ICommandContext : public IObject {
   // Clears color, or depth and stencil (if present), according to the image format.
   // Compute queues reject depth/stencil clears; color clears may be unavailable
   // for formats without native storage support. Main/Assist retain graphics clears.
-  virtual bool CmdClearImage(IImage *image, const ClearValue &value) = 0;
+  // Omitting the range clears mip zero.
+  // Zero counts select one mip and one layer. Color ranges may span multiple mips.
+  bool CmdClearImage(IImage *image, const ClearValue &value);
+  virtual bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) = 0;
   // Presents the target window's next image fixed at this call. Multiple windows
   // may be presented by one context; a preceding clear is not required.
   // Draw the latest UpdateImGui once onto a linear Rec.709 target (white = 1).

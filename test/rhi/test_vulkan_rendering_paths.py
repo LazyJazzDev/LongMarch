@@ -61,7 +61,8 @@ def check_path(executable, mode, directory):
     env["VK_LAYER_SETTINGS_PATH"] = str(directory)
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
     result = subprocess.run(
-        [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"],
+        [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
+         ":Backends/RhiImage.ExplicitView*/*:RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"],
         env=env, capture_output=True, timeout=120,
     )
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
@@ -79,6 +80,12 @@ def check_path(executable, mode, directory):
     for command in ("vkCreateRenderPass(", "vkCreateFramebuffer("):
         if bool(output.count(command)) != (mode == "fallback"):
             raise RuntimeError(f"{executable.name}/{mode}: unexpected {command} usage\n{output}")
+    ownership = "RhiVulkanImageView.BindingVersionsOwnDefaultAndMipViews"
+    trace = output.split(f"[ RUN      ] {ownership}", 1)[-1].split(f"[       OK ] {ownership}", 1)[0]
+    # Two independent full views, two single-level views and one intermediate range.
+    # Reusing the explicit full view across binding groups does not create another native view.
+    if trace.count("vkCreateImageView(") != 5 or trace.count("vkDestroyImageView(") != 5:
+        raise RuntimeError(f"Unexpected number of shader views\n{trace}")
     for command in ("vkCreateSwapchainKHR(", "vkAcquireNextImageKHR(", "vkQueuePresentKHR(",
                     "vkCreateWin32SurfaceKHR(", "vkCreateXlibSurfaceKHR(", "vkCreateXcbSurfaceKHR(",
                     "vkCreateWaylandSurfaceKHR(", "vkCreateMetalSurfaceEXT("):

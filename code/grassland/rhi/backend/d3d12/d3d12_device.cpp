@@ -259,6 +259,10 @@ rhi::IImage *D3D12DeviceImpl::CreateImage(const ImageDesc &desc) {
   return CreateD3D12AllocatedImage(this, desc);
 }
 
+rhi::IImageView *D3D12DeviceImpl::CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) {
+  return D3D12ImageViewImpl::Create(this, image, desc);
+}
+
 rhi::IBuffer *D3D12DeviceImpl::CreateBuffer(const BufferDesc &desc) {
   auto buffer = ObjectPtr<ID3D12AllocatedBuffer>::Adopt(ID3D12AllocatedBuffer::Create(this, desc));
   return rhi::QueryInterfacePtr<IBuffer>(buffer.Get()).Detach();

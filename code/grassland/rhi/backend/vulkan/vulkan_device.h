@@ -28,7 +28,8 @@ class IVulkanDevice : public IObject {
                                           VkPhysicalDevice physical_device,
                                           uint32_t api_version);
   virtual VkDevice NativeDevice() const = 0;
-  virtual VulkanRenderTargetPool &RenderTargets() = 0;
+  // Only present on devices using traditional render passes.
+  virtual VulkanRenderTargetPool *RenderTargets() = 0;
   virtual VulkanDescriptorPool &DescriptorPool() = 0;
   virtual const DeviceProcedures &Procedures() const = 0;
   virtual VmaAllocator Allocator() const = 0;
@@ -67,7 +68,7 @@ class VulkanDeviceImpl final : public Object<rhi::IDevice, IVulkanDevice> {
                                           uint32_t api_version);
   ~VulkanDeviceImpl() override;
   VkDevice NativeDevice() const;
-  VulkanRenderTargetPool &RenderTargets();
+  VulkanRenderTargetPool *RenderTargets() override;
   VulkanDescriptorPool &DescriptorPool();
   ISampler *CreateSampler(const SamplerDesc &desc = {}) override;
   IBindingGroup *CreateBindingGroup(const BindingLayoutDesc &layout) override;
@@ -82,6 +83,7 @@ class VulkanDeviceImpl final : public Object<rhi::IDevice, IVulkanDevice> {
   void ConfigureSharing(VkImageCreateInfo &info) const override;
   bool SupportsSwapchain() const;
   rhi::IImage *CreateImage(const ImageDesc &desc) override;
+  rhi::IImageView *CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) override;
   rhi::IBuffer *CreateBuffer(const BufferDesc &desc) override;
 
   int GetCUDADeviceIndex() const override {

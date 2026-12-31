@@ -1,7 +1,6 @@
 ﻿#pragma once
 #include "grassland/rhi/backend/backend_window.h"
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
 
 LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::vulkan::IVulkanWindow,
@@ -63,7 +62,7 @@ class VulkanWindowImpl final : public Object<rhi::IWindow, IVulkanWindow> {
   uint32_t current_sync_{};
   uint32_t current_image_{};
   std::vector<VkImage> images_;
-  std::vector<VulkanImageViews> image_views_;
+  std::vector<VkImageView> image_views_;
   std::vector<VkSemaphore> rendered_;
   std::vector<bool> initialized_images_;
   ImageDesc desc_;

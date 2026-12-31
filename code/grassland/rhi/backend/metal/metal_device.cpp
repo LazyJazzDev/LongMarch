@@ -18,6 +18,7 @@
 #include "grassland/rhi/backend/metal/metal_compute_program.h"
 #include "grassland/rhi/backend/metal/metal_core.h"
 #include "grassland/rhi/backend/metal/metal_diagnostics.h"
+#include "grassland/rhi/backend/metal/metal_image_view.h"
 #include "grassland/rhi/backend/metal/metal_program.h"
 #include "grassland/rhi/backend/metal/metal_queue.h"
 #include "grassland/rhi/backend/metal/metal_sampler.h"
@@ -106,6 +107,10 @@ rhi::ICUDATimeline *MetalDeviceImpl::CreateCUDATimeline() {
 
 rhi::IImage *MetalDeviceImpl::CreateImage(const ImageDesc &desc) {
   return CreateMetalAllocatedImage(this, desc);
+}
+
+rhi::IImageView *MetalDeviceImpl::CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) {
+  return MetalImageViewImpl::Create(this, image, desc);
 }
 
 IComputeProgram *MetalDeviceImpl::CreateComputeProgram(const ComputeProgramDesc &desc) {

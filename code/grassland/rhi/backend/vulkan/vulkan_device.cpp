@@ -208,8 +208,8 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
   if (!Check(vmaCreateAllocator(&memory, &device->allocator_), "Create VMA allocator"))
     return {};
   device->descriptor_pool_ = std::make_unique<VulkanDescriptorPool>(device->device_);
-  device->render_targets_ =
-      std::make_unique<VulkanRenderTargetPool>(device->device_, device->procedures_.CmdBeginRendering != nullptr);
+  if (!device->procedures_.CmdBeginRendering)
+    device->render_targets_ = std::make_unique<VulkanRenderTargetPool>(device->device_);
   device->physical_ = physical_device;
   device->swapchain_enabled_ = swapchain;
   std::array<std::shared_ptr<std::mutex>, 3> native_mutexes;
@@ -255,8 +255,8 @@ VulkanDescriptorPool &VulkanDeviceImpl::DescriptorPool() {
   return *descriptor_pool_;
 }
 
-VulkanRenderTargetPool &VulkanDeviceImpl::RenderTargets() {
-  return *render_targets_;
+VulkanRenderTargetPool *VulkanDeviceImpl::RenderTargets() {
+  return render_targets_.get();
 }
 
 VmaAllocator VulkanDeviceImpl::Allocator() const {
@@ -305,6 +305,10 @@ VulkanTemporalBufferPool &VulkanDeviceImpl::UploadPool() {
 
 rhi::IImage *VulkanDeviceImpl::CreateImage(const ImageDesc &desc) {
   return CreateVulkanAllocatedImage(this, desc);
+}
+
+rhi::IImageView *VulkanDeviceImpl::CreateImageView(rhi::IImage *image, const ImageViewDesc &desc) {
+  return VulkanImageViewImpl::Create(this, image, desc);
 }
 
 rhi::IBuffer *VulkanDeviceImpl::CreateBuffer(const BufferDesc &desc) {

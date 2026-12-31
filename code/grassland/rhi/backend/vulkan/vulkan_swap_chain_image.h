@@ -13,6 +13,7 @@ class IVulkanSwapChainImage : public IVulkanImage {
   static IVulkanSwapChainImage *Create(ImageDesc desc, IVulkanWindow *window, VkImage image, VkImageView attachment);
 
   virtual IVulkanWindow *Owner() const = 0;
+  virtual VkImageView AttachmentView() const = 0;
 };
 
 }  // namespace grassland::rhi::backend::vulkan
@@ -24,8 +25,8 @@ class VulkanSwapChainImageImpl final : public Object<rhi::IImage, IVulkanSwapCha
   ~VulkanSwapChainImageImpl() override;
   bool IsValid() const override;
   VkImage NativeImage() const override;
+  bool SupportsView(const ImageViewDesc &desc) const override;
   VkImageView AttachmentView() const override;
-  VkImageView BindingView(uint32_t base_mip = 0, uint32_t mip_count = 0) override;
   IVulkanWindow *Owner() const;
 
  private:

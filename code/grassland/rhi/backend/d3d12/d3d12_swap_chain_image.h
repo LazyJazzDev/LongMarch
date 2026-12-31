@@ -15,6 +15,7 @@ class ID3D12SwapChainImage : public ID3D12Image {
                                       uint64_t generation,
                                       ID3D12Resource *image,
                                       ObjectPtr<D3D12DescriptorPool::Lease> attachment);
+  virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const = 0;
   virtual HRESULT Present() = 0;
 };
 
