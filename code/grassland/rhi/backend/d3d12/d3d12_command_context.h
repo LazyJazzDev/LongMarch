@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/d3d12/d3d12_binding_group.h"
@@ -90,7 +91,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
+  bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(SubmitInfo &info, Event signal) override;
@@ -109,8 +110,14 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  bool ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value);
+  bool ClearColor(ID3D12Image *image,
+                  const ImageDesc &desc,
+                  const ImageSubresourceRange &view,
+                  const ClearColorValue &value,
+                  D3D12_CPU_DESCRIPTOR_HANDLE target = {});
   bool PrepareGroups();
+  bool GrowDescriptorPage(size_t kind, uint64_t total);
+  void BindDescriptorHeaps();
 
   struct BoundGroup {
     ID3D12BindingVersion *version{};
@@ -120,6 +127,9 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<BoundGroup> groups_;
+  AttachmentViews implicit_attachments_;
+  ObjectPtr<D3D12DescriptorPool::Lease> clear_rtv_;
+  ObjectPtr<D3D12DescriptorPool::Lease> clear_views_;
   std::array<D3D12TransientDescriptorPool::Lease *, 2> descriptor_pages_{};
   std::array<uint32_t, 2> descriptor_used_{};
   bool tables_dirty_{};
@@ -171,8 +181,6 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) override;
 
  private:
-  bool PrepareRendering(const RenderingInfo &info);
-
   bool RenderingMatches(const IProgram *program) const;
 
   void InitializeCommandContext(ID3D12Queue *queue);

@@ -34,7 +34,7 @@ Any returns false. Timeline waits may precede the corresponding signal submissio
 ## First use of D3D12 images
 
 Creating an image submits no commands and never waits for GPU initialization.
-With the legacy resource barriers used here, [placed render targets and depth
+D3D12 uses Enhanced Barriers. [Placed render targets and depth
 textures](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#notes-on-the-required-resource-initialization)
 need metadata initialization. Committed textures and swapchain frames skip this
 step. Initial texel values are unspecified. Write contents before reading them.

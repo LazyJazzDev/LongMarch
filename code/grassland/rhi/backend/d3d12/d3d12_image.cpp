@@ -1,8 +1,18 @@
 #include "grassland/rhi/backend/d3d12/d3d12_image.h"
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
+#include "grassland/rhi/backend/d3d12/d3d12_swap_chain_image.h"
 
 namespace grassland::rhi::backend::d3d12 {
+
+D3D12_UNORDERED_ACCESS_VIEW_DESC StorageImageView(const ImageDesc &image, const ImageSubresourceRange &view) {
+  D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+  desc.Format = NativeImageFormat(image.format);
+  desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  desc.Texture2D.MipSlice = view.base_mip;
+  return desc;
+}
 
 ObjectPtr<D3D12DescriptorPool::Lease> ID3D12Image::CreateAttachmentView(ID3D12Device *device, ID3D12Resource *image) {
   const bool depth = (image->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
@@ -17,6 +27,96 @@ ObjectPtr<D3D12DescriptorPool::Lease> ID3D12Image::CreateAttachmentView(ID3D12De
   } else
     device->NativeDevice()->CreateRenderTargetView(image, nullptr, lease->CPU());
   return lease;
+}
+
+D3D12_RENDER_TARGET_VIEW_DESC ColorImageView(const ImageDesc &image, const ImageSubresourceRange &view) {
+  D3D12_RENDER_TARGET_VIEW_DESC rtv{};
+  rtv.Format = NativeImageFormat(image.format);
+  rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+  rtv.Texture2D.MipSlice = view.base_mip;
+  return rtv;
+}
+
+namespace {
+bool SupportsShaderImageView(ID3D12Device *device, ID3D12Image *image, ImageFormat format, ImageViewUsage usage) {
+  if (usage == IMAGE_VIEW_USAGE_STORAGE)
+    return image->SupportsStorage();
+  // D32 uses a typeless resource and an R32_FLOAT shader resource view.
+  const auto sampled_format = format == IMAGE_FORMAT_D32_SFLOAT ? IMAGE_FORMAT_R32_SFLOAT : format;
+  return device->GetPhysicalDevice().format_features[sampled_format].sampled;
+}
+
+void WriteShaderImageView(ID3D12Device *device,
+                          ID3D12Image *image,
+                          const ImageDesc &source,
+                          const ImageViewDesc &view,
+                          D3D12_CPU_DESCRIPTOR_HANDLE target) {
+  const auto &range = view.range;
+  if (view.usage == IMAGE_VIEW_USAGE_STORAGE) {
+    const auto uav = StorageImageView(source, range);
+    device->NativeDevice()->CreateUnorderedAccessView(image->NativeImage(), nullptr, &uav, target);
+    return;
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+  srv.Format = source.format == IMAGE_FORMAT_D32_SFLOAT ? DXGI_FORMAT_R32_FLOAT : NativeImageFormat(source.format);
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv.Texture2D = {range.base_mip, range.mip_count};
+  device->NativeDevice()->CreateShaderResourceView(image->NativeImage(), &srv, target);
+}
+
+}  // namespace
+
+D3D12ImageViewImpl::D3D12ImageViewImpl(IImage *image,
+                                       const ImageViewDesc &desc,
+                                       ObjectPtr<D3D12DescriptorPool::Lease> lease)
+    : image_(ObjectPtr<IImage>::Retain(image)),
+      desc_(desc),
+      lease_(std::move(lease)) {
+}
+
+rhi::IImageView *D3D12ImageViewImpl::Create(ID3D12Device *device, IImage *image, ImageViewDesc desc) {
+  auto native = rhi::QueryInterfacePtr<ID3D12Image>(image);
+  if (!native || native->DeviceIdentity() != device || rhi::QueryInterfacePtr<ID3D12SwapChainImage>(image) ||
+      !NormalizeImageView(image, desc))
+    return nullptr;
+
+  const auto &source = image->GetDesc();
+  const auto &range = desc.range;
+  ObjectPtr<D3D12DescriptorPool::Lease> lease;
+  if (desc.usage == IMAGE_VIEW_USAGE_DEPTH_STENCIL_ATTACHMENT) {
+    lease = ID3D12Image::CreateAttachmentView(device, native->NativeImage());
+    if (!lease)
+      return nullptr;
+  } else if (desc.usage == IMAGE_VIEW_USAGE_COLOR_ATTACHMENT) {
+    if (!(native->NativeImage()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+      return nullptr;
+    lease = device->RTVPool().Acquire(1);
+    if (!lease)
+      return nullptr;
+    const auto rtv = ColorImageView(source, range);
+    device->NativeDevice()->CreateRenderTargetView(native->NativeImage(), &rtv, lease->CPU());
+  } else {
+    if (!SupportsShaderImageView(device, native.Get(), source.format, desc.usage))
+      return nullptr;
+    lease = device->ResourceDescriptorStorage().Acquire(1);
+    if (!lease)
+      return nullptr;
+    WriteShaderImageView(device, native.Get(), source, desc, lease->CPU());
+  }
+  return new D3D12ImageViewImpl(image, desc, std::move(lease));
+}
+
+IImage *D3D12ImageViewImpl::BorrowedImage() const {
+  return image_.Get();
+}
+
+const ImageViewDesc &D3D12ImageViewImpl::GetDesc() const {
+  return desc_;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE D3D12ImageViewImpl::Descriptor() const {
+  return lease_->CPU();
 }
 
 }  // namespace grassland::rhi::backend::d3d12

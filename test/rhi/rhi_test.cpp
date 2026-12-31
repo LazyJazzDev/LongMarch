@@ -70,6 +70,10 @@ class TestDevice final : public backend::Object<rhi::IDevice> {
     return nullptr;
   }
 
+  rhi::IImageView *CreateImageView(rhi::IImage *, const ImageViewDesc &) override {
+    return nullptr;
+  }
+
   rhi::IBuffer *CreateBuffer(const BufferDesc &) override {
     ReportError(-1, "Buffers are not implemented for this backend.");
     return nullptr;

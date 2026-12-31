@@ -60,10 +60,17 @@ commands->CmdUploadImage(texture.Get(), level2, level2_pitch, 2);     // 单级
 commands->CmdGenerateMipmaps(texture.Get());                          // 从第 0 级生成后续全部级别
 commands->CmdGenerateMipmaps(texture.Get(), 2, 3);                    // 读取第 2 级，生成第 3、4 级
 ObjPtr<IDownloadToken> result = commands->CmdDownloadImage(texture.Get(), {0, 0, 0, 0, 3});
-group->BindResource(0, ImageView{texture.Get(), 2, 3});                 // 采样第 2～4 级
+group->BindResource(0, texture.Get(), {2, 3});                        // 采样第 2～4 级
+// 对常用范围可创建设备视图并在多个绑定组中复用。
+ObjPtr<IImageView> view = device->CreateImageView(
+    texture.Get(), {IMAGE_VIEW_TYPE_2D, IMAGE_VIEW_USAGE_SAMPLED, {2, 3}});
+if (!view || !group->BindResource(0, view.Get()))
+  return false;
 ```
 
-`ImageView::mip_count = 0` 对采样绑定表示剩余全部级别，对存储绑定表示单级；存储绑定只能选择一级。旧的 `IImage*` 绑定继续有效，采样时可见整条链，存储时选择第 0 级。着色器 LOD 0 相对于视图的 `base_mip`。绑定组保存已解析范围，修改绑定组不会改变已录制命令。
+`ImageSubresourceRange::mip_count = 0` 对采样绑定表示剩余全部级别，对存储绑定表示单级。存储视图只能选择一级。着色器 LOD 0 相对于视图的 `base_mip`。原先传入 `ImageView{image, base_mip, mip_count}` 的地方改为 `BindResource(binding, image, {base_mip, mip_count})`，或传入显式创建的 `IImageView *`。
+
+`IImageView` 持有底层图像。直接绑定 `IImage *` 时，后端按槽位类型创建视图。绑定组保留视图，`CmdBindGroup` 捕获当前版本，后续换绑不会改变已录制命令。颜色和深度模板附件可以只指定 `.view`，命令上下文会保留所用视图。清除指定 mip 时调用 `CmdClearImage(image, {base_mip, mip_count}, value)`。
 
 采样器可独立设置 `min_filter`、`mag_filter`、`mip_filter`，`address_u/v/w`，`min_lod`、`max_lod`、`mip_lod_bias` 和 `max_anisotropy`。单个 filter 参数的构造函数直接设置三项过滤字段；默认均为 LINEAR，不再提供 `.filter` 字段或 INHERIT 值。各向异性大于 1 时三个过滤参数须为 LINEAR。
 
@@ -98,6 +105,6 @@ sampling.compare_op = COMPARE_LESS_EQUAL;
 
 本次深度采样路径支持 `IMAGE_FORMAT_D32_SFLOAT` 作为 `BINDING_TEXTURE2D`。它仍不能作为存储纹理，也不能在作为当前深度附件写入时同时采样。先结束深度 pass，再绑定采样，RHI 处理状态转换。Metal 比较采样要求 Apple3 或 Mac2 GPU family；Windows 构建不能替代 Metal 运行验证。Shader 翻译代码变化会更新离线缓存 ABI，外部移动应用需要重新准备 shader bundle。
 
-Vulkan 的绑定视图由图像自身缓存：兼容的单层 mip 0 视图复用附件视图；其他单层视图直接按 mip 索引数组，完整 mip 链使用独立槽位，其余连续范围使用 `(base_mip, mip_count)` map。所有原生绑定视图都在首次访问时创建，直到图像销毁时统一释放；无 mip 的普通纹理不额外分配单层视图数组。BindingVersion 保留图像引用，因此已录制命令不会因绑定更新而失去原有视图。同一图像的绑定视图访问由调用方串行化，包括不同 BindingGroup 对该图像的 BindResource 调用；缓存内部不加锁。
+频繁复用同一范围时，建议创建一次显式视图并重复绑定。普通图像不持有视图。Vulkan 传统渲染路径会在附件视图释放前销毁引用它的 framebuffer。
 
 本 PR 的 mip、图像视图和采样器参数合法性检查，以及附件同时采样的诊断，仅在 Debug 编译。Release 调用方须保证参数、设备归属和调用顺序正确；默认 mip 范围归一化、设备和格式能力限制、原生资源创建失败处理仍在所有配置中执行。

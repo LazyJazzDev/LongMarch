@@ -746,7 +746,7 @@ TEST_P(RhiProgram, BindingUpdatesAreTransactionalAndForkOnlyCapturedVersions) {
     b.Release();
     image.Release();
     EXPECT_EQ(static_cast<IBuffer *>(captured->GetReferences()[0][0].Get())->GetDesc().size, 256u);
-    EXPECT_EQ(static_cast<IImage *>(captured->GetReferences()[1][0].Get())->GetDesc().width, 1u);
+    EXPECT_EQ(static_cast<IImageView *>(captured->GetReferences()[1][0].Get())->BorrowedImage()->GetDesc().width, 1u);
   });
 }
 
@@ -778,7 +778,7 @@ TEST_P(RhiProgram, TypedBindingArraysPreserveSparseVersionsAndPartialUpdates) {
     EXPECT_FALSE(bool(next->GetReferences()[0][0]));
     EXPECT_EQ(next->GetReferences()[0][1].Get(), buffer.Get());
     EXPECT_FALSE(bool(next->GetReferences()[0][2]));
-    EXPECT_EQ(next->GetReferences()[1][2].Get(), first.Get());
+    EXPECT_EQ(static_cast<IImageView *>(next->GetReferences()[1][2].Get())->BorrowedImage(), first.Get());
     EXPECT_TRUE(bool(sparse->GetReferences()[2][1]));
     EXPECT_TRUE(bool(next->GetReferences()[2][1]));
     EXPECT_FALSE(bool(sparse->GetReferences()[2][2]));
@@ -791,7 +791,7 @@ TEST_P(RhiProgram, TypedBindingArraysPreserveSparseVersionsAndPartialUpdates) {
     EXPECT_EQ(native->CurrentVersion(), next);
 #if !defined(NDEBUG)
     EXPECT_FALSE(group->BindResource(7, std::vector<IImage *>{second.Get(), nullptr}));
-    EXPECT_EQ(next->GetReferences()[1][0].Get(), first.Get());
+    EXPECT_EQ(static_cast<IImageView *>(next->GetReferences()[1][0].Get())->BorrowedImage(), first.Get());
     EXPECT_FALSE(group->BindResource(
         9, CreateSamplers(device.Get(), {{SAMPLER_FILTER_NEAREST}, {static_cast<SamplerFilter>(-1)}})));
 #endif
@@ -802,8 +802,8 @@ TEST_P(RhiProgram, TypedBindingArraysPreserveSparseVersionsAndPartialUpdates) {
     first.Release();
     second.Release();
     ASSERT_TRUE(group->BindResource(7, std::vector<IImage *>{second_ptr, first_ptr}, 0));
-    EXPECT_EQ(static_cast<IImage *>(next->GetReferences()[1][0].Get())->GetDesc().width, 2u);
-    EXPECT_EQ(static_cast<IImage *>(next->GetReferences()[1][1].Get())->GetDesc().width, 1u);
+    EXPECT_EQ(static_cast<IImageView *>(next->GetReferences()[1][0].Get())->BorrowedImage()->GetDesc().width, 2u);
+    EXPECT_EQ(static_cast<IImageView *>(next->GetReferences()[1][1].Get())->BorrowedImage()->GetDesc().width, 1u);
   });
 }
 

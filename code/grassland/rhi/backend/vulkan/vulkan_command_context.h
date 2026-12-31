@@ -3,6 +3,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "grassland/rhi/backend/backend_binding_group.h"
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/backend_resource_state.h"
@@ -91,7 +92,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
-  bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
+  bool CmdClearImage(IImage *image, const ImageSubresourceRange &range, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
   SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
@@ -122,6 +123,7 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   const PipelineLayoutDesc *binding_layout_{};
   bool graphics_scope_seen_{};
   IVulkanImage *render_target_{};
+  AttachmentViews implicit_attachments_;
   std::vector<IVulkanBuffer *> vertex_buffers_;
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
@@ -158,8 +160,6 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool CmdPresentImage(IWindow *window, IImage *frame_img, ColorSpace frame_color_space) override;
 
  private:
-  bool PrepareRendering(const RenderingInfo &info);
-
   bool RenderingMatches(const IProgram *program) const;
 
   void InitializeCommandContext(IVulkanQueue *queue);

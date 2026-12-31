@@ -2,4 +2,5 @@
 
 namespace grassland::rhi {
 IImage::~IImage() = default;
-}
+IImageView::~IImageView() = default;
+}  // namespace grassland::rhi

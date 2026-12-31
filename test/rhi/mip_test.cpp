@@ -12,9 +12,9 @@
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
 #endif
 #if defined(LONGMARCH_VULKAN_ENABLED)
+#include "grassland/rhi/backend/vulkan/vulkan_binding_group.h"
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
 #include "grassland/rhi/backend/vulkan/vulkan_image.h"
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
 #endif
 #if defined(LONGMARCH_METAL_ENABLED)
 #include "grassland/rhi/backend/metal/metal_device.h"
@@ -504,10 +504,10 @@ TEST_P(RhiMip, MipViewsCaptureRangesAndSynchronizeDisjointReadWrites) {
   ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
   ASSERT_TRUE(program && group);
 #if !defined(NDEBUG)
-  EXPECT_FALSE(group->BindResource(0, ImageView{image.Get(), 4, 1}));
-  EXPECT_FALSE(group->BindResource(0, ImageView{image.Get(), 2, 3}));
-  EXPECT_FALSE(group->BindResource(1, ImageView{image.Get(), 0, 2}));
-  EXPECT_FALSE(group->BindResource(0, ImageView{nullptr}));
+  EXPECT_FALSE(group->BindResource(0, image.Get(), {4, 1}));
+  EXPECT_FALSE(group->BindResource(0, image.Get(), {2, 3}));
+  EXPECT_FALSE(group->BindResource(1, image.Get(), {0, 2}));
+  EXPECT_FALSE(group->BindResource(0, static_cast<IImage *>(nullptr), {}));
 #endif
   for (auto role : {QUEUE_TYPE_MAIN, QUEUE_TYPE_COMPUTE}) {
     ObjPtr<IQueue> queue = device->GetQueue(role);
@@ -517,12 +517,12 @@ TEST_P(RhiMip, MipViewsCaptureRangesAndSynchronizeDisjointReadWrites) {
     ASSERT_TRUE(commands->CmdUploadImage(image.Get(), pixels.data(), 32));
     ASSERT_TRUE(commands->CmdBindComputeProgram(program.Get()));
     for (uint32_t mip = 1; mip < 4; ++mip) {
-      ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), mip - 1, 1}));
-      ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), mip, 0}));
+      ASSERT_TRUE(group->BindResource(0, image.Get(), {mip - 1, 1}));
+      ASSERT_TRUE(group->BindResource(1, image.Get(), {mip, 0}));
       ASSERT_TRUE(commands->CmdBindGroup(0, group.Get()));
       // Changing both ranges after capture must not change the pending dispatch.
-      ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), mip, 1}));
-      ASSERT_TRUE(group->BindResource(1, ImageView{image.Get(), mip - 1, 1}));
+      ASSERT_TRUE(group->BindResource(0, image.Get(), {mip, 1}));
+      ASSERT_TRUE(group->BindResource(1, image.Get(), {mip - 1, 1}));
       ASSERT_TRUE(commands->CmdDispatch(1, 1, 1));
     }
     std::vector<ObjPtr<IDownloadToken>> downloads;
@@ -691,7 +691,7 @@ INSTANTIATE_TEST_SUITE_P(Backends, RhiMip, testing::ValuesIn(MipBackends()));
 #if defined(LONGMARCH_VULKAN_ENABLED)
 
 namespace grassland::rhi {
-TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
+TEST(RhiVulkanImageView, BindingVersionsOwnDefaultAndMipViews) {
   ObjPtr<ICore> core = CreateCore(BACKEND_API_VULKAN, {true});
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -699,58 +699,38 @@ TEST(RhiVulkanImageView, ReusesDefaultAndMipViewsAcrossBindingGroups) {
   for (uint32_t levels : {1u, 4u}) {
     ObjPtr<IImage> image = device->CreateImage({8, 8, IMAGE_FORMAT_R8G8B8A8_UNORM, levels});
     ASSERT_TRUE(image);
-    auto native = QueryInterfacePtr<backend::vulkan::IVulkanImage>(image.Get());
-    ASSERT_TRUE(native);
-    auto full = native->BindingView();
-    ASSERT_NE(full, VK_NULL_HANDLE);
-    EXPECT_EQ(full, native->BindingView(0, levels));
-    EXPECT_EQ(native->AttachmentView(), native->BindingView(0, 1));
-#if !defined(NDEBUG)
-    EXPECT_EQ(native->BindingView(levels, 1), VK_NULL_HANDLE);
-    EXPECT_EQ(native->BindingView(0, levels + 1), VK_NULL_HANDLE);
-#endif
     BindingLayoutDesc layout{{{0, BINDING_TEXTURE2D, 1, SHADER_VISIBILITY_COMPUTE}}};
-    auto selected = native->BindingView(levels - 1, 1);
-    ASSERT_NE(selected, VK_NULL_HANDLE);
-    for (int iteration = 0; iteration < 3; ++iteration) {
-      ObjPtr<IBindingGroup> group = device->CreateBindingGroup(layout);
-      ASSERT_TRUE(group);
-      ASSERT_TRUE(group->BindResource(0, ImageView{image.Get(), levels - 1, 1}));
-      EXPECT_EQ(selected, native->BindingView(levels - 1, 1));
-      ASSERT_TRUE(group->BindResource(0, image.Get()));
-      EXPECT_EQ(full, native->BindingView());
-    }
-    // Releasing or rewriting groups must not discard the image's cached views.
-    EXPECT_EQ(selected, native->BindingView(levels - 1, 0));
+    ObjPtr<IBindingGroup> first = device->CreateBindingGroup(layout);
+    ObjPtr<IBindingGroup> second = device->CreateBindingGroup(layout);
+    ASSERT_TRUE(first && second);
+    auto bound = [](IBindingGroup *group) {
+      auto bindings = QueryInterfacePtr<backend::vulkan::IVulkanBindingGroup>(group);
+      return QueryInterfacePtr<IImageView>(bindings->CurrentVersion()->GetReferences()[0][0].Get());
+    };
+    ASSERT_TRUE(first->BindResource(0, image.Get()));
+    auto full = bound(first.Get());
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->GetDesc().range.mip_count, levels);
+    EXPECT_EQ(full->BorrowedImage(), image.Get());
+    auto native = QueryInterfacePtr<backend::vulkan::IVulkanImageView>(full.Get());
+    ASSERT_TRUE(native && native->NativeView());
+    ASSERT_TRUE(second->BindResource(0, full.Get()));
+    ASSERT_TRUE(first->BindResource(0, image.Get(), {levels - 1, 1}));
+    auto selected = bound(first.Get());
+    ASSERT_TRUE(selected);
+    EXPECT_EQ(selected->GetDesc().range.base_mip, levels - 1);
+    EXPECT_EQ(selected->GetDesc().range.mip_count, 1u);
+    EXPECT_EQ(bound(second.Get()).Get(), full.Get());
+    EXPECT_FALSE(first->BindResource(0, image.Get(), {levels, 1}));
+    EXPECT_FALSE(first->BindResource(0, image.Get(), {0, levels + 1}));
+    EXPECT_EQ(bound(first.Get()).Get(), selected.Get());
     if (levels > 1) {
-      EXPECT_NE(full, selected);
-      EXPECT_NE(native->BindingView(1, 1), native->BindingView(1, 2));
+      ASSERT_TRUE(first->BindResource(0, image.Get(), {1, 2}));
+      auto range = bound(first.Get());
+      ASSERT_TRUE(range);
+      EXPECT_EQ(range->GetDesc().range.base_mip, 1u);
+      EXPECT_EQ(range->GetDesc().range.mip_count, 2u);
     }
-    // All cache paths retain their handles across ownership transfer and reset.
-    backend::vulkan::VulkanImageViews views;
-    auto device_native = QueryInterfacePtr<backend::vulkan::IVulkanDevice>(device.Get());
-    ASSERT_TRUE(
-        views.Initialize(device_native->NativeDevice(), native->NativeImage(), image->GetDesc().format, true, levels));
-    auto attachment = views.Attachment();
-    auto complete = views.Binding();
-    std::vector<VkImageView> singles;
-    for (uint32_t mip = 0; mip < levels; ++mip)
-      singles.push_back(views.Binding(mip, 1));
-    auto range = levels > 1 ? views.Binding(1, 2) : complete;
-    backend::vulkan::VulkanImageViews moved(std::move(views));
-    views = std::move(moved);
-    moved.Reset();
-    EXPECT_EQ(views.Attachment(), attachment);
-    EXPECT_EQ(views.Binding(), complete);
-    for (uint32_t mip = 0; mip < levels; ++mip) {
-      ASSERT_NE(singles[mip], VK_NULL_HANDLE);
-      EXPECT_EQ(views.Binding(mip, 1), singles[mip]);
-    }
-    if (levels > 1)
-      EXPECT_EQ(views.Binding(1, 2), range);
-    views.Reset();
-    EXPECT_EQ(views.Attachment(), VK_NULL_HANDLE);
-    EXPECT_EQ(views.Binding(), VK_NULL_HANDLE);
   }
 }
 }  // namespace grassland::rhi

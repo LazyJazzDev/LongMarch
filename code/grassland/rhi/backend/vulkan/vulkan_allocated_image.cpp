@@ -6,7 +6,6 @@
 #include <utility>
 
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
-#include "grassland/rhi/backend/vulkan/vulkan_image_views.h"
 #include "grassland/rhi/backend/vulkan/vulkan_queue.h"
 
 namespace grassland::rhi::backend::vulkan {
@@ -15,19 +14,12 @@ VulkanAllocatedImageImpl::VulkanAllocatedImageImpl(IVulkanDevice *device, ImageD
 }
 
 VulkanAllocatedImageImpl::~VulkanAllocatedImageImpl() {
-  if (image_) {
-    device_->RenderTargets().Retire(image_);
-    views_.Reset();
+  if (image_)
     vmaDestroyImage(device_->Allocator(), image_, allocation_);
-  }
 }
 
-VkImageView VulkanAllocatedImageImpl::AttachmentView() const {
-  return views_.Attachment();
-}
-
-VkImageView VulkanAllocatedImageImpl::BindingView(uint32_t base_mip, uint32_t mip_count) {
-  return views_.Binding(base_mip, mip_count);
+bool VulkanAllocatedImageImpl::SupportsView(const ImageViewDesc &desc) const {
+  return desc.usage != IMAGE_VIEW_USAGE_STORAGE || SupportsStorage();
 }
 
 bool VulkanAllocatedImageImpl::IsValid() const {
@@ -83,8 +75,6 @@ IImage *VulkanAllocatedImageImpl::Create(IVulkanDevice *device, const ImageDesc 
   memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
   if (!Check(vmaCreateImage(device->Allocator(), &info, &memory, &image->image_, &image->allocation_, nullptr),
              "Allocate image"))
-    return nullptr;
-  if (!image->views_.Initialize(device->NativeDevice(), image->image_, desc.format, true, desc.mip_levels))
     return nullptr;
   // Establish the fixed default layout once, before exposing the resource.
   // Temporary initialization commands are outside the rendering loop.
