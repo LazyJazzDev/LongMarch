@@ -2,6 +2,7 @@
 
 #include <vector>
 
+#include "grassland/rhi/backend/backend_resource_state.h"
 #include "grassland/rhi/backend/d3d12/d3d12_util.h"
 
 namespace grassland::rhi::backend::d3d12 {
@@ -19,11 +20,7 @@ class D3D12TrackedImage {
  private:
   D3D12TrackedImage(ID3D12Resource *resource, const D3D12_RESOURCE_DESC &desc);
   ID3D12Resource *resource_;
-  // The 2D interface transitions depth and stencil together, even on partial clears.
-  std::vector<D3D12_BARRIER_ACCESS> states_;
-  uint32_t planes_;
-  uint32_t initialized_mips_{};
-  bool restore_{};
+  TrackedImage states_;
 };
 
 void EmitTextureBarriers(ID3D12GraphicsCommandList7 *list, std::vector<D3D12_TEXTURE_BARRIER> &barriers);

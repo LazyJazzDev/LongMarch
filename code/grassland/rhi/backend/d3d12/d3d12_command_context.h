@@ -144,7 +144,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                        uint32_t mip_count = 1,
                        uint32_t initialized_planes = 0);
   bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
-  std::unordered_map<ID3D12Resource *, D3D12_RESOURCE_STATES> buffer_states_;
+  std::unordered_map<ID3D12Resource *, ResourceAccess> buffer_states_;
   std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
   std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;

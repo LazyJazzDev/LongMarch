@@ -5,6 +5,7 @@
 
 #include "grassland/rhi/backend/backend_download_token.h"
 #include "grassland/rhi/backend/backend_mip_generator.h"
+#include "grassland/rhi/backend/backend_resource_state.h"
 #include "grassland/rhi/backend/vulkan/vulkan_device.h"
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
@@ -12,6 +13,8 @@
 #include "grassland/rhi/rhi_ray_tracing_program.h"
 
 namespace grassland::rhi::backend::vulkan {
+ResourceAccess VulkanAccess(VkPipelineStageFlags stages, VkAccessFlags access);
+
 class IVulkanCommandContext : public IObject {
  public:
   typedef enum {
@@ -124,12 +127,9 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
   bool EndRecording();
   bool TransitionBuffer(IVulkanBuffer *buffer, VkPipelineStageFlags stages, VkAccessFlags access);
 
-  struct BufferState {
-    VkPipelineStageFlags stages;
-    VkAccessFlags access;
-  };
-
-  std::unordered_map<IVulkanBuffer *, BufferState> buffer_states_;
+  std::unordered_map<IVulkanBuffer *, ResourceAccess> buffer_states_;
+  using ImageTracker = TrackedImage;
+  ImageTracker &TrackImage(IVulkanImage *image);
   bool TransitionImage(IVulkanImage *image,
                        VkImageLayout layout,
                        VkPipelineStageFlags stages,
@@ -137,13 +137,11 @@ class VulkanCommandContextImpl final : public Object<rhi::ICommandContext, IVulk
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 0);
 
-  struct ImageState {
-    VkImageLayout layout;
-    VkPipelineStageFlags stages;
-    VkAccessFlags access;
-  };
-
-  std::unordered_map<IVulkanImage *, std::vector<ImageState>> image_states_;
+  void AddImageBarrier(IVulkanImage *image, const ImageBarrier &barrier);
+  void FlushImageBarriers(const VkMemoryBarrier *global = nullptr, VkPipelineStageFlags destination = 0);
+  std::unordered_map<IVulkanImage *, ImageTracker> image_states_;
+  std::vector<VkImageMemoryBarrier> image_barriers_;
+  VkPipelineStageFlags image_source_stages_{}, image_destination_stages_{};
   std::vector<IVulkanWindow *> presents_;
   IVulkanDevice *device_;
   VkCommandPool pool_{};

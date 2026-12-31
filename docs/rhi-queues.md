@@ -73,3 +73,19 @@ reuse internally.
 
 See `demo/rhi_multiqueue` for an upload/compute/readback example and an intentionally
 unsynchronized comparison.
+
+## Recording resource dependencies
+
+D3D12 and Vulkan track access scopes within each command context. An access
+records native stage and access masks plus the read or write behavior. A
+compatible repeated read needs no additional barrier. Introducing a new
+reader extends visibility, and later writes wait for the accumulated readers.
+Overlapping writes need ordering unless the backend guarantees it for the
+same operation, such as repeated D3D12 render-target writes.
+
+The image tracker compares layouts separately from accesses. It batches
+adjacent subresources only when the prior and requested states match. An
+active Vulkan rendering scope can record accesses in a layout prepared at
+its boundary. At the end of recording the tracker restores changed layouts.
+The backend converts the resulting ranges to native barriers and handles
+queue waits, presentation and external ownership transfers.
