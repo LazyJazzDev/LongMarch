@@ -53,21 +53,21 @@ ObjectPtr<IBackendSubmissionToken> D3D12QueueImpl::Submit(const ObjectPtr<ID3D12
                                                           const SubmitInfo &info) {
   if (!commands->Seal())
     return {};
-  std::vector<D3D12QueueWait> waits;
-  waits.reserve(info.waits.size());
+  SubmitInfo native_info;
+  native_info.waits.reserve(info.waits.size());
   for (const auto &wait : info.waits) {
-    auto timeline = rhi::QueryInterfacePtr<ID3D12Timeline>(wait.timeline);
 #if !defined(NDEBUG)
+    auto timeline = rhi::QueryInterfacePtr<ID3D12Timeline>(wait.timeline).Get();
     if (!timeline || timeline->Owner() != device_) {
       ReportError(-1, "Submission waits require a timeline from this device.");
       return {};
     }
 #endif
-    auto fence = timeline->NativeFence();
-    auto existing =
-        std::find_if(waits.begin(), waits.end(), [fence](const auto &entry) { return entry.fence == fence; });
-    if (existing == waits.end())
-      waits.push_back({fence, wait.value});
+    // A submit waits for all dependencies; Vulkan requires unique semaphore handles.
+    auto existing = std::find_if(native_info.waits.begin(), native_info.waits.end(),
+                                 [&](const Event &event) { return event.timeline == wait.timeline; });
+    if (existing == native_info.waits.end())
+      native_info.waits.push_back(wait);
     else
       existing->value = std::max(existing->value, wait.value);
   }
@@ -75,27 +75,23 @@ ObjectPtr<IBackendSubmissionToken> D3D12QueueImpl::Submit(const ObjectPtr<ID3D12
   const Event signal{rhi::QueryInterfacePtr<ITimeline>(GetTimeline()).Get(), NextSerial()};
   auto completion = ObjectPtr<IBackendSubmissionToken>::Adopt(IBackendSubmissionToken::Create(signal));
   // Register before native submission, while the collector cannot take the list.
-  auto entry = pending_.insert(pending_.end(), {signal.value, commands, completion, {}});
+  auto entry = pending_.insert(pending_.end(), {commands, completion});
   ID3D12CommandContext::SubmitResult result;
   try {
     commands->BindDownloads(rhi::QueryInterfacePtr<rhi::ISubmissionToken>(completion.Get()).Get());
-    result = commands->SubmitNative(waits, signal);
+    result = commands->SubmitNative(native_info, signal);
     if (result == ID3D12CommandContext::SUBMIT_RESULT_REJECTED) {
       pending_.erase(entry);
       completion->Complete(SUBMISSION_STATUS_FAILED);
       commands->ReleaseDownloads();
       return {};
     }
-    entry->failed = result == ID3D12CommandContext::SUBMIT_RESULT_FAILED_IN_FLIGHT;
-    if (entry->failed)
-      device_->InterruptCollector();
+    commands->MarkSubmitted();
   } catch (...) {
     if (!commands->WasSubmitted()) {
       pending_.erase(entry);
       completion->Complete(SUBMISSION_STATUS_FAILED);
       commands->ReleaseDownloads();
-    } else {
-      device_->InterruptCollector();
     }
     throw;
   }
@@ -107,36 +103,6 @@ ObjectPtr<IBackendSubmissionToken> D3D12QueueImpl::Submit(const ObjectPtr<ID3D12
   return result == ID3D12CommandContext::SUBMIT_RESULT_SUBMITTED ? completion : ObjectPtr<IBackendSubmissionToken>{};
 }
 
-uint64_t D3D12QueueImpl::SubmitDiscards(std::unique_ptr<D3D12ImageDiscards> discards) {
-  std::lock_guard<std::mutex> lock(*mutex_);
-  const auto value = NextSerial();
-  ID3D12CommandList *list = discards->List();
-  // Assist must retain the batch even if the consuming Compute submission fails.
-  auto &entry = pending_.emplace_back(Submission{value, {}, {}, std::move(discards)});
-  queue_->ExecuteCommandLists(1, &list);
-  entry.failed = !Check(queue_->Signal(timeline_->NativeFence(), value), "Signal Assist image initialization");
-  // A failed Signal cannot wake the collector through the fence.
-  if (entry.failed)
-    device_->InterruptCollector();
-  return entry.failed ? 0 : value;
-}
-
-SubmissionStatus D3D12QueueImpl::PollCompletion(const Submission &submission, uint64_t completed, bool timeline_valid) {
-  if (!timeline_valid)
-    return SUBMISSION_STATUS_FAILED;
-  if (completed >= submission.value)
-    return submission.failed ? SUBMISSION_STATUS_FAILED : SUBMISSION_STATUS_COMPLETED;
-  if (submission.failed) {
-    if (FAILED(device_->NativeDevice()->GetDeviceRemovedReason()))
-      return SUBMISSION_STATUS_FAILED;
-    // A failed signal does not prove the preceding ExecuteCommandLists finished.
-    std::lock_guard<std::mutex> lock(*mutex_);
-    if (!Check(queue_->Signal(timeline_->NativeFence(), NextSerial()), "Signal failed submission retirement"))
-      device_->InterruptCollector();
-  }
-  return SUBMISSION_STATUS_PENDING;
-}
-
 bool D3D12QueueImpl::CollectCompleted(uint64_t completed, bool timeline_valid) {
   std::list<Submission> work;
   {
@@ -146,16 +112,15 @@ bool D3D12QueueImpl::CollectCompleted(uint64_t completed, bool timeline_valid) {
   // Polling may submit a recovery signal; releasing resources may acquire other
   // backend locks. Neither operation runs under the submission mutex.
   for (auto it = work.begin(); it != work.end();) {
-    const auto status = PollCompletion(*it, completed, timeline_valid);
+    const auto status = it->commands->PollCompletion(
+        rhi::QueryInterfacePtr<ISubmissionToken>(it->completion.Get())->GetEvent(), completed, timeline_valid);
     if (status == SUBMISSION_STATUS_PENDING) {
       ++it;
       continue;
     }
-    if (it->commands) {
-      it->commands->ReleaseDownloads();
-      it->commands.Reset();
-      it->completion->Complete(status);
-    }
+    it->commands->ReleaseDownloads();
+    it->commands.Reset();
+    it->completion->Complete(status);
     it = work.erase(it);
   }
   std::lock_guard<std::mutex> lock(*mutex_);

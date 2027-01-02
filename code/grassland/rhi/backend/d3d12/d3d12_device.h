@@ -24,7 +24,6 @@ class ID3D12Device : public IObject {
   virtual const PhysicalDevice &GetPhysicalDevice() const noexcept = 0;
   // Borrowed queue owned by this device.
   virtual ID3D12Queue *GetNativeQueue(QueueType type) const = 0;
-  virtual void InterruptCollector() = 0;
   static rhi::IDevice *Create(PhysicalDevice info, ICore *core, ComPtr<::ID3D12Device> device);
   virtual ::ID3D12Device *NativeDevice() const = 0;
   virtual D3D12MA::Allocator *Allocator() const = 0;
@@ -98,7 +97,7 @@ class D3D12DeviceImpl final : public Object<rhi::IDevice, ID3D12Device> {
   void RecycleCommandResources(ComPtr<ID3D12CommandAllocator> allocator, ComPtr<ID3D12GraphicsCommandList> list);
 
  private:
-  void InterruptCollector() override;
+  void InterruptCollector();
   bool WaitNativeEvents(const std::vector<Event> &events, bool wait_all) const;
   void WaitForProgress(const std::vector<Event> &next);
   D3D12DeviceImpl(PhysicalDevice info, ICore *core, ComPtr<::ID3D12Device> device);

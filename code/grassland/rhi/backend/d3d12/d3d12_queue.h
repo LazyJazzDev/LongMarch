@@ -23,8 +23,6 @@ class ID3D12Queue : public IObject {
       NextSerial() = 0;
   virtual ObjectPtr<IBackendSubmissionToken> Submit(const ObjectPtr<ID3D12CommandContext> &commands,
                                                     const SubmitInfo &info) = 0;
-  // Returns the Assist fence value, or zero on failure.
-  virtual uint64_t SubmitDiscards(std::unique_ptr<D3D12ImageDiscards> discards) = 0;
   virtual  // Called only by the device collector; returns whether this queue is drained.
       bool
       CollectCompleted(uint64_t completed, bool timeline_valid) = 0;
@@ -56,7 +54,6 @@ class D3D12QueueImpl final : public Object<rhi::IQueue, ID3D12Queue> {
 
   ObjectPtr<IBackendSubmissionToken> Submit(const ObjectPtr<ID3D12CommandContext> &commands,
                                             const SubmitInfo &info) override;
-  uint64_t SubmitDiscards(std::unique_ptr<D3D12ImageDiscards> discards) override;
 
   // Called only by the device collector; returns whether this queue is drained.
   bool CollectCompleted(uint64_t completed, bool timeline_valid) override;
@@ -78,14 +75,10 @@ class D3D12QueueImpl final : public Object<rhi::IQueue, ID3D12Queue> {
 
  private:
   struct Submission {
-    uint64_t value;
     ObjectPtr<ID3D12CommandContext> commands;
     ObjectPtr<IBackendSubmissionToken> completion;
-    std::unique_ptr<D3D12ImageDiscards> discards;
-    bool failed{true};
   };
 
-  SubmissionStatus PollCompletion(const Submission &submission, uint64_t completed, bool timeline_valid);
   std::list<Submission> pending_{};
   ID3D12Device *device_{};
   QueueType type_{};

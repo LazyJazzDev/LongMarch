@@ -470,19 +470,22 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
     ObjPtr<ICommandContext> abandoned = assist->CreateCommandContext();
     ASSERT_TRUE(abandoned && abandoned->CmdClearImage(depth.Get(), ClearDepthStencilValue{.25f, 0}));
   }
-  ObjPtr<IImage> cleared = device->CreateImage({7, 3, IMAGE_FORMAT_D32_SFLOAT});
-  ObjPtr<ICommandContext> write = assist->CreateCommandContext();
-  ASSERT_TRUE(cleared && write && write->CmdClearImage(cleared.Get(), ClearDepthStencilValue{.75f, 0}));
-  ObjPtr<ISubmissionToken> initial = write->Submit();
+  ObjPtr<ICommandContext> signal = assist->CreateCommandContext();
+  ASSERT_TRUE(signal);
+  ObjPtr<ISubmissionToken> initial = signal->Submit();
   ASSERT_TRUE(initial && initial->WaitHost());
-  write.Release();
+  signal.Release();
   ObjPtr<ICommandContext> read = compute->CreateCommandContext();
   ASSERT_TRUE(read);
-  // Clearing mip zero also requires a local Compute discard alongside the Assist depth discard.
+  // Use one image per attachment pool so each active page identifies a single image.
   ObjPtr<IImage> color = device->CreateImage({2, 2, IMAGE_FORMAT_R32_SFLOAT, 2});
-  ASSERT_TRUE(color && read->CmdClearImage(color.Get(), {.5f, 0.f, 0.f, 1.f}));
+  ASSERT_TRUE(color);
+  if (!QueryInterfacePtr<backend::d3d12::ID3D12Image>(color.Get())->NeedsInitialization())
+    GTEST_SKIP() << "The allocator used a committed texture for this small color target";
+  // Clearing only mip zero requires a local Compute discard alongside the Assist depth discard.
+  ASSERT_TRUE(read->CmdClearImage(color.Get(), {.75f, 0.f, 0.f, 1.f}));
   ObjPtr<IDownloadToken> first = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
-  ObjPtr<IDownloadToken> result = read->CmdDownloadImage(cleared.Get(), {0, 0, 1, 1});
+  ObjPtr<IDownloadToken> result = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1});
   ASSERT_TRUE(first && result && target->NeedsInitialization());
 
   // An explicit wait on an older Assist event must not hide the new dependency.
@@ -500,7 +503,6 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   const bool pending = target->NeedsInitialization();
   target.Release();
   depth.Release();
-  cleared.Release();
   color.Release();
   read.Release();
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -518,7 +520,8 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   EXPECT_GT(color_pages, 0u);
   ASSERT_TRUE(done->WaitHost());
   EXPECT_EQ(queue->GetTimeline()->NativeFence()->GetCompletedValue(), previous.value + 1);
-  // Only the color attachment belongs exclusively to the retired Compute submission.
+  // Compute retirement releases both images, including the one initialized on Assist.
+  EXPECT_EQ(native->DSVPool().GetPageCounts().second, 0u);
   EXPECT_EQ(native->RTVPool().GetPageCounts().second, 0u);
   float value{};
   ASSERT_TRUE(first->CopyTo(&value, sizeof(value)));

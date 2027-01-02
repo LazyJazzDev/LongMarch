@@ -1,6 +1,5 @@
 #pragma once
 #include <array>
-#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -14,11 +13,6 @@
 #include "grassland/rhi/rhi_ray_tracing_program.h"
 
 namespace grassland::rhi::backend::d3d12 {
-struct D3D12QueueWait {
-  ID3D12Fence *fence;
-  uint64_t value;
-};
-
 class ID3D12CommandContext : public IObject {
  public:
   typedef enum {
@@ -31,9 +25,11 @@ class ID3D12CommandContext : public IObject {
   virtual void BindDownloads(rhi::ISubmissionToken *submission) = 0;
   virtual void ReleaseDownloads() = 0;
   virtual bool Seal() = 0;
+  virtual void MarkSubmitted() = 0;
   virtual bool WasSubmitted() const = 0;
   virtual void UpdatePresentedImages() = 0;
-  virtual SubmitResult SubmitNative(const std::vector<D3D12QueueWait> &waits, Event signal) = 0;
+  virtual SubmitResult SubmitNative(const SubmitInfo &info, Event signal) = 0;
+  virtual SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) = 0;
 };
 
 ICommandContext *CreateD3D12CommandContext(ID3D12Queue *queue);
@@ -45,25 +41,6 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::d3d12::ID3D12CommandContext,
                         "ef4ee783-d8b8-4f50-a4ca-711c708ba841")
 
 namespace grassland::rhi::backend::d3d12 {
-// One pooled native list. Independent Assist submissions also own their images.
-class D3D12ImageDiscards {
- public:
-  explicit D3D12ImageDiscards(ID3D12Device *device);
-  ~D3D12ImageDiscards();
-  D3D12ImageDiscards(const D3D12ImageDiscards &) = delete;
-  D3D12ImageDiscards &operator=(const D3D12ImageDiscards &) = delete;
-  bool Record(ID3D12Image *image, D3D12_COMMAND_LIST_TYPE type, bool retain);
-  bool Close();
-  ID3D12CommandList *List() const;
-
- private:
-  ID3D12Device *device_;
-  ComPtr<ID3D12CommandAllocator> allocator_;
-  ComPtr<ID3D12GraphicsCommandList> list_;
-  std::vector<ObjectPtr<ID3D12Image>> images_;
-  bool closed_{};
-};
-
 class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12CommandContext> {
  public:
   bool CmdBindRayTracingProgram(IRayTracingProgram *program) override;
@@ -115,7 +92,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
-  SubmitResult SubmitNative(const std::vector<D3D12QueueWait> &waits, Event signal) override;
+  SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
+  SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) override;
 
  private:
   bool RequireGraphicsQueue();
@@ -157,7 +135,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
-  bool PrepareImageInitialization(std::unique_ptr<D3D12ImageDiscards> &assist);
+  bool PrepareImageInitialization();
+  void SubmitAssistInitialization();
   bool TransitionImage(ID3D12Image *image,
                        D3D12_RESOURCE_STATES state,
                        uint32_t first_mip = 0,
@@ -179,8 +158,20 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
-  ComPtr<ID3D12CommandAllocator> allocator_;
-  ComPtr<ID3D12GraphicsCommandList> list_;
+
+  struct CommandResources {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    bool closed{};
+  };
+
+  bool AcquireCommands(CommandResources &commands, D3D12_COMMAND_LIST_TYPE type);
+  bool CloseCommands(CommandResources &commands);
+
+  CommandResources commands_;
+  CommandResources init_commands_;
+  CommandResources assist_commands_;
+  const ComPtr<ID3D12GraphicsCommandList> &list_{commands_.list};
 
   struct PendingImage {
     ID3D12Image *image;
@@ -188,10 +179,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<PendingImage> pending_images_;
-  std::unique_ptr<D3D12ImageDiscards> init_commands_;
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
-  bool reusable_{};
-  bool closed_{};
+  bool submission_failed_{};
 
  public:
   bool CmdDrawImGui(IWindow *window, IImage *target) override;
@@ -225,6 +214,8 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
 
  public:
   bool Seal() override;
+
+  void MarkSubmitted() override;
 
   bool WasSubmitted() const override;
 

@@ -75,16 +75,27 @@ Reading an image before fully overwriting it also requires the discard.
 
 When needed, the backend records a whole-image
 [`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
-in a pooled native command list. On Main or Assist, and on Compute for UAV
-images, this list executes before the user list in the same submission.
-Depth clears still require Main or Assist.
+in a pooled native command list. The submitting context owns its user list
+and acquires up to two additional list/allocator pairs on demand.
 
-For non-UAV images on Compute, including multi-mip uploads, the backend
-batches the discards into one native list on Assist. Compute waits for its
-fence value in addition to the caller's explicit waits. This advances the
-Assist timeline without changing `SubmitInfo::waits` or creating a second
-user submission token. Assist retains the images, list and allocator until
-the GPU has finished that batch, even if the Compute submission is rejected.
+- On Main or Assist, and on Compute for UAV images, one initialization list
+  executes immediately before the user list in the same batch.
+- For non-UAV images on Compute, including multi-mip uploads, one DIRECT list
+  runs on Assist. Compute waits for its Assist timeline value before executing
+  either local list. Depth clears still require Main or Assist.
+
+The internal signal advances the Assist timeline. The matching Compute wait
+leaves `SubmitInfo::waits` unchanged. Compute completion covers the Assist work,
+so the original context keeps all three pairs and the images alive together.
+There is no separate Assist context, submission token or retirement record.
+
+The backend closes all lists and enqueues the caller's explicit waits before
+starting Assist work. Failure at this stage rejects the submission. Once the
+Assist list has been submitted, failure to signal its fence or enqueue
+the matching Compute wait is fatal. The backend reports the error and aborts
+the process, since rejecting the submission could release resources still in
+use by Assist. The normal handling of presentation and final queue signal
+failures is unchanged.
 
 Contexts may be recorded in either order. Submit the first producer before its
 consumers and pass its event to other queues via `SubmitInfo::waits`, even if
