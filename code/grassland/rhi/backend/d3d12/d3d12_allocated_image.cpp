@@ -1,6 +1,5 @@
 #include "grassland/rhi/backend/d3d12/d3d12_allocated_image.h"
 
-#include "grassland/rhi/backend/d3d12/d3d12_command_context.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
 #define D3D12MA_D3D12_HEADERS_ALREADY_INCLUDED
 #include <D3D12MemAlloc.h>
@@ -15,6 +14,8 @@ D3D12AllocatedImageImpl::D3D12AllocatedImageImpl(ID3D12Device *device,
     : allocation_(std::move(allocation)),
       image_(std::move(image)) {
   InitializeD3D12Image(desc, device, image_.Get(), std::move(attachment));
+  // All allocated images here are RT/DS targets. Only placed ones have an explicit heap.
+  needs_initialization_ = allocation_->GetHeap() != nullptr;
 }
 
 D3D12AllocatedImageImpl::~D3D12AllocatedImageImpl() {
@@ -65,17 +66,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   auto attachment = CreateAttachmentView(device, image.Get());
   if (!attachment)
     return nullptr;
-  auto result = ObjectPtr<D3D12AllocatedImageImpl>::Adopt(
-      new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment)));
-  // Placed render/depth textures require Clear/Copy/Discard initialization even
-  // when their first user is a UAV. Initialize every mip once on a direct queue.
-  auto commands = ObjectPtr<ICommandContext>::Adopt(CreateD3D12CommandContext(device->GetNativeQueue(QUEUE_TYPE_MAIN)));
-  if (!commands || !rhi::QueryInterfacePtr<ID3D12CommandContext>(commands.Get())->InitializeImage(result.Get()))
-    return nullptr;
-  auto completion = ObjectPtr<ISubmissionToken>::Adopt(commands->Submit());
-  if (!completion || !completion->WaitHost())
-    return nullptr;
-  return result.Detach();
+  return new D3D12AllocatedImageImpl(device, desc, std::move(image), std::move(allocation), std::move(attachment));
 }
 
 IImage *CreateD3D12AllocatedImage(ID3D12Device *device, const ImageDesc &desc) {
@@ -113,6 +104,14 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
 
 bool D3D12AllocatedImageImpl::SupportsStorage() const {
   return (image_->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+}
+
+bool D3D12AllocatedImageImpl::NeedsInitialization() const {
+  return needs_initialization_;
+}
+
+void D3D12AllocatedImageImpl::MarkInitialized() {
+  needs_initialization_ = false;
 }
 
 const void *D3D12AllocatedImageImpl::DeviceIdentity() const {
