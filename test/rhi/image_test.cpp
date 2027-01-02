@@ -597,6 +597,11 @@ TEST(RhiD3D12Image, FirstComputeUploadMustCoverWholeImageToBypassAssistWithoutUa
       if (use == FirstUse::BothMips)
         ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixels.data(), sizeof(pixels) / 2));
       ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), last_mip));
+      if (use == FirstUse::SingleMip) {
+        // A later read in the same context must not undo the full upload's discard exemption.
+        ObjPtr<IDownloadToken> after_upload = upload->CmdDownloadImage(image.Get());
+        ASSERT_TRUE(after_upload);
+      }
       ObjPtr<ISubmissionToken> done = upload->Submit();
       ASSERT_TRUE(done && done->WaitHost());
       EXPECT_FALSE(target->NeedsInitialization());

@@ -82,8 +82,13 @@ bool D3D12CommandContextImpl::TransitionImage(ID3D12Image *image,
                                               uint32_t first_mip,
                                               uint32_t mip_count,
                                               bool initializes_whole_image) {
-  return TransitionResource(image->NativeImage(), state, image->DefaultState(), first_mip, mip_count, image,
-                            initializes_whole_image);
+  bool first_access{};
+  if (!TransitionResource(image->NativeImage(), state, image->DefaultState(), first_mip, mip_count, &first_access))
+    return false;
+  // Only the first access can avoid a discard. Both paths mark the image initialized on submission.
+  if (first_access && image->NeedsInitialization())
+    pending_images_.push_back({image, !initializes_whole_image});
+  return true;
 }
 
 bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
@@ -91,10 +96,11 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
                                                  D3D12_RESOURCE_STATES default_state,
                                                  uint32_t first_mip,
                                                  uint32_t mip_count,
-                                                 ID3D12Image *image,
-                                                 bool initializes_whole_image) {
+                                                 bool *first_access) {
   // Upload heaps stay in GENERIC_READ; compatible reads need no transition.
   if (default_state == D3D12_RESOURCE_STATE_GENERIC_READ) {
+    if (first_access)
+      *first_access = false;
 #if !defined(NDEBUG)
     if ((state & default_state) != state) {
       recording_failed_ = true;
@@ -117,14 +123,13 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
   if (!mip_count)
     mip_count = levels - first_mip;
   auto [entry, inserted] = resource_states_.try_emplace(resource);
+  if (first_access)
+    *first_access = inserted;
   auto &tracked = entry->second;
   auto &states = tracked.current;
   if (inserted) {
     states.assign(levels * planes, default_state);
     tracked.default_state = default_state;
-    // Only the first access can avoid a discard. Both paths mark the image initialized on submission.
-    if (image && image->NeedsInitialization())
-      pending_images_.push_back({image, !initializes_whole_image});
   }
   for (uint32_t plane = 0; plane < planes; ++plane) {
     for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
@@ -336,7 +341,7 @@ void DiscardImage(ID3D12GraphicsCommandList *list, ID3D12Image *image) {
 
 }  // namespace
 
-bool D3D12CommandContextImpl::PrepareImageInitialization() {
+bool D3D12CommandContextImpl::RecordImageInitialization() {
   for (const auto &[image, needs_discard] : pending_images_) {
     // Another context may have initialized the image since recording.
     if (!needs_discard || !image->NeedsInitialization())
@@ -379,7 +384,7 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
   }
 #endif
   {
-    if (!pending_images_.empty() && !PrepareImageInitialization())
+    if (!pending_images_.empty() && !RecordImageInitialization())
       return SUBMIT_RESULT_REJECTED;
     for (const auto &wait : info.waits) {
       auto timeline = rhi::QueryInterfacePtr<ID3D12Timeline>(wait.timeline).Get();

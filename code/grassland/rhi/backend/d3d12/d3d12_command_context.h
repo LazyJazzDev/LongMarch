@@ -135,7 +135,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
-  bool PrepareImageInitialization();
+  bool RecordImageInitialization();
   void SubmitAssistInitialization();
   bool TransitionImage(ID3D12Image *image,
                        D3D12_RESOURCE_STATES state,
@@ -147,8 +147,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                           D3D12_RESOURCE_STATES default_state,
                           uint32_t first_mip = 0,
                           uint32_t mip_count = 0,
-                          ID3D12Image *image = nullptr,
-                          bool initializes_whole_image = false);
+                          bool *first_access = nullptr);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
