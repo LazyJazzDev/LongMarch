@@ -475,13 +475,19 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   ASSERT_TRUE(cleared && write && write->CmdClearImage(cleared.Get(), ClearDepthStencilValue{.75f, 0}));
   ObjPtr<ISubmissionToken> initial = write->Submit();
   ASSERT_TRUE(initial && initial->WaitHost());
+  write.Release();
   ObjPtr<ICommandContext> read = compute->CreateCommandContext();
   ASSERT_TRUE(read);
+  // Clearing mip zero also requires a local Compute discard alongside the Assist depth discard.
+  ObjPtr<IImage> color = device->CreateImage({2, 2, IMAGE_FORMAT_R32_SFLOAT, 2});
+  ASSERT_TRUE(color && read->CmdClearImage(color.Get(), {.5f, 0.f, 0.f, 1.f}));
   ObjPtr<IDownloadToken> first = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
   ObjPtr<IDownloadToken> result = read->CmdDownloadImage(cleared.Get(), {0, 0, 1, 1});
   ASSERT_TRUE(first && result && target->NeedsInitialization());
 
   // An explicit wait on an older Assist event must not hide the new dependency.
+  const auto previous = initial->GetEvent();
+  const SubmitInfo info{{previous}};
   auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
   auto queue = native->GetNativeQueue(QUEUE_TYPE_ASSIST);
   backend::d3d12::ComPtr<ID3D12Fence> gate;
@@ -490,15 +496,30 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
     std::lock_guard<std::mutex> lock(queue->QueueMutex());
     ASSERT_TRUE(SUCCEEDED(queue->NativeQueue()->Wait(gate.Get(), 1)));
   }
-  ObjPtr<ISubmissionToken> done = read->Submit({{initial->GetEvent()}});
+  ObjPtr<ISubmissionToken> done = read->Submit(info);
+  const bool pending = target->NeedsInitialization();
+  target.Release();
+  depth.Release();
+  cleared.Release();
+  color.Release();
+  read.Release();
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   const auto completed = native->GetNativeQueue(QUEUE_TYPE_COMPUTE)->GetTimeline()->NativeFence()->GetCompletedValue();
+  const auto depth_pages = native->DSVPool().GetPageCounts().second;
+  const auto color_pages = native->RTVPool().GetPageCounts().second;
   ASSERT_TRUE(SUCCEEDED(gate->Signal(1)));
   ASSERT_TRUE(done);
+  EXPECT_FALSE(pending);
+  ASSERT_EQ(info.waits.size(), 1u);
+  EXPECT_EQ(info.waits.front().timeline, previous.timeline);
+  EXPECT_EQ(info.waits.front().value, previous.value);
   EXPECT_LT(completed, done->GetEvent().value);
+  EXPECT_GT(depth_pages, 0u);
+  EXPECT_GT(color_pages, 0u);
   ASSERT_TRUE(done->WaitHost());
-  EXPECT_EQ(queue->GetTimeline()->NativeFence()->GetCompletedValue(), initial->GetEvent().value + 1);
-  EXPECT_FALSE(target->NeedsInitialization());
+  EXPECT_EQ(queue->GetTimeline()->NativeFence()->GetCompletedValue(), previous.value + 1);
+  // Only the color attachment belongs exclusively to the retired Compute submission.
+  EXPECT_EQ(native->RTVPool().GetPageCounts().second, 0u);
   float value{};
   ASSERT_TRUE(first->CopyTo(&value, sizeof(value)));
   ASSERT_TRUE(result->CopyTo(&value, sizeof(value)));

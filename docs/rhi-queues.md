@@ -73,12 +73,18 @@ Later commands cannot change that decision. Uploading each mip separately
 still requires a whole-image discard, even if one context uploads every mip.
 Reading an image before fully overwriting it also requires the discard.
 
-When needed, the backend prepends a whole-image
+When needed, the backend records a whole-image
 [`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
-to the same submission. Compute can discard UAV images directly. For targets
-without UAV support it submits the discards together on Assist and adds the
-resulting GPU event to Compute's waits. This includes multi-mip uploads to
-non-UAV images. Depth clears still require Main or Assist.
+in a pooled native command list. On Main or Assist, and on Compute for UAV
+images, this list executes before the user list in the same submission.
+Depth clears still require Main or Assist.
+
+For non-UAV images on Compute, including multi-mip uploads, the backend
+batches the discards into one native list on Assist. Compute waits for its
+fence value in addition to the caller's explicit waits. This advances the
+Assist timeline without changing `SubmitInfo::waits` or creating a second
+user submission token. Assist retains the images, list and allocator until
+the GPU has finished that batch, even if the Compute submission is rejected.
 
 Contexts may be recorded in either order. Submit the first producer before its
 consumers and pass its event to other queues via `SubmitInfo::waits`, even if

@@ -5,8 +5,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
-#include <list>
-#include <mutex>
+#include <memory>
 #include <system_error>
 #include <unordered_map>
 
@@ -50,7 +49,7 @@ D3D12CommandContextImpl::~D3D12CommandContextImpl() {
   }
 }
 
-D3D12CommandContextImpl *D3D12CommandContextImpl::Create(ID3D12Queue *queue) {
+ICommandContext *D3D12CommandContextImpl::Create(ID3D12Queue *queue) {
   auto object = std::unique_ptr<D3D12CommandContextImpl>(new D3D12CommandContextImpl(queue));
   object->reusable_ =
       object->device_->AcquireCommandResources(object->allocator_, object->list_, queue->NativeQueue()->GetDesc().Type);
@@ -306,9 +305,21 @@ bool D3D12CommandContextImpl::EndRecording() {
   return closed_;
 }
 
-void D3D12CommandContextImpl::DiscardImage(ID3D12Image *image) {
+D3D12ImageDiscards::D3D12ImageDiscards(ID3D12Device *device) : device_(device) {
+}
+
+D3D12ImageDiscards::~D3D12ImageDiscards() {
+  if (closed_)
+    device_->RecycleCommandResources(std::move(allocator_), std::move(list_));
+}
+
+bool D3D12ImageDiscards::Record(ID3D12Image *image, D3D12_COMMAND_LIST_TYPE type, bool retain) {
+  if (!list_ && !device_->AcquireCommandResources(allocator_, list_, type))
+    return false;
+  if (retain)
+    images_.push_back(ObjectPtr<ID3D12Image>::Retain(image));
   auto resource = image->NativeImage();
-  const auto state = compute_queue_ ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+  const auto state = type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                      : (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
                          ? D3D12_RESOURCE_STATE_DEPTH_WRITE
                          : D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -319,36 +330,36 @@ void D3D12CommandContextImpl::DiscardImage(ID3D12Image *image) {
   list_->DiscardResource(resource, nullptr);
   std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
   list_->ResourceBarrier(1, &barrier);
+  return true;
 }
 
-bool D3D12CommandContextImpl::PrepareImageInitialization(SubmitInfo &info) {
-  ObjectPtr<D3D12CommandContextImpl> assist;
+bool D3D12ImageDiscards::Close() {
+  closed_ = Check(list_->Close(), "Close image initialization list");
+  return closed_;
+}
+
+ID3D12CommandList *D3D12ImageDiscards::List() const {
+  return list_.Get();
+}
+
+bool D3D12CommandContextImpl::PrepareImageInitialization(std::unique_ptr<D3D12ImageDiscards> &assist) {
   for (const auto &[image, needs_discard] : pending_images_) {
     // Another context may have initialized the image since recording.
     if (!needs_discard || !image->NeedsInitialization())
       continue;
     const bool use_assist = compute_queue_ && !image->SupportsStorage();
     auto &commands = use_assist ? assist : init_commands_;
-    if (!commands) {
-      auto queue = use_assist ? device_->GetNativeQueue(QUEUE_TYPE_ASSIST) : queue_;
-      commands = ObjectPtr<D3D12CommandContextImpl>::Adopt(Create(queue));
-    }
-    if (!commands || (use_assist && !commands->RetainResource(image)))
+    if (!commands)
+      commands = std::make_unique<D3D12ImageDiscards>(device_);
+    const auto type = compute_queue_ && !use_assist ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (!commands->Record(image, type, use_assist))
       return false;
-    commands->DiscardImage(image);
   }
-  if (init_commands_ && !init_commands_->Seal())
-    return false;
-  if (assist) {
-    ObjPtr<ISubmissionToken> submission = assist->Submit();
-    if (!submission)
-      return false;
-    info.waits.push_back(submission->GetEvent());
-  }
-  return true;
+  return (!init_commands_ || init_commands_->Close()) && (!assist || assist->Close());
 }
 
-ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(SubmitInfo &info, Event signal) {
+ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const std::vector<D3D12QueueWait> &waits,
+                                                                         Event signal) {
   auto queue = queue_;
 #if !defined(NDEBUG)
   if (!presents_.empty() && !glfw::IsWindowThread()) {
@@ -361,21 +372,27 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(SubmitI
   }
 #endif
   {
-    if (!pending_images_.empty() && !PrepareImageInitialization(info))
+    std::unique_ptr<D3D12ImageDiscards> assist;
+    if (!pending_images_.empty() && !PrepareImageInitialization(assist))
       return SUBMIT_RESULT_REJECTED;
-    for (const auto &wait : info.waits) {
-      auto timeline = rhi::QueryInterfacePtr<ID3D12Timeline>(wait.timeline).Get();
-      if (!Check(queue->NativeQueue()->Wait(timeline->NativeFence(), wait.value), "Queue::Wait"))
+    for (const auto &wait : waits) {
+      if (!Check(queue->NativeQueue()->Wait(wait.fence, wait.value), "Queue::Wait"))
         return SUBMIT_RESULT_REJECTED;
     }
-    submission_failed_ = true;
+    if (assist) {
+      auto assist_queue = device_->GetNativeQueue(QUEUE_TYPE_ASSIST);
+      const auto value = assist_queue->SubmitDiscards(std::move(assist));
+      if (!value || !Check(queue->NativeQueue()->Wait(assist_queue->GetTimeline()->NativeFence(), value),
+                           "Wait for Assist image initialization"))
+        return SUBMIT_RESULT_REJECTED;
+    }
     ID3D12CommandList *lists[2];
     UINT count = 0;
     if (init_commands_)
-      lists[count++] = init_commands_->list_.Get();
+      lists[count++] = init_commands_->List();
     lists[count++] = list_.Get();
     queue->NativeQueue()->ExecuteCommandLists(count, lists);
-    MarkSubmitted();
+    submitted_ = true;
     for (const auto &pending : pending_images_)
       pending.image->MarkInitialized();
     for (auto &entry : as_dependencies_)
@@ -386,13 +403,10 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(SubmitI
       if (!Check(present.second->Present(), "Swapchain::Present"))
         presented = false;
     }
-    submission_failed_ =
-        !Check(queue->NativeQueue()->Signal(queue->GetTimeline()->NativeFence(), signal.value), "Queue::Signal");
-    if (!presented)
-      submission_failed_ = true;
+    if (!Check(queue->NativeQueue()->Signal(queue->GetTimeline()->NativeFence(), signal.value), "Queue::Signal") ||
+        !presented)
+      return SUBMIT_RESULT_FAILED_IN_FLIGHT;
   }
-  if (submission_failed_)
-    return SUBMIT_RESULT_FAILED_IN_FLIGHT;
   return SUBMIT_RESULT_SUBMITTED;
 }
 
@@ -402,24 +416,6 @@ void D3D12CommandContextImpl::UpdatePresentedImages() {
       ReportError(-1, "Failed to prepare the next swapchain image after submission.");
     }
   }
-}
-
-SubmissionStatus D3D12CommandContextImpl::PollCompletion(Event signal, uint64_t completed, bool timeline_valid) {
-  auto queue = queue_;
-  if (!timeline_valid)
-    return SUBMISSION_STATUS_FAILED;
-  if (completed >= signal.value)
-    return submission_failed_ ? SUBMISSION_STATUS_FAILED : SUBMISSION_STATUS_COMPLETED;
-  if (submission_failed_) {
-    if (FAILED(device_->NativeDevice()->GetDeviceRemovedReason()))
-      return SUBMISSION_STATUS_FAILED;
-    // A failed signal does not prove the preceding ExecuteCommandLists finished.
-    // Retry with a new monotonically ordered value, without blocking other queues.
-    std::lock_guard<std::mutex> lock(queue->QueueMutex());
-    Check(queue->NativeQueue()->Signal(queue->GetTimeline()->NativeFence(), queue->NextSerial()),
-          "Signal failed submission retirement");
-  }
-  return SUBMISSION_STATUS_PENDING;
 }
 
 bool D3D12CommandContextImpl::CmdUploadBuffer(IBuffer *buffer, uint64_t offset, const void *data, uint64_t size) {
@@ -1439,10 +1435,6 @@ ID3D12Queue *D3D12CommandContextImpl::OwnerQueue() const {
 
 const void *D3D12CommandContextImpl::DeviceIdentity() const {
   return queue_->Owner();
-}
-
-void D3D12CommandContextImpl::MarkSubmitted() {
-  submitted_ = true;
 }
 
 bool D3D12CommandContextImpl::WasSubmitted() const {
