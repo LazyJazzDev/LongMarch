@@ -1,4 +1,5 @@
-set(RHI_HELLO_MODULES window triangle cube texture mip pcf blend nbody raytracing ray_query hdr imgui imgui_multi_window)
+set(RHI_HELLO_MODULES window triangle cube mip pcf texture blend nbody indirect
+    raytracing ray_query hdr imgui imgui_multi_window)
 add_executable(${DEMO_NAME} main.cpp)
 target_link_libraries(${DEMO_NAME} PRIVATE grassland_rhi grassland_util snowberg_tui)
 
@@ -20,6 +21,11 @@ foreach(MODULE IN LISTS RHI_HELLO_MODULES)
         target_sources(${DEMO_NAME} PRIVATE ${HEADER})
     endforeach()
 endforeach()
+add_custom_target(rhi_indirect_shader_headers DEPENDS
+    ${CMAKE_CURRENT_BINARY_DIR}/modules/indirect/shaders/generate.slang.h
+    ${CMAKE_CURRENT_BINARY_DIR}/modules/indirect/shaders/bars.slang.h)
+target_sources(${DEMO_NAME} PRIVATE modules/indirect/scene.cpp)
+set_source_files_properties(modules/indirect/scene.cpp PROPERTIES INCLUDE_DIRECTORIES ${CMAKE_CURRENT_BINARY_DIR}/modules/indirect)
 LONGMARCH_DEPLOY_RUNTIME_DEPENDENCIES(${DEMO_NAME})
 
 if (LONGMARCH_CUDA_ENABLED)

@@ -26,6 +26,7 @@ class ID3D12Device : public IObject {
   virtual ID3D12Queue *GetNativeQueue(QueueType type) const = 0;
   static rhi::IDevice *Create(PhysicalDevice info, ICore *core, ComPtr<::ID3D12Device> device);
   virtual ::ID3D12Device *NativeDevice() const = 0;
+  virtual ID3D12CommandSignature *IndirectSignature(D3D12_INDIRECT_ARGUMENT_TYPE type) const = 0;
   virtual D3D12MA::Allocator *Allocator() const = 0;
   virtual D3D12DescriptorPool &RTVPool() = 0;
   virtual D3D12DescriptorPool &DSVPool() = 0;
@@ -62,6 +63,7 @@ class D3D12DeviceImpl final : public Object<rhi::IDevice, ID3D12Device> {
   static rhi::IDevice *Create(PhysicalDevice info, ICore *core, ComPtr<::ID3D12Device> device);
   ~D3D12DeviceImpl() override;
   ::ID3D12Device *NativeDevice() const;
+  ID3D12CommandSignature *IndirectSignature(D3D12_INDIRECT_ARGUMENT_TYPE type) const override;
   D3D12MA::Allocator *Allocator() const;
   D3D12DescriptorPool &RTVPool();
   D3D12DescriptorPool &DSVPool();
@@ -108,6 +110,7 @@ class D3D12DeviceImpl final : public Object<rhi::IDevice, ID3D12Device> {
   std::array<std::vector<std::tuple<ComPtr<ID3D12CommandAllocator>, ComPtr<ID3D12GraphicsCommandList>>>, 3>
       command_pool_;
   ComPtr<::ID3D12Device> device_;
+  std::array<ComPtr<ID3D12CommandSignature>, 3> signatures_;
   ComPtr<ID3D12InfoQueue1> debug_messages_;
   DWORD debug_callback_cookie_{};
   ComPtr<D3D12MA::Allocator> allocator_;

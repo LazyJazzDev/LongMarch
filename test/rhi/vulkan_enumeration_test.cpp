@@ -1,6 +1,9 @@
 ﻿#include <gtest/gtest.h>
 
+#include "grassland/rhi/backend/vulkan/vulkan_core.h"
+#include "grassland/rhi/backend/vulkan/vulkan_device.h"
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
+#include "grassland/rhi/rhi.h"
 
 namespace grassland::rhi::backend::vulkan {
 namespace {
@@ -39,6 +42,43 @@ TEST(RhiVulkanCheck, PositiveStatusIsNotCompletion) {
   EXPECT_TRUE(Check(VK_SUCCESS, "Completed"));
   EXPECT_FALSE(Check(VK_TIMEOUT, "Poll queue"));
   EXPECT_FALSE(Check(VK_NOT_READY, "Query compacted size"));
+}
+
+TEST(RhiEnumeration, RequiresBothDrawFeatures) {
+  ObjPtr<ICore> core = rhi::CreateCore(BACKEND_API_VULKAN, {false});
+  ASSERT_TRUE(core);
+  auto native = QueryInterfacePtr<IVulkanCore>(core.Get());
+  ASSERT_TRUE(native);
+  std::vector<VkPhysicalDevice> devices;
+  auto enumerate = [&](uint32_t *count, VkPhysicalDevice *data) {
+    return vkEnumeratePhysicalDevices(native->Instance(), count, data);
+  };
+  ASSERT_TRUE(EnumerateList(enumerate, devices));
+  std::vector<std::string> expected;
+  for (auto device : devices) {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(device, &properties);
+    if (properties.apiVersion < VK_API_VERSION_1_2)
+      continue;
+    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
+    vkGetPhysicalDeviceFeatures2(device, &features);
+    if (!v12.timelineSemaphore)
+      continue;
+    if (features.features.drawIndirectFirstInstance && v11.shaderDrawParameters) {
+      expected.emplace_back(properties.deviceName);
+      continue;
+    }
+    // Bypass the filtered adapter list to exercise the device creation guard too.
+    EXPECT_FALSE(ObjPtr<IDevice>(IVulkanDevice::CreateVulkanDevice({}, native.Get(), device, VK_API_VERSION_1_2)));
+  }
+  std::vector<std::string> actual;
+  for (const auto &device : core->GetPhysicalDevices())
+    actual.push_back(device.name);
+  EXPECT_EQ(actual, expected);
+  if (expected.empty())
+    EXPECT_FALSE(ObjPtr<IDevice>(core->CreateDeviceByAutoSelection()));
 }
 
 TEST(RhiEnumeration, EmptySuccessClearsPreviousResults) {

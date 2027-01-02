@@ -250,6 +250,10 @@ bool DeviceFeatures::TimelineSemaphore() const {
   return v12_.timelineSemaphore == VK_TRUE;
 }
 
+bool DeviceFeatures::ShaderDrawParameters() const {
+  return v11_.shaderDrawParameters == VK_TRUE;
+}
+
 bool DeviceFeatures::ExternalSemaphore() const {
   return external_semaphore_;
 }

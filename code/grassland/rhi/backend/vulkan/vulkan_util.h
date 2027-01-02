@@ -87,6 +87,7 @@ class DeviceFeatures final {
 
   bool RayQuery() const;
   bool TimelineSemaphore() const;
+  bool ShaderDrawParameters() const;
   bool ScalarBlockLayout() const;
   bool DynamicRendering() const;
   bool ExternalMemory() const;

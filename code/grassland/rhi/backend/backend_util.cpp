@@ -6,6 +6,10 @@
 #endif
 
 namespace grassland::rhi::backend {
+bool ValidIndirectRange(uint64_t size, uint64_t offset, uint64_t stride) {
+  return offset % 4 == 0 && offset <= size && stride <= size - offset;
+}
+
 #if defined(LONGMARCH_CUDA_RUNTIME)
 CUDADeviceScope::CUDADeviceScope(int device) {
   int current;
