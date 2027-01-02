@@ -15,11 +15,11 @@ queues. Logical queue identity does not guarantee independent GPU execution.
 `ITimeline` exposes completion queries and CPU waits. `Event { timeline, value }`
 is a borrowed timeline point; its Device must outlive every use of the Event.
 
-Pass producer completion Events in `SubmitInfo::waits` for cross-queue GPU
-dependencies. Repeated waits on one timeline use the greatest value. CPU submit
-order alone does not synchronize different queues. When logical queues share a
-native queue, submit producers before consumers to avoid blocking a producer
-behind its own consumer.
+For cross-queue GPU dependencies, prefer submitting the producer first and
+passing the event from `ISubmissionToken::GetEvent()` to the consumer in
+`SubmitInfo::waits`. The CPU can submit the consumer while the producer is
+still running. CPU submit order alone does not synchronize different queues.
+Repeated waits on one timeline use the greatest value.
 
 A completed Event means the GPU reached that point. A completed SubmissionToken
 also means CPU-side retirement and result processing finished. Wait for the
@@ -28,8 +28,32 @@ is insufficient. Submitted work retains its resources through retirement even
 if the caller releases the context or token.
 
 `Device::WaitEvents(events, wait_all)` supports All/Any waits. Duplicate timelines
-use the maximum value for All and the minimum for Any. Empty All succeeds; empty
-Any returns false. Timeline waits may precede the corresponding signal submission.
+use the maximum value for All and the minimum for Any. Empty All succeeds and
+empty Any returns false.
+
+### Waiting for future events
+
+The RHI allows a wait on a queue timeline before the corresponding signal has
+been submitted. The caller must ensure that the signal will be submitted and
+can execute independently of the wait. A missing signal or a dependency cycle
+can block the queue indefinitely. A CPU wait can also deadlock if it blocks
+the thread responsible for submitting the signal.
+
+A wait is satisfied when the timeline reaches or exceeds the requested value.
+Computing `previous.value + 1` does not reserve that value for your next
+submission. Internal backend work can signal it first, letting the consumer
+run before the intended producer.
+
+Check for indirect dependencies through external work and shared native
+queues. If two logical queues share a native queue, submitting the wait first
+can leave the signal stuck behind it.
+
+Even separate queues can depend on each other through backend work. For
+example, suppose Assist waits for a future Compute event. If that Compute
+submission needs [D3D12 image initialization on Assist](#first-use-of-d3d12-images),
+the backend queues the discard behind the wait. Compute then waits for the
+discard, so neither queue can advance. This can happen even if the earlier
+Assist submission never touches the image.
 
 ## First use of D3D12 images
 
