@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -49,7 +50,9 @@ void VulkanDeviceImpl::InterruptCollector() {
   VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
   signal.semaphore = collector_shutdown_;
   signal.value = 1;
-  Check(vkSignalSemaphore(device_, &signal), "Stop device collector");
+  // Without this signal an idle collector may never wake for join().
+  if (!Check(vkSignalSemaphore(device_, &signal), "Stop device collector"))
+    std::abort();
 }
 
 void VulkanDeviceImpl::WaitForProgress(const std::vector<Event> &next) {
