@@ -11,6 +11,8 @@ demo_rhi_hello --backend vulkan --module cube --device 1
 
 设备编号从 1 开始，与设备菜单一致；`auto` 使用 RHI 的自动选卡策略。关闭窗口或按 Escape 结束当前 demo。正常返回后重新选择下一个 demo，复用已选后端和设备；非零返回值直接作为进程退出码。取消 demo 菜单退出程序，`--module` 只指定首次运行的 demo。多窗口 demo 关闭一个窗口后继续运行，所有窗口关闭后返回菜单。
 
+Vulkan 后端只枚举支持 `drawIndirectFirstInstance` 的设备。该要求适用于所有模块，即使当前示例没有使用间接绘制。
+
 | Demo | 学习内容 |
 | --- | --- |
 | window | 创建窗口、获取帧图像、清屏、提交和呈现 |

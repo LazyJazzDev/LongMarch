@@ -26,17 +26,24 @@
 
 三个后端都能从 GPU 内存直接取参数，记录字段顺序相同。Metal 普通间接调用消费单条记录，Vulkan 多条绘制依赖可选特性，D3D12 可描述更复杂的签名。因此前端逐条调用，管线、绑定、拓扑和索引格式继续使用直接命令的设置。没有增加多命令计数缓冲或可编程签名接口。
 
+Vulkan 后端要求设备支持 `drawIndirectFirstInstance`。缺少该特性的设备不会出现在 `ICore::GetPhysicalDevices()` 中，也无法创建设备。调用方可以直接为两种间接绘制指定非零的 `first_instance`，无需查询额外能力。
+
 ## 保持结果一致
 
 - `offset` 以字节计，须为 4 的倍数，且整条记录都在缓冲区内。设备、范围和偏移在录制时检查。失败应立即停止录制。GPU 在执行时读取记录，前端会保活缓冲区，但不会校验其中的计数和索引。
 - `first_index` 按索引元素计，叠加在绑定索引缓冲时指定的字节偏移上。读取索引后再加带符号的 `vertex_offset`。示例绑定偏移 4 字节，UINT32 索引从第 1 个元素偏移处读取，故首个索引在字节 8，值 5 减 1 得到顶点 4。检查所有结果均在顶点缓冲内。
-- `first_instance` 统一写 0，避免依赖 Vulkan 可选的 drawIndirectFirstInstance 特性及各后端实例编号差异。派发记录写工作组数，组内线程数由同一个着色器的 `numthreads` 决定。各轴组数须满足目标设备上限，D3D12 每轴最多 65535。处理尾组时在着色器内检查边界。
+- `first_instance` 与直接绘制含义相同，按元素偏移逐实例顶点数据。例如 `first_instance = 5`、`instance_count = 3` 时，从绑定起点读取下标 5、6、7 的元素，Slang 的 `SV_InstanceID` 依次为 0、1、2。生成参数时应确保整个范围有效。示例用 `SV_InstanceID` 计算位置，不需要偏移实例数据，所以两条记录都写 0。
+- 派发记录写工作组数，组内线程数由同一个着色器的 `numthreads` 决定。各轴组数须满足目标设备上限，D3D12 每轴最多 65535。处理尾组时在着色器内检查边界。
 - 在渲染区间外派发，绑定计算程序和资源组。在 Main 或 Assist 队列的渲染区间内绘制，提前设置图形程序、视口、裁剪、顶点及所需索引缓冲。Compute 队列仅支持这三项中的派发。不要同时将同一命令的参数缓冲用作顶点、索引或着色器资源。
 - 在开始渲染前完成参数写入。跨队列先提交生产者，将其 `GetEvent()` 放入消费者的 `SubmitInfo::waits`。复用参数空间前也须保证前一批消费者已结束。多线程生成记录时避免并发覆盖相同字段。
 
 ## Windows 验证报告
 
-Windows 原生 Release，Ninja、MSVC，NVIDIA GeForce RTX 3090 Ti，驱动 621.47。Metal 未在本机编译或运行。
+在 GeForce RTX 4060 Laptop GPU 上，Debug 和 Release 的 D3D12、Vulkan 均通过 [间接命令测试](../../../../test/rhi/indirect_test.cpp)。Main 队列上传黑、红、绿三个实例，Assist 队列分别以 `first_instance = 1` 和 `2` 执行普通和索引间接绘制。回读图像左半为红色、右半为绿色，两次绘制的 `SV_InstanceID` 都从 0 开始。GPU 生成参数的示例继续覆盖零偏移。
+
+使用 Vulkan Profiles 单独关闭 `drawIndirectFirstInstance` 后，唯一的适配器从枚举结果中消失，自动选卡返回空。恢复该特性后可以正常创建设备。Metal 未在本机编译或运行。
+
+以下为加入非零实例偏移测试前的验证记录，使用 Windows 原生 Release、Ninja、MSVC、NVIDIA GeForce RTX 3090 Ti，驱动 621.47。
 
 | 项目 | 实际结果 |
 | --- | --- |

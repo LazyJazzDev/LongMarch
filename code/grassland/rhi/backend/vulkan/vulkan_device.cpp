@@ -157,6 +157,10 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
     ReportError(-1, "Vulkan RHI requires timelineSemaphore support.");
     return {};
   }
+  if (!enabled.Features().features.drawIndirectFirstInstance) {
+    ReportError(-1, "Vulkan RHI requires drawIndirectFirstInstance support.");
+    return {};
+  }
   if (!enabled.ScalarBlockLayout()) {
     ReportError(-1, "Vulkan RHI requires scalarBlockLayout for DX-compatible buffer layouts.");
     return {};

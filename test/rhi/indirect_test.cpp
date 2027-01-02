@@ -88,14 +88,18 @@ TEST_P(RhiIndirect, DispatchOffsetAndWorkgroupSizeOnComputeQueue) {
   }
 }
 
-TEST_P(RhiIndirect, AssistDrawsRetainCpuRecords) {
+TEST_P(RhiIndirect, AssistDrawsRetainCpuRecordsAndApplyFirstInstance) {
   ObjPtr<IQueue> queue = device_->GetQueue(QUEUE_TYPE_ASSIST);
   ObjPtr<IImage> image = device_->CreateImage({8, 4, IMAGE_FORMAT_R8G8B8A8_UNORM});
   const std::string source = R"(
-    float4 VSMain(uint id : SV_VertexID) : SV_Position {
-      return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+    struct Varying { float4 position : SV_Position; float3 color : COLOR0; };
+    Varying VSMain(RHI_INPUT(0, float2, color), uint id : SV_VertexID, uint instance : SV_InstanceID) {
+      Varying result;
+      result.position = float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+      result.color = float3(color, float(instance));
+      return result;
     }
-    float4 PSMain() : SV_Target0 { return float4(1,0,0,1); }
+    float4 PSMain(Varying input) : SV_Target0 { return float4(input.color, 1); }
   )";
   ObjPtr<IShader> vs = device_->CreateShaderFromSource(source, "VSMain", SHADER_STAGE_VERTEX);
   ObjPtr<IShader> ps = device_->CreateShaderFromSource(source, "PSMain", SHADER_STAGE_FRAGMENT);
@@ -104,20 +108,26 @@ TEST_P(RhiIndirect, AssistDrawsRetainCpuRecords) {
   desc.vertex_shader = vs.Get();
   desc.fragment_shader = ps.Get();
   desc.color_formats = {image->GetDesc().format};
+  desc.vertex_bindings = {{2 * sizeof(float), true}};
+  desc.vertex_attributes = {{0, 0, INPUT_TYPE_FLOAT2, 0}};
   ObjPtr<IProgram> program = device_->CreateProgram(desc);
-  const DrawIndirectArgs draw{3};
-  const DrawIndexedIndirectArgs indexed{3};
+  // Slot zero is black so ignoring either first_instance fails the pixel check.
+  const float colors[][2] = {{0, 0}, {1, 0}, {0, 1}};
+  const DrawIndirectArgs draw{3, 1, 0, 1};
+  const DrawIndexedIndirectArgs indexed{3, 1, 0, 0, 2};
   const uint16_t indices[] = {0, 1, 2, 0};
   ObjPtr<IBuffer> args = device_->CreateBuffer({sizeof(draw) + sizeof(indexed)});
   ObjPtr<IBuffer> index = device_->CreateBuffer({sizeof(indices)});
+  ObjPtr<IBuffer> instances = device_->CreateBuffer({sizeof(colors)});
   ObjPtr<IQueue> main_queue = device_->GetQueue(QUEUE_TYPE_MAIN);
-  ASSERT_TRUE(program && args && index && main_queue);
+  ASSERT_TRUE(program && args && index && instances && main_queue);
   Event ready;
   {
     ObjPtr<ICommandContext> upload = main_queue->CreateCommandContext();
     ASSERT_TRUE(upload && upload->CmdUploadBuffer(args.Get(), 0, &draw, sizeof(draw)));
     ASSERT_TRUE(upload->CmdUploadBuffer(args.Get(), sizeof(draw), &indexed, sizeof(indexed)));
     ASSERT_TRUE(upload->CmdUploadBuffer(index.Get(), 0, indices, sizeof(indices)));
+    ASSERT_TRUE(upload->CmdUploadBuffer(instances.Get(), 0, colors, sizeof(colors)));
     ObjPtr<ISubmissionToken> done = upload->Submit();
     ASSERT_TRUE(done);
     // The Main timeline remains alive and supplies the Assist queue dependency.
@@ -128,6 +138,7 @@ TEST_P(RhiIndirect, AssistDrawsRetainCpuRecords) {
   ASSERT_TRUE(commands->CmdBeginRendering(
       {{{image.Get(), ATTACHMENT_LOAD_OP_CLEAR, ATTACHMENT_STORE_OP_STORE, {0, 0, 0, 1}}}}));
   ASSERT_TRUE(commands->CmdSetViewport({0, 0, 8, 4}));
+  ASSERT_TRUE(commands->CmdBindVertexBuffer(0, instances.Get()));
   ASSERT_TRUE(commands->CmdSetScissor({0, 0, 4, 4}));
   ASSERT_TRUE(commands->CmdDrawIndirect(args.Get()));
   ASSERT_TRUE(commands->CmdSetScissor({4, 0, 4, 4}));
@@ -141,8 +152,12 @@ TEST_P(RhiIndirect, AssistDrawsRetainCpuRecords) {
   ASSERT_TRUE(token && token->WaitHost());
   uint8_t pixels[8 * 4 * 4]{};
   ASSERT_TRUE(data->CopyTo(pixels, sizeof(pixels)));
-  for (size_t i = 0; i < sizeof(pixels); i += 4)
-    EXPECT_EQ(pixels[i], 255);
+  for (size_t i = 0; i < sizeof(pixels); i += 4) {
+    const bool left = (i / 4) % 8 < 4;
+    EXPECT_EQ(pixels[i], left ? 255 : 0);
+    EXPECT_EQ(pixels[i + 1], left ? 0 : 255);
+    EXPECT_EQ(pixels[i + 2], 0);  // SV_InstanceID starts at zero in each draw.
+  }
 }
 
 TEST_P(RhiIndirect, RejectMissingScopeOrProgram) {

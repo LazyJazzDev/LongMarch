@@ -30,7 +30,7 @@ class IImage;
 
 // Binary records read by the GPU. The field order matches the corresponding
 // direct calls. first_index is in elements, vertex_offset is signed, and
-// first_instance must be zero (drawIndirectFirstInstance is optional on Vulkan).
+// first_instance selects the first element of each per-instance vertex binding.
 struct DrawIndirectArgs {
   uint32_t vertex_count{}, instance_count{1}, first_vertex{}, first_instance{};
 };
