@@ -43,7 +43,7 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   const auto attachment_support = depth ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL : D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
   if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) || !(support.Support1 & attachment_support))
     return nullptr;
-  D3D12_RESOURCE_DESC info{};
+  D3D12_RESOURCE_DESC1 info{};
   info.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   info.Width = desc.width;
   info.Height = desc.height;
@@ -59,8 +59,8 @@ IImage *D3D12AllocatedImageImpl::Create(ID3D12Device *device, const ImageDesc &r
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
   ComPtr<ID3D12Resource> image;
   ComPtr<D3D12MA::Allocation> allocation;
-  if (!Check(device->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_COMMON, nullptr, &allocation,
-                                                 IID_PPV_ARGS(&image)),
+  if (!Check(device->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_COMMON, nullptr, 0, nullptr,
+                                                  &allocation, IID_PPV_ARGS(&image)),
              "Allocate image"))
     return nullptr;
   auto attachment = CreateAttachmentView(device, image.Get());
@@ -90,12 +90,10 @@ void D3D12AllocatedImageImpl::InitializeD3D12Image(ImageDesc desc,
                                                    const void *device,
                                                    ID3D12Resource *image,
                                                    ObjectPtr<D3D12DescriptorPool::Lease> attachment,
-                                                   D3D12_RESOURCE_STATES default_state,
                                                    ID3D12Queue *queue) {
   InitializeImage(desc, queue);
   attachment_ = std::move(attachment);
   device_ = device;
-  default_state_ = default_state;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12AllocatedImageImpl::AttachmentView() const {
@@ -122,7 +120,4 @@ ID3D12Resource *D3D12AllocatedImageImpl::NativeImage() const {
   return image_.Get();
 }
 
-D3D12_RESOURCE_STATES D3D12AllocatedImageImpl::DefaultState() const {
-  return default_state_;
-}
 }  // namespace grassland::rhi::backend::d3d12

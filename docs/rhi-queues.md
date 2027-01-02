@@ -67,9 +67,10 @@ Assist submission never touches the image.
 ## First use of D3D12 images
 
 Creating an image submits no commands and never waits for GPU initialization.
-With the legacy resource barriers used here, [placed render targets and depth
+The D3D12 backend uses Enhanced Barriers and explicitly initializes metadata for
+[placed render targets and depth
 textures](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource#notes-on-the-required-resource-initialization)
-need metadata initialization. Committed textures and swapchain frames skip this
+on first use. Committed textures and swapchain frames skip this
 step. Initial texel values are unspecified. Write contents before reading them.
 
 The first submission using the image initializes it as a whole. The backend
@@ -84,7 +85,10 @@ Reading an image before fully overwriting it also requires the discard.
 
 When needed, the backend records a whole-image
 [`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
-for each image that still needs it. All discards in one submission share a
+for each image that still needs it. Texture barriers transition the whole image
+from `UNDEFINED` to the appropriate render target, depth/stencil write or UAV
+layout before the discard and restore `COMMON` afterwards.
+All discards in one submission share a
 single native command list and allocator borrowed from the pool. The submitting
 context acquires this pair only if at least one discard remains.
 

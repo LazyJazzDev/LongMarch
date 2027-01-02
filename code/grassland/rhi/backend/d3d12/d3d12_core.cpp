@@ -9,6 +9,14 @@ D3D12CoreImpl::D3D12CoreImpl() {
 }
 
 namespace {
+bool SupportsEnhancedBarriers(::ID3D12Device *device) {
+  // CreateResource3 requires the enhanced-barrier resource creation interface.
+  ComPtr<::ID3D12Device10> enhanced;
+  D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+  return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))) &&
+         options.EnhancedBarriersSupported && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&enhanced)));
+}
+
 bool DescribeDevice(IDXGIAdapter1 *adapter, ::ID3D12Device *device, PhysicalDevice &info) {
   DXGI_ADAPTER_DESC1 desc{};
   const HRESULT result = adapter->GetDesc1(&desc);
@@ -105,7 +113,8 @@ ICore *D3D12CoreImpl::CreateD3D12Core(const CoreDesc &desc) {
       return {};
     }
     ComPtr<::ID3D12Device> probe;
-    if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe))))
+    if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe))) ||
+        !SupportsEnhancedBarriers(probe.Get()))
       continue;
     PhysicalDevice info{};
     if (!DescribeDevice(adapter.Get(), probe.Get(), info))
@@ -123,17 +132,19 @@ std::vector<PhysicalDevice> D3D12CoreImpl::GetPhysicalDevices() const {
 }
 
 rhi::IDevice *D3D12CoreImpl::CreateDevice(int32_t device_idx) {
-#if !defined(NDEBUG)
   if (device_idx < 0 || static_cast<size_t>(device_idx) >= adapters_.size()) {
     ReportError(-1, "Physical device ID is out of range.");
     return {};
   }
-#endif
   const auto &adapter = adapters_[device_idx];
   ComPtr<::ID3D12Device> device;
   const HRESULT result = D3D12CreateDevice(adapter.native.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
   if (FAILED(result)) {
     ReportError(result, "D3D12CreateDevice failed.");
+    return {};
+  }
+  if (!SupportsEnhancedBarriers(device.Get())) {
+    ReportError(-1, "The D3D12 device does not support enhanced barriers.");
     return {};
   }
   // D3D12 exposes supported capabilities automatically; there is no Vulkan-style feature mask.

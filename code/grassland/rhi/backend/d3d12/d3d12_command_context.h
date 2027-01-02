@@ -7,6 +7,7 @@
 #include "grassland/rhi/backend/backend_mip_generator.h"
 #include "grassland/rhi/backend/d3d12/d3d12_binding_group.h"
 #include "grassland/rhi/backend/d3d12/d3d12_device.h"
+#include "grassland/rhi/backend/d3d12/d3d12_image_state.h"
 #include "grassland/rhi/backend/d3d12/d3d12_util.h"
 #include "grassland/rhi/rhi_acceleration_structure.h"
 #include "grassland/rhi/rhi_command_context.h"
@@ -143,29 +144,20 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool RecordImageInitialization();
   void SubmitAssistInitialization();
   bool TransitionImage(ID3D12Image *image,
-                       D3D12_RESOURCE_STATES state,
+                       D3D12_BARRIER_ACCESS access,
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 1,
                        bool initializes_whole_image = false);
-  bool TransitionResource(ID3D12Resource *resource,
-                          D3D12_RESOURCE_STATES state,
-                          D3D12_RESOURCE_STATES default_state,
-                          uint32_t first_mip = 0,
-                          uint32_t mip_count = 0,
-                          bool *first_access = nullptr);
-
-  struct ResourceState {
-    std::vector<D3D12_RESOURCE_STATES> current;
-    D3D12_RESOURCE_STATES default_state;
-  };
-
-  std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
+  bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
+  std::unordered_map<ID3D12Resource *, D3D12_RESOURCE_STATES> buffer_states_;
+  std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
+  std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
 
   struct CommandResources {
     ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12GraphicsCommandList7> list;
     bool closed{};
   };
 
@@ -174,7 +166,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
 
   CommandResources commands_;
   CommandResources init_commands_;
-  const ComPtr<ID3D12GraphicsCommandList> &list_{commands_.list};
+  const ComPtr<ID3D12GraphicsCommandList7> &list_{commands_.list};
 
   struct PendingImage {
     ID3D12Image *image;

@@ -21,7 +21,7 @@
 | 后端 | 调用及参数 | 同步及资源 |
 | --- | --- | --- |
 | Vulkan | `vkCmdDrawIndirect` 和 `vkCmdDrawIndexedIndirect` 可指定条数与步长，`vkCmdDispatchIndirect` 读取一条。绘制固定为 1 条，步长取记录大小，无需开启 multiDrawIndirect。 | 普通及 CUDA 共享缓冲增加 INDIRECT_BUFFER 用途。计算派发通过 DRAW_INDIRECT 阶段、INDIRECT_COMMAND_READ 访问同步。绘制的依赖并入开始渲染前的全图形阶段屏障，渲染中不额外插入缓冲屏障。 |
-| D3D12 | 都使用 `ExecuteIndirect`。设备预建 DRAW、DRAW_INDEXED、DISPATCH 三个签名，各只含一项操作，步长等于原生结构大小。执行上限为 1，无计数缓冲，无需修改根参数。 | 沿用已有资源状态跟踪，在执行时切换到 INDIRECT_ARGUMENT，覆盖上传或 UAV 写入后的读取。 |
+| D3D12 | 都使用 `ExecuteIndirect`。设备预建 DRAW、DRAW_INDEXED、DISPATCH 三个签名，各只含一项操作，步长等于原生结构大小。执行上限为 1，无计数缓冲，无需修改根参数。 | 图形和计算队列的增强缓冲屏障都将 `EXECUTE_INDIRECT` 同步阶段和 `INDIRECT_ARGUMENT` 访问纳入读取范围，覆盖上传或 UAV 写入后的间接读取以及读完后的再次写入。 |
 | Metal | 渲染编码器调用 `drawPrimitives` 和 `drawIndexedPrimitives` 的间接重载。后者还接收当前索引缓冲、索引格式及绑定偏移。计算编码器调用 `dispatchThreadgroups` 的间接重载。 | 组内线程尺寸由计算程序提供。使用独立串行计算编码器与受跟踪资源，写完参数后结束编码，再由渲染编码器读取。 |
 
 三个后端都能从 GPU 内存直接取参数，记录字段顺序相同。Metal 普通间接调用消费单条记录，Vulkan 多条绘制依赖可选特性，D3D12 可描述更复杂的签名。因此前端逐条调用，管线、绑定、拓扑和索引格式继续使用直接命令的设置。没有增加多命令计数缓冲或可编程签名接口。

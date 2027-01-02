@@ -143,6 +143,12 @@ TEST_P(RhiMip, EnumeratedCapabilitiesAgreeWithNativeDevice) {
     if (GetParam() == BACKEND_API_D3D12) {
       auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
       ASSERT_TRUE(native);
+      D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+      ASSERT_TRUE(SUCCEEDED(
+          native->NativeDevice()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options))));
+      EXPECT_TRUE(options.EnhancedBarriersSupported);
+      backend::d3d12::ComPtr<ID3D12Device10> enhanced;
+      EXPECT_TRUE(SUCCEEDED(native->NativeDevice()->QueryInterface(IID_PPV_ARGS(&enhanced))));
       EXPECT_EQ(mip.max_anisotropy, D3D12_MAX_MAXANISOTROPY);
       for (int index = IMAGE_FORMAT_UNKNOWN + 1; index < IMAGE_FORMAT_COUNT; ++index) {
         auto format = backend::d3d12::NativeImageFormat(static_cast<ImageFormat>(index));

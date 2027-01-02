@@ -20,7 +20,6 @@ class ID3D12Image : public IObject {
   static ObjectPtr<D3D12DescriptorPool::Lease> CreateAttachmentView(ID3D12Device *device, ID3D12Resource *image);
   virtual D3D12_CPU_DESCRIPTOR_HANDLE AttachmentView() const = 0;
   virtual ID3D12Resource *NativeImage() const = 0;
-  virtual D3D12_RESOURCE_STATES DefaultState() const = 0;
 };
 
 }  // namespace grassland::rhi::backend::d3d12

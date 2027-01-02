@@ -203,7 +203,7 @@ bool D3D12BottomLevelAccelerationStructureImpl::Allocate(
     return false;
   build_scratch_ = sizes.ScratchDataSizeInBytes;
   update_scratch_ = sizes.UpdateScratchDataSizeInBytes;
-  D3D12_RESOURCE_DESC info{};
+  D3D12_RESOURCE_DESC1 info{};
   info.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
   info.Width = compacted_size ? compacted_size : sizes.ResultDataMaxSizeInBytes;
   constexpr uint64_t alignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
@@ -212,24 +212,24 @@ bool D3D12BottomLevelAccelerationStructureImpl::Allocate(
   info.Width = (info.Width + alignment - 1) & ~(alignment - 1);
   info.Height = info.DepthOrArraySize = info.MipLevels = info.SampleDesc.Count = 1;
   info.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-  info.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  info.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
   D3D12MA::ALLOCATION_DESC memory{};
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-  if (!Check(
-          device_->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                                               nullptr, &allocation_, IID_PPV_ARGS(&resource_)),
-          "Allocate acceleration structure"))
+  if (!Check(device_->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+                                                   &allocation_, IID_PPV_ARGS(&resource_)),
+             "Allocate acceleration structure"))
     return false;
   if (allow_compaction_) {
     info.Width = sizeof(uint64_t);
-    if (!Check(device_->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                    &query_output_allocation_, IID_PPV_ARGS(&query_output_)),
+    info.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!Check(device_->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0,
+                                                     nullptr, &query_output_allocation_, IID_PPV_ARGS(&query_output_)),
                "Allocate compacted size output"))
       return false;
     memory.HeapType = D3D12_HEAP_TYPE_READBACK;
     info.Flags = D3D12_RESOURCE_FLAG_NONE;
-    if (!Check(device_->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                    &query_allocation_, IID_PPV_ARGS(&query_buffer_)),
+    if (!Check(device_->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0,
+                                                     nullptr, &query_allocation_, IID_PPV_ARGS(&query_buffer_)),
                "Allocate compacted size readback"))
       return false;
   }
@@ -255,7 +255,7 @@ bool D3D12TopLevelAccelerationStructureImpl::Allocate(
     return false;
   build_scratch_ = sizes.ScratchDataSizeInBytes;
   update_scratch_ = sizes.UpdateScratchDataSizeInBytes;
-  D3D12_RESOURCE_DESC info{};
+  D3D12_RESOURCE_DESC1 info{};
   info.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
   info.Width = compacted_size ? compacted_size : sizes.ResultDataMaxSizeInBytes;
   constexpr uint64_t alignment = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT;
@@ -264,24 +264,24 @@ bool D3D12TopLevelAccelerationStructureImpl::Allocate(
   info.Width = (info.Width + alignment - 1) & ~(alignment - 1);
   info.Height = info.DepthOrArraySize = info.MipLevels = info.SampleDesc.Count = 1;
   info.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-  info.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  info.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
   D3D12MA::ALLOCATION_DESC memory{};
   memory.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-  if (!Check(
-          device_->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                                               nullptr, &allocation_, IID_PPV_ARGS(&resource_)),
-          "Allocate acceleration structure"))
+  if (!Check(device_->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0, nullptr,
+                                                   &allocation_, IID_PPV_ARGS(&resource_)),
+             "Allocate acceleration structure"))
     return false;
   if (allow_compaction_) {
     info.Width = sizeof(uint64_t);
-    if (!Check(device_->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                    &query_output_allocation_, IID_PPV_ARGS(&query_output_)),
+    info.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!Check(device_->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0,
+                                                     nullptr, &query_output_allocation_, IID_PPV_ARGS(&query_output_)),
                "Allocate compacted size output"))
       return false;
     memory.HeapType = D3D12_HEAP_TYPE_READBACK;
     info.Flags = D3D12_RESOURCE_FLAG_NONE;
-    if (!Check(device_->Allocator()->CreateResource(&memory, &info, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                    &query_allocation_, IID_PPV_ARGS(&query_buffer_)),
+    if (!Check(device_->Allocator()->CreateResource3(&memory, &info, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, 0,
+                                                     nullptr, &query_allocation_, IID_PPV_ARGS(&query_buffer_)),
                "Allocate compacted size readback"))
       return false;
   }
