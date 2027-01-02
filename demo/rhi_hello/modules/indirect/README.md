@@ -26,7 +26,10 @@
 
 三个后端都能从 GPU 内存直接取参数，记录字段顺序相同。Metal 普通间接调用消费单条记录，Vulkan 多条绘制依赖可选特性，D3D12 可描述更复杂的签名。因此前端逐条调用，管线、绑定、拓扑和索引格式继续使用直接命令的设置。没有增加多命令计数缓冲或可编程签名接口。
 
-Vulkan 后端要求设备支持 `drawIndirectFirstInstance`。缺少该特性的设备不会出现在 `ICore::GetPhysicalDevices()` 中，也无法创建设备。调用方可以直接为两种间接绘制指定非零的 `first_instance`，无需查询额外能力。
+Vulkan 后端要求设备同时支持两项独立特性。缺少任一项的设备不会出现在 `ICore::GetPhysicalDevices()` 中，直接创建设备也会失败。
+
+- `drawIndirectFirstInstance` 允许普通和索引间接绘制使用非零的 `first_instance`。
+- `shaderDrawParameters` 允许 Slang 生成的着色器读取 `BaseVertex` 和 `BaseInstance`。Slang 用 `VertexIndex - BaseVertex` 计算 `SV_VertexID`，用 `InstanceIndex - BaseInstance` 计算 `SV_InstanceID`。直接绘制或将 `first_instance` 设为 0 也可能用到这项能力。
 
 ## 保持结果一致
 
@@ -41,7 +44,7 @@ Vulkan 后端要求设备支持 `drawIndirectFirstInstance`。缺少该特性的
 
 在 GeForce RTX 4060 Laptop GPU 上，Debug 和 Release 的 D3D12、Vulkan 均通过 [间接命令测试](../../../../test/rhi/indirect_test.cpp)。Main 队列上传黑、红、绿三个实例，Assist 队列分别以 `first_instance = 1` 和 `2` 执行普通和索引间接绘制。回读图像左半为红色、右半为绿色，两次绘制的 `SV_InstanceID` 都从 0 开始。GPU 生成参数的示例继续覆盖零偏移。
 
-使用 Vulkan Profiles 单独关闭 `drawIndirectFirstInstance` 后，唯一的适配器从枚举结果中消失，自动选卡返回空。恢复该特性后可以正常创建设备。Metal 未在本机编译或运行。
+使用 [Vulkan Profiles 回归测试](../../../../test/rhi/test_vulkan_rendering_paths.py) 分别关闭 `drawIndirectFirstInstance` 和 `shaderDrawParameters`。两种情况下，唯一的适配器均从枚举结果中消失，自动选卡返回空，直接创建也在调用 `vkCreateDevice` 前被拒绝。两项均可用时，设备创建和间接绘制均通过。Metal 未在本机编译或运行。
 
 以下为加入非零实例偏移测试前的验证记录，使用 Windows 原生 Release、Ninja、MSVC、NVIDIA GeForce RTX 3090 Ti，驱动 621.47。
 

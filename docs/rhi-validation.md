@@ -9,6 +9,12 @@ D3D12 Core owns the debug controller and disables the layer on destruction after
 caller-owned Devices have been released. Vulkan validation is configured per instance.
 Requested but unavailable D3D12/Vulkan validation fails Core creation.
 
+The Vulkan RHI requires both `drawIndirectFirstInstance` for nonzero indirect
+instance offsets and `shaderDrawParameters` for Slang's use of `BaseVertex`
+and `BaseInstance` in vertex shaders. These requirements apply to direct draws
+as well. Enumeration skips devices missing either feature. Device creation
+checks both again and reports the missing feature before calling `vkCreateDevice`.
+
 In both Debug and Release, the Vulkan backend logs the operation and aborts
 on negative `VkResult` values, including errors from VMA. For example, an
 allocation that reports `VK_ERROR_OUT_OF_DEVICE_MEMORY` terminates the process.
@@ -184,7 +190,7 @@ each module owns its window loop. Use the RHI download tests for readback valida
 Offscreen rendering and readback are covered by `test_rhi`:
 
 ```text
-test_rhi --gtest_filter=*RhiRasterizer*:*RhiDownload*
+test_rhi --gtest_filter=*RhiRasterizer*:*RhiDownload*:*RhiIndirect*:RhiEnumeration.RequiresBothDrawFeatures
 python test/rhi/test_vulkan_rendering_paths.py path/to/test_rhi
 ```
 
@@ -192,7 +198,10 @@ The Python check uses the Vulkan SDK API-dump, validation and Profiles layers to
 verify core dynamic rendering, KHR dynamic rendering and render-pass fallback.
 It checks offscreen winding and culling, consecutive depth passes, and late
 bindings after attachment writes, clears and transfers of different mips.
-It rejects any WSI calls.
+It also exercises GPU-generated indirect arguments and nonzero instance offsets
+on all three paths and rejects any WSI calls. On a device supporting both draw
+features, the script masks each one separately and verifies that enumeration
+and direct device creation reject the adapter before any native device is created.
 
 The RHI nbody module downloads GPU velocities asynchronously and plots a 100-bin speed
 histogram using the same binning and peak normalization as `nbody_cs`. Only one
