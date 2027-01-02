@@ -108,7 +108,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  bool ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value);
+  bool ClearColor(ID3D12Image *image, const ImageDesc &desc, const ClearColorValue &value);
   bool PrepareGroups();
 
   struct BoundGroup {
@@ -141,19 +141,18 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                        D3D12_RESOURCE_STATES state,
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 1,
-                       uint32_t initialized_planes = 0);
+                       bool initializes_whole_image = false);
   bool TransitionResource(ID3D12Resource *resource,
                           D3D12_RESOURCE_STATES state,
                           D3D12_RESOURCE_STATES default_state,
                           uint32_t first_mip = 0,
                           uint32_t mip_count = 0,
                           ID3D12Image *image = nullptr,
-                          uint32_t initialized_planes = 0);
+                          bool initializes_whole_image = false);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
     D3D12_RESOURCE_STATES default_state;
-    uint32_t initialized_subresources{};
   };
 
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
@@ -164,7 +163,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
 
   struct PendingImage {
     ID3D12Image *image;
-    const ResourceState *state;
+    bool needs_discard;
   };
 
   std::vector<PendingImage> pending_images_;

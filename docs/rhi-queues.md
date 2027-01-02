@@ -63,16 +63,22 @@ textures](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3
 need metadata initialization. Committed textures and swapchain frames skip this
 step. Initial texel values are unspecified. Write contents before reading them.
 
-The first submission using the image initializes it as a whole. No extra work is
-needed if the first access to every mip and plane is a full copy, clear or
-explicit discard. For example, uploading all mips in one context qualifies.
-Clearing only mip zero of a multi-mip image or overwriting after a read does not.
+The first submission using the image initializes it as a whole. The backend
+skips the extra discard only if the first command accessing the image covers
+all mips and planes by itself. For a single-mip color image, a full upload,
+clear or explicit discard at attachment load qualifies. A single-mip depth
+image needs a full depth clear, including stencil if the format has it.
 
-Otherwise the backend prepends a whole-image
+Later commands cannot change that decision. Uploading each mip separately
+still requires a whole-image discard, even if one context uploads every mip.
+Reading an image before fully overwriting it also requires the discard.
+
+When needed, the backend prepends a whole-image
 [`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
 to the same submission. Compute can discard UAV images directly. For targets
 without UAV support it submits the discards together on Assist and adds the
-resulting GPU event to Compute's waits. Depth clears still require Main or Assist.
+resulting GPU event to Compute's waits. This includes multi-mip uploads to
+non-UAV images. Depth clears still require Main or Assist.
 
 Contexts may be recorded in either order. Submit the first producer before its
 consumers and pass its event to other queues via `SubmitInfo::waits`, even if

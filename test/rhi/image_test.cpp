@@ -528,7 +528,7 @@ TEST(RhiD3D12Image, CommittedDepthDoesNotRequireDirectFirstUse) {
   ASSERT_TRUE(result->CopyTo(&value, sizeof(value)));
 }
 
-TEST(RhiD3D12Image, OnlyFullFirstComputeUploadsBypassAssistWithoutUav) {
+TEST(RhiD3D12Image, FirstComputeUploadMustCoverWholeImageToBypassAssistWithoutUav) {
   ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
   ASSERT_TRUE(core);
   const auto adapters = core->GetPhysicalDevices();
@@ -552,37 +552,44 @@ TEST(RhiD3D12Image, OnlyFullFirstComputeUploadsBypassAssistWithoutUav) {
     auto assist = native->GetNativeQueue(QUEUE_TYPE_ASSIST)->GetTimeline()->NativeFence();
     const std::array<uint32_t, 12> pixels{};
     const std::array<uint32_t, 3> pixel{5, 7, 11};
-    enum class FirstUse { AllMips, OneMip, ReadBeforeUpload };
-    for (auto use : {FirstUse::AllMips, FirstUse::OneMip, FirstUse::ReadBeforeUpload}) {
-      const auto before = assist->GetCompletedValue();
-      ObjPtr<IImage> image = device->CreateImage({2, 2, IMAGE_FORMAT_R32G32B32_UINT, 2});
+    enum class FirstUse { SingleMip, ReadThenUpload, BothMips, MipOneOnly };
+    for (auto use : {FirstUse::SingleMip, FirstUse::ReadThenUpload, FirstUse::BothMips, FirstUse::MipOneOnly}) {
+      SCOPED_TRACE(int(use));
+      const auto expected = assist->GetCompletedValue() + (use != FirstUse::SingleMip);
+      // The last mip is always 1x1. Only the first command can initialize the whole image.
+      const uint32_t last_mip = use == FirstUse::BothMips || use == FirstUse::MipOneOnly ? 1 : 0;
+      const uint32_t side = 1u << last_mip;
+      ObjPtr<IImage> image = device->CreateImage({side, side, IMAGE_FORMAT_R32G32B32_UINT, last_mip + 1});
       ASSERT_TRUE(image);
       auto target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(image.Get());
       if (!target->NeedsInitialization())
         GTEST_SKIP() << "The allocator used a committed RGB32_UINT texture";
       ObjPtr<ICommandContext> upload = compute->CreateCommandContext();
       ASSERT_TRUE(upload);
-      if (use == FirstUse::ReadBeforeUpload) {
+      if (use == FirstUse::ReadThenUpload) {
         ObjPtr<IDownloadToken> early = upload->CmdDownloadImage(image.Get());
         ASSERT_TRUE(early);
       }
-      if (use != FirstUse::OneMip)
+      if (use == FirstUse::BothMips)
         ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixels.data(), sizeof(pixels) / 2));
-      ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), 1));
+      ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), last_mip));
       ObjPtr<ISubmissionToken> done = upload->Submit();
       ASSERT_TRUE(done && done->WaitHost());
       EXPECT_FALSE(target->NeedsInitialization());
-      EXPECT_EQ(assist->GetCompletedValue(), before + (use != FirstUse::AllMips));
+      EXPECT_EQ(assist->GetCompletedValue(), expected);
 
       // A later access to mip zero must not discard the previously uploaded mip one.
       ObjPtr<ICommandContext> read = compute->CreateCommandContext();
       ASSERT_TRUE(read);
-      ObjPtr<IDownloadToken> base = read->CmdDownloadImage(image.Get());
-      ObjPtr<IDownloadToken> mip = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, 1});
-      ASSERT_TRUE(base && mip);
+      if (last_mip) {
+        ObjPtr<IDownloadToken> base = read->CmdDownloadImage(image.Get());
+        ASSERT_TRUE(base);
+      }
+      ObjPtr<IDownloadToken> mip = read->CmdDownloadImage(image.Get(), {0, 0, 1, 1, last_mip});
+      ASSERT_TRUE(mip);
       ObjPtr<ISubmissionToken> readback = read->Submit();
       ASSERT_TRUE(readback && readback->WaitHost());
-      EXPECT_EQ(assist->GetCompletedValue(), before + (use != FirstUse::AllMips));
+      EXPECT_EQ(assist->GetCompletedValue(), expected);
       std::array<uint32_t, 3> result{};
       ASSERT_TRUE(mip->CopyTo(result.data(), sizeof(result)));
       EXPECT_EQ(result, pixel);
