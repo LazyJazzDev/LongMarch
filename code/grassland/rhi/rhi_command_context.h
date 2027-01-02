@@ -14,7 +14,11 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::ICommandContext,
 
 namespace grassland::rhi {
 struct SubmitInfo {
-  // Borrowed for the duration of Submit.
+  // GPU waits, borrowed for the duration of Submit. Prefer ISubmissionToken::GetEvent().
+  // You may wait for a future queue value before its signal is submitted.
+  // You must ensure the signal will run without depending on this wait, even
+  // indirectly. Backend submissions can advance the timeline and introduce
+  // dependencies between queues. See docs/rhi-queues.md.
   std::vector<Event> waits;
 };
 

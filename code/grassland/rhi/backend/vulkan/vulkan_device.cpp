@@ -69,7 +69,7 @@ void VulkanDeviceImpl::WaitForProgress(const std::vector<Event> &next) {
   info.semaphoreCount = static_cast<uint32_t>(count);
   info.pSemaphores = semaphores.data();
   info.pValues = values.data();
-  vkWaitSemaphores(device_, &info, UINT64_MAX);
+  Check(vkWaitSemaphores(device_, &info, UINT64_MAX), "Wait for collector progress");
   // Consume the one-shot shutdown notification, then drain real GPU work.
   shutdown_consumed_ = stopping_;
 }
@@ -188,11 +188,7 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
   create.pQueueCreateInfos = queue_create.data();
   create.enabledExtensionCount = static_cast<uint32_t>(enabled.Extensions().size());
   create.ppEnabledExtensionNames = enabled.Extensions().data();
-  const VkResult result = vkCreateDevice(physical_device, &create, nullptr, &device->device_);
-  if (result != VK_SUCCESS) {
-    ReportError(result, "vkCreateDevice failed.");
-    return {};
-  }
+  Check(vkCreateDevice(physical_device, &create, nullptr, &device->device_), "vkCreateDevice");
   if (!device->procedures_.Load(device->device_, api_version, enabled))
     return {};
   const bool swapchain = std::any_of(enabled.Extensions().begin(), enabled.Extensions().end(), [](const char *name) {
@@ -458,6 +454,8 @@ void VulkanDeviceImpl::Collect() {
   std::vector<Event> next;
   next.reserve(queues_.size());
   for (;;) {
+    // A queue scanned before shutdown can still receive a final submission.
+    const bool stopping = stopping_.load();
     next.clear();
     bool empty = true;
     for (const auto &queue : queues_) {
@@ -471,7 +469,7 @@ void VulkanDeviceImpl::Collect() {
       if (!queue->CollectCompleted(completed, timeline_valid))
         empty = false;
     }
-    if (stopping_ && empty)
+    if (stopping && empty)
       return;
     WaitForProgress(next);
   }

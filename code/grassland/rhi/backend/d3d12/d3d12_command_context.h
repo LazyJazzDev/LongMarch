@@ -22,8 +22,6 @@ class ID3D12CommandContext : public IObject {
   } SubmitResult;
 
  public:
-  // Initialize compression metadata before exposing a newly allocated image.
-  virtual bool InitializeImage(IImage *image) = 0;
   virtual void BindDownloads(rhi::ISubmissionToken *submission) = 0;
   virtual void ReleaseDownloads() = 0;
   virtual bool Seal() = 0;
@@ -45,7 +43,6 @@ LONGMARCH_RHI_INTERFACE(grassland::rhi::backend::d3d12::ID3D12CommandContext,
 namespace grassland::rhi::backend::d3d12 {
 class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12CommandContext> {
  public:
-  bool InitializeImage(IImage *image) override;
   bool CmdBindRayTracingProgram(IRayTracingProgram *program) override;
   bool CmdDispatchRays(uint32_t width,
                        uint32_t height,
@@ -116,7 +113,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  bool ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value);
+  bool ClearColor(ID3D12Image *image, const ImageDesc &desc, const ClearColorValue &value);
   bool PrepareGroups();
 
   struct BoundGroup {
@@ -143,11 +140,19 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
+  bool RecordImageInitialization();
+  void SubmitAssistInitialization();
+  bool TransitionImage(ID3D12Image *image,
+                       D3D12_RESOURCE_STATES state,
+                       uint32_t first_mip = 0,
+                       uint32_t mip_count = 1,
+                       bool initializes_whole_image = false);
   bool TransitionResource(ID3D12Resource *resource,
                           D3D12_RESOURCE_STATES state,
                           D3D12_RESOURCE_STATES default_state,
                           uint32_t first_mip = 0,
-                          uint32_t mip_count = 0);
+                          uint32_t mip_count = 0,
+                          bool *first_access = nullptr);
 
   struct ResourceState {
     std::vector<D3D12_RESOURCE_STATES> current;
@@ -157,12 +162,29 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   std::unordered_map<ID3D12Resource *, ResourceState> resource_states_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
-  ComPtr<ID3D12CommandAllocator> allocator_;
-  ComPtr<ID3D12GraphicsCommandList> list_;
+
+  struct CommandResources {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    bool closed{};
+  };
+
+  bool AcquireCommands(CommandResources &commands, D3D12_COMMAND_LIST_TYPE type);
+  bool CloseCommands(CommandResources &commands);
+
+  CommandResources commands_;
+  CommandResources init_commands_;
+  const ComPtr<ID3D12GraphicsCommandList> &list_{commands_.list};
+
+  struct PendingImage {
+    ID3D12Image *image;
+    bool needs_discard;
+  };
+
+  std::vector<PendingImage> pending_images_;
+  bool init_requires_assist_{};
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
-  bool reusable_{};
-  bool closed_{};
 
  public:
   bool CmdDrawImGui(IWindow *window, IImage *target) override;

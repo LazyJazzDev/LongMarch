@@ -5,7 +5,10 @@
 #include <windows.h>
 #endif
 
+#include <cstdlib>
+
 #include "grassland/rhi/backend/vulkan/vulkan_util.h"
+
 #if defined(LONGMARCH_CUDA_RUNTIME) && defined(_WIN32)
 #include <vulkan/vulkan_win32.h>
 #endif
@@ -216,10 +219,11 @@ DeviceFeatures::DeviceFeatures(VkPhysicalDevice device, uint32_t api_version) {
 }
 
 bool Check(VkResult result, const char *operation) {
-  if (result == VK_SUCCESS)
-    return true;
-  ReportError(result, operation);
-  return false;
+  if (result < VK_SUCCESS) {
+    ReportError(result, operation);
+    std::abort();
+  }
+  return result == VK_SUCCESS;
 }
 
 DeviceFeatures::operator bool() const noexcept {
