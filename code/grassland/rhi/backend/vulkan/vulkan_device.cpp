@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdlib>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -50,9 +49,7 @@ void VulkanDeviceImpl::InterruptCollector() {
   VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
   signal.semaphore = collector_shutdown_;
   signal.value = 1;
-  // Without this signal an idle collector may never wake for join().
-  if (!Check(vkSignalSemaphore(device_, &signal), "Stop device collector"))
-    std::abort();
+  Check(vkSignalSemaphore(device_, &signal), "Stop device collector");
 }
 
 void VulkanDeviceImpl::WaitForProgress(const std::vector<Event> &next) {
@@ -72,7 +69,7 @@ void VulkanDeviceImpl::WaitForProgress(const std::vector<Event> &next) {
   info.semaphoreCount = static_cast<uint32_t>(count);
   info.pSemaphores = semaphores.data();
   info.pValues = values.data();
-  vkWaitSemaphores(device_, &info, UINT64_MAX);
+  Check(vkWaitSemaphores(device_, &info, UINT64_MAX), "Wait for collector progress");
   // Consume the one-shot shutdown notification, then drain real GPU work.
   shutdown_consumed_ = stopping_;
 }
@@ -191,11 +188,7 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
   create.pQueueCreateInfos = queue_create.data();
   create.enabledExtensionCount = static_cast<uint32_t>(enabled.Extensions().size());
   create.ppEnabledExtensionNames = enabled.Extensions().data();
-  const VkResult result = vkCreateDevice(physical_device, &create, nullptr, &device->device_);
-  if (result != VK_SUCCESS) {
-    ReportError(result, "vkCreateDevice failed.");
-    return {};
-  }
+  Check(vkCreateDevice(physical_device, &create, nullptr, &device->device_), "vkCreateDevice");
   if (!device->procedures_.Load(device->device_, api_version, enabled))
     return {};
   const bool swapchain = std::any_of(enabled.Extensions().begin(), enabled.Extensions().end(), [](const char *name) {

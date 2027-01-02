@@ -159,7 +159,7 @@ uint64_t VulkanBottomLevelAccelerationStructureImpl::ReadCompactedSize() const {
     return 0;
   const auto status = vkGetQueryPoolResults(device_->NativeDevice(), query_, 0, 1, sizeof(result), &result,
                                             sizeof(result), VK_QUERY_RESULT_64_BIT);
-  return status == VK_SUCCESS ? result : 0;
+  return Check(status, "Query compacted BLAS size") ? result : 0;
 }
 
 uint64_t VulkanTopLevelAccelerationStructureImpl::ReadCompactedSize() const {
@@ -168,7 +168,7 @@ uint64_t VulkanTopLevelAccelerationStructureImpl::ReadCompactedSize() const {
     return 0;
   const auto status = vkGetQueryPoolResults(device_->NativeDevice(), query_, 0, 1, sizeof(result), &result,
                                             sizeof(result), VK_QUERY_RESULT_64_BIT);
-  return status == VK_SUCCESS ? result : 0;
+  return Check(status, "Query compacted TLAS size") ? result : 0;
 }
 
 bool VulkanBottomLevelAccelerationStructureImpl::Allocate(const VkAccelerationStructureBuildGeometryInfoKHR &info,

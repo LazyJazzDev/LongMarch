@@ -9,6 +9,15 @@ D3D12 Core owns the debug controller and disables the layer on destruction after
 caller-owned Devices have been released. Vulkan validation is configured per instance.
 Requested but unavailable D3D12/Vulkan validation fails Core creation.
 
+In both Debug and Release, the Vulkan backend logs the operation and aborts
+on negative `VkResult` values, including errors from VMA. For example, an
+allocation that reports `VK_ERROR_OUT_OF_DEVICE_MEMORY` terminates the process.
+Handle a recoverable result at the specific call site before calling `Check`.
+Format probing skips `VK_ERROR_FORMAT_NOT_SUPPORTED`, and swapchain acquisition
+and presentation handle `VK_ERROR_OUT_OF_DATE_KHR` by invalidating the swapchain.
+Positive status codes retain their API meanings. A timed wait can expire,
+a query can be pending, and an incomplete enumeration is retried.
+
 Metal uses `MTLCommandBufferErrorOptionEncoderExecutionStatus` for every RHI command
 buffer when enabled, including queue-idle markers. Disabled Cores use no enhanced
 error options. Command-buffer failures log the native error description and, when
