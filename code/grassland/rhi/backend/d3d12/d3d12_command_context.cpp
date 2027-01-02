@@ -88,11 +88,8 @@ bool D3D12CommandContextImpl::TransitionImage(ID3D12Image *image,
   // Only the first access can avoid a discard. Both paths mark the image initialized on submission.
   if (first_access && image->NeedsInitialization()) {
     pending_images_.push_back({image, !initializes_whole_image});
-    // Keep Assist candidates first so the first remaining discard selects the queue for the batch.
-    if (compute_queue_ && !initializes_whole_image && !image->SupportsStorage()) {
-      std::swap(pending_images_[assist_image_count_], pending_images_.back());
-      ++assist_image_count_;
-    }
+    if (compute_queue_ && !initializes_whole_image && !image->SupportsStorage())
+      init_requires_assist_ = true;
   }
   return true;
 }
@@ -348,13 +345,12 @@ void DiscardImage(ID3D12GraphicsCommandList *list, ID3D12Image *image) {
 }  // namespace
 
 bool D3D12CommandContextImpl::RecordImageInitialization() {
-  for (size_t i = 0; i < pending_images_.size(); ++i) {
-    const auto &[image, needs_discard] = pending_images_[i];
-    // Another context may have initialized the image since recording.
+  for (const auto &[image, needs_discard] : pending_images_) {
+    // Skip images initialized since recording, keeping the recorded queue choice for the batch.
     if (!needs_discard || !image->NeedsInitialization())
       continue;
     if (!init_commands_.list) {
-      const auto type = i < assist_image_count_ ? D3D12_COMMAND_LIST_TYPE_DIRECT : list_->GetType();
+      const auto type = init_requires_assist_ ? D3D12_COMMAND_LIST_TYPE_DIRECT : list_->GetType();
       if (!AcquireCommands(init_commands_, type))
         return false;
     }
@@ -401,7 +397,7 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
     ID3D12CommandList *lists[2];
     UINT count = 0;
     if (init_commands_.list) {
-      if (compute_queue_ && init_commands_.list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
+      if (init_requires_assist_)
         SubmitAssistInitialization();
       else
         lists[count++] = init_commands_.list.Get();

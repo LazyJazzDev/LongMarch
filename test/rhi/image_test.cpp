@@ -546,7 +546,7 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   EXPECT_FLOAT_EQ(value, .75f);
 }
 
-TEST(RhiD3D12Image, ComputeUsesAssistOnlyForRemainingDiscards) {
+TEST(RhiD3D12Image, ComputeKeepsRecordedAssistChoiceUnlessNoDiscardsRemain) {
   ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
   ASSERT_TRUE(core);
   ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
@@ -558,27 +558,26 @@ TEST(RhiD3D12Image, ComputeUsesAssistOnlyForRemainingDiscards) {
   auto assist = native->GetNativeQueue(QUEUE_TYPE_ASSIST)->GetTimeline()->NativeFence();
   for (bool initialize_both : {false, true}) {
     SCOPED_TRACE(initialize_both);
-    ObjPtr<IImage> first = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
-    ObjPtr<IImage> second = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
+    ObjPtr<IImage> depth = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
     ObjPtr<IImage> color = device->CreateImage({4, 4, IMAGE_FORMAT_R32_SFLOAT, 2});
-    ASSERT_TRUE(first && second && color);
-    for (auto image : {first.Get(), second.Get(), color.Get()})
+    ASSERT_TRUE(depth && color);
+    for (auto image : {depth.Get(), color.Get()})
       if (!QueryInterfacePtr<backend::d3d12::ID3D12Image>(image)->NeedsInitialization())
         GTEST_SKIP() << "The allocator used a committed texture";
 
-    // Record two Assist candidates with a UAV discard between them.
+    // The depth read selects Assist for the whole batch, including the UAV discard.
     ObjPtr<ICommandContext> read = compute->CreateCommandContext();
     ASSERT_TRUE(read);
-    ObjPtr<IDownloadToken> depth = read->CmdDownloadImage(first.Get(), {0, 0, 1, 1});
-    ASSERT_TRUE(depth && read->CmdClearImage(color.Get(), {.5f, 0.f, 0.f, 1.f}));
-    ObjPtr<IDownloadToken> other = read->CmdDownloadImage(second.Get(), {0, 0, 1, 1});
-    ASSERT_TRUE(other);
+    ObjPtr<IDownloadToken> depth_pixel = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
+    ASSERT_TRUE(depth_pixel && read->CmdClearImage(color.Get(), {.5f, 0.f, 0.f, 1.f}));
+    ObjPtr<IDownloadToken> color_pixel = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1});
+    ASSERT_TRUE(color_pixel);
 
-    // Main initializes one or both depth images before Compute submits the recorded work.
+    // Main removes the depth discard. Only an empty batch skips the recorded Assist submission.
     ObjPtr<ICommandContext> write = main->CreateCommandContext();
-    ASSERT_TRUE(write && write->CmdClearImage(first.Get(), ClearDepthStencilValue{.25f, 0}));
+    ASSERT_TRUE(write && write->CmdClearImage(depth.Get(), ClearDepthStencilValue{.25f, 0}));
     if (initialize_both)
-      ASSERT_TRUE(write->CmdClearImage(second.Get(), ClearDepthStencilValue{.75f, 0}));
+      ASSERT_TRUE(write->CmdClearImage(color.Get(), {.75f, 0.f, 0.f, 1.f}));
     ObjPtr<ISubmissionToken> ready = write->Submit();
     ASSERT_TRUE(ready);
     const auto before = assist->GetCompletedValue();
@@ -586,12 +585,10 @@ TEST(RhiD3D12Image, ComputeUsesAssistOnlyForRemainingDiscards) {
     ASSERT_TRUE(done && done->WaitHost());
     EXPECT_EQ(assist->GetCompletedValue(), before + (initialize_both ? 0 : 1));
     float value{};
-    ASSERT_TRUE(depth->CopyTo(&value, sizeof(value)));
+    ASSERT_TRUE(depth_pixel->CopyTo(&value, sizeof(value)));
     EXPECT_FLOAT_EQ(value, .25f);
-    if (initialize_both) {
-      ASSERT_TRUE(other->CopyTo(&value, sizeof(value)));
-      EXPECT_FLOAT_EQ(value, .75f);
-    }
+    ASSERT_TRUE(color_pixel->CopyTo(&value, sizeof(value)));
+    EXPECT_FLOAT_EQ(value, .5f);
   }
 }
 

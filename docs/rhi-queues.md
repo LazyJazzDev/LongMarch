@@ -81,20 +81,22 @@ context acquires this pair only if at least one discard remains.
 
 - On Main or Assist, the initialization list executes immediately before the
   user list in the same batch.
-- On Compute, the backend flags images that need a discard and lack UAV
-  support during recording. At submission it skips images already initialized
-  by another context. If any flagged image still needs a discard, **all**
-  discards run on one DIRECT list on Assist, including those for UAV images.
-  Compute waits for the Assist signal before executing the user list.
-- Otherwise, Compute executes the initialization list locally before the user
-  list. A full upload of a single-mip non-UAV image never forces a separate
-  Assist submission. Depth clears still require Main or Assist.
+- During Compute recording, a single flag selects Assist for the whole batch
+  as soon as an image needs a discard and lacks UAV support. All remaining
+  discards run on one DIRECT list on Assist. Compute waits for the Assist
+  signal before executing the user list.
+- If the flag stays clear, Compute executes the initialization list locally.
+  A full upload of a single-mip non-UAV image does not set the flag.
+  Depth clears still require Main or Assist.
 
-For example, clearing only mip zero of a multi-mip UAV image and reading a
-new depth image on Compute sends both discards to Assist. If Main initializes
-the depth image before Compute submits, only the local UAV discard remains.
+At submission, the backend skips images already initialized by another
+context and keeps the queue chosen during recording. For example, a Compute
+context reads a new depth image and clears mip zero of a multi-mip UAV image.
+If Main initializes the depth image first, the UAV discard still runs on
+Assist. If Main initializes both images first, Compute submits its user list
+without an initialization list or an internal wait.
 
-The internal signal advances the Assist timeline once per batch. The matching
+Each internal Assist submission advances the Assist timeline once. The matching
 Compute wait leaves `SubmitInfo::waits` unchanged. Compute completion covers the
 Assist work, so the original context keeps both list/allocator pairs and the
 images alive together. There is no separate Assist context, submission token

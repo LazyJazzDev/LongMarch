@@ -177,7 +177,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   };
 
   std::vector<PendingImage> pending_images_;
-  size_t assist_image_count_{};
+  bool init_requires_assist_{};
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
 
