@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "format_support.h"
 #include "grassland/rhi/backend/backend_binding_group.h"
@@ -480,28 +481,39 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   // Use one image per attachment pool so each active page identifies a single image.
   ObjPtr<IImage> color = device->CreateImage({2, 2, IMAGE_FORMAT_R32_SFLOAT, 2});
   ASSERT_TRUE(color);
-  if (!QueryInterfacePtr<backend::d3d12::ID3D12Image>(color.Get())->NeedsInitialization())
+  auto color_target = QueryInterfacePtr<backend::d3d12::ID3D12Image>(color.Get());
+  if (!color_target->NeedsInitialization())
     GTEST_SKIP() << "The allocator used a committed texture for this small color target";
-  // Clearing only mip zero requires a local Compute discard alongside the Assist depth discard.
+  // Record the UAV image first. The later depth read must move both discards to one Assist list.
   ASSERT_TRUE(read->CmdClearImage(color.Get(), {.75f, 0.f, 0.f, 1.f}));
   ObjPtr<IDownloadToken> first = read->CmdDownloadImage(depth.Get(), {0, 0, 1, 1});
   ObjPtr<IDownloadToken> result = read->CmdDownloadImage(color.Get(), {0, 0, 1, 1});
-  ASSERT_TRUE(first && result && target->NeedsInitialization());
+  ASSERT_TRUE(first && result && target->NeedsInitialization() && color_target->NeedsInitialization());
+
+  // An extra Compute initialization list would take this pair until the submission retires.
+  using backend::d3d12::ComPtr;
+  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+  ComPtr<ID3D12CommandAllocator> spare_allocator, allocator;
+  ComPtr<ID3D12GraphicsCommandList> spare_list, list;
+  ASSERT_TRUE(native->AcquireCommandResources(spare_allocator, spare_list, D3D12_COMMAND_LIST_TYPE_COMPUTE));
+  ASSERT_TRUE(SUCCEEDED(spare_list->Close()));
+  native->RecycleCommandResources(spare_allocator, spare_list);
 
   // An explicit wait on an older Assist event must not hide the new dependency.
   const auto previous = initial->GetEvent();
   const SubmitInfo info{{previous}};
-  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
   auto queue = native->GetNativeQueue(QUEUE_TYPE_ASSIST);
-  backend::d3d12::ComPtr<ID3D12Fence> gate;
+  ComPtr<ID3D12Fence> gate;
   ASSERT_TRUE(SUCCEEDED(native->NativeDevice()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
   {
     std::lock_guard<std::mutex> lock(queue->QueueMutex());
     ASSERT_TRUE(SUCCEEDED(queue->NativeQueue()->Wait(gate.Get(), 1)));
   }
   ObjPtr<ISubmissionToken> done = read->Submit(info);
-  const bool pending = target->NeedsInitialization();
+  const bool acquired = native->AcquireCommandResources(allocator, list, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+  const bool pending = target->NeedsInitialization() || color_target->NeedsInitialization();
   target.Release();
+  color_target.Release();
   depth.Release();
   color.Release();
   read.Release();
@@ -511,6 +523,11 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   const auto color_pages = native->RTVPool().GetPageCounts().second;
   ASSERT_TRUE(SUCCEEDED(gate->Signal(1)));
   ASSERT_TRUE(done);
+  ASSERT_TRUE(acquired);
+  EXPECT_EQ(allocator.Get(), spare_allocator.Get());
+  EXPECT_EQ(list.Get(), spare_list.Get());
+  ASSERT_TRUE(SUCCEEDED(list->Close()));
+  native->RecycleCommandResources(std::move(allocator), std::move(list));
   EXPECT_FALSE(pending);
   ASSERT_EQ(info.waits.size(), 1u);
   EXPECT_EQ(info.waits.front().timeline, previous.timeline);
@@ -520,13 +537,62 @@ TEST(RhiD3D12Image, FirstComputeReadWaitsForAssistInitialization) {
   EXPECT_GT(color_pages, 0u);
   ASSERT_TRUE(done->WaitHost());
   EXPECT_EQ(queue->GetTimeline()->NativeFence()->GetCompletedValue(), previous.value + 1);
-  // Compute retirement releases both images, including the one initialized on Assist.
+  // Compute retirement releases both images initialized on Assist.
   EXPECT_EQ(native->DSVPool().GetPageCounts().second, 0u);
   EXPECT_EQ(native->RTVPool().GetPageCounts().second, 0u);
   float value{};
   ASSERT_TRUE(first->CopyTo(&value, sizeof(value)));
   ASSERT_TRUE(result->CopyTo(&value, sizeof(value)));
   EXPECT_FLOAT_EQ(value, .75f);
+}
+
+TEST(RhiD3D12Image, ComputeUsesAssistOnlyForRemainingDiscards) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12, {true});
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  ObjPtr<IQueue> main = device->GetQueue(QUEUE_TYPE_MAIN);
+  ObjPtr<IQueue> compute = device->GetQueue(QUEUE_TYPE_COMPUTE);
+  ASSERT_TRUE(main && compute);
+  auto native = QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get());
+  auto assist = native->GetNativeQueue(QUEUE_TYPE_ASSIST)->GetTimeline()->NativeFence();
+  for (bool initialize_both : {false, true}) {
+    SCOPED_TRACE(initialize_both);
+    ObjPtr<IImage> first = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
+    ObjPtr<IImage> second = device->CreateImage({4, 4, IMAGE_FORMAT_D32_SFLOAT});
+    ObjPtr<IImage> color = device->CreateImage({4, 4, IMAGE_FORMAT_R32_SFLOAT, 2});
+    ASSERT_TRUE(first && second && color);
+    for (auto image : {first.Get(), second.Get(), color.Get()})
+      if (!QueryInterfacePtr<backend::d3d12::ID3D12Image>(image)->NeedsInitialization())
+        GTEST_SKIP() << "The allocator used a committed texture";
+
+    // Record two Assist candidates with a UAV discard between them.
+    ObjPtr<ICommandContext> read = compute->CreateCommandContext();
+    ASSERT_TRUE(read);
+    ObjPtr<IDownloadToken> depth = read->CmdDownloadImage(first.Get(), {0, 0, 1, 1});
+    ASSERT_TRUE(depth && read->CmdClearImage(color.Get(), {.5f, 0.f, 0.f, 1.f}));
+    ObjPtr<IDownloadToken> other = read->CmdDownloadImage(second.Get(), {0, 0, 1, 1});
+    ASSERT_TRUE(other);
+
+    // Main initializes one or both depth images before Compute submits the recorded work.
+    ObjPtr<ICommandContext> write = main->CreateCommandContext();
+    ASSERT_TRUE(write && write->CmdClearImage(first.Get(), ClearDepthStencilValue{.25f, 0}));
+    if (initialize_both)
+      ASSERT_TRUE(write->CmdClearImage(second.Get(), ClearDepthStencilValue{.75f, 0}));
+    ObjPtr<ISubmissionToken> ready = write->Submit();
+    ASSERT_TRUE(ready);
+    const auto before = assist->GetCompletedValue();
+    ObjPtr<ISubmissionToken> done = read->Submit({{ready->GetEvent()}});
+    ASSERT_TRUE(done && done->WaitHost());
+    EXPECT_EQ(assist->GetCompletedValue(), before + (initialize_both ? 0 : 1));
+    float value{};
+    ASSERT_TRUE(depth->CopyTo(&value, sizeof(value)));
+    EXPECT_FLOAT_EQ(value, .25f);
+    if (initialize_both) {
+      ASSERT_TRUE(other->CopyTo(&value, sizeof(value)));
+      EXPECT_FLOAT_EQ(value, .75f);
+    }
+  }
 }
 
 TEST(RhiD3D12Image, CommittedDepthDoesNotRequireDirectFirstUse) {
@@ -598,9 +664,10 @@ TEST(RhiD3D12Image, FirstComputeUploadMustCoverWholeImageToBypassAssistWithoutUa
         ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixels.data(), sizeof(pixels) / 2));
       ASSERT_TRUE(upload->CmdUploadImage(image.Get(), pixel.data(), sizeof(pixel), last_mip));
       if (use == FirstUse::SingleMip) {
-        // A later read in the same context must not undo the full upload's discard exemption.
+        // The full non-UAV upload needs no discard, so this batch can keep its UAV discard on Compute.
         ObjPtr<IDownloadToken> after_upload = upload->CmdDownloadImage(image.Get());
-        ASSERT_TRUE(after_upload);
+        ObjPtr<IImage> color = device->CreateImage({2, 2, IMAGE_FORMAT_R32_SFLOAT, 2});
+        ASSERT_TRUE(after_upload && color && upload->CmdClearImage(color.Get(), {.5f, 0.f, 0.f, 1.f}));
       }
       ObjPtr<ISubmissionToken> done = upload->Submit();
       ASSERT_TRUE(done && done->WaitHost());

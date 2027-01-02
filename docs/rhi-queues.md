@@ -75,19 +75,30 @@ Reading an image before fully overwriting it also requires the discard.
 
 When needed, the backend records a whole-image
 [`DiscardResource`](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-discardresource)
-in a pooled native command list. The submitting context owns its user list
-and acquires up to two additional list/allocator pairs on demand.
+for each image that still needs it. All discards in one submission share a
+single native command list and allocator borrowed from the pool. The submitting
+context acquires this pair only if at least one discard remains.
 
-- On Main or Assist, and on Compute for UAV images, one initialization list
-  executes immediately before the user list in the same batch.
-- For non-UAV images on Compute, including multi-mip uploads, one DIRECT list
-  runs on Assist. Compute waits for its Assist timeline value before executing
-  either local list. Depth clears still require Main or Assist.
+- On Main or Assist, the initialization list executes immediately before the
+  user list in the same batch.
+- On Compute, the backend flags images that need a discard and lack UAV
+  support during recording. At submission it skips images already initialized
+  by another context. If any flagged image still needs a discard, **all**
+  discards run on one DIRECT list on Assist, including those for UAV images.
+  Compute waits for the Assist signal before executing the user list.
+- Otherwise, Compute executes the initialization list locally before the user
+  list. A full upload of a single-mip non-UAV image never forces a separate
+  Assist submission. Depth clears still require Main or Assist.
 
-The internal signal advances the Assist timeline. The matching Compute wait
-leaves `SubmitInfo::waits` unchanged. Compute completion covers the Assist work,
-so the original context keeps all three pairs and the images alive together.
-There is no separate Assist context, submission token or retirement record.
+For example, clearing only mip zero of a multi-mip UAV image and reading a
+new depth image on Compute sends both discards to Assist. If Main initializes
+the depth image before Compute submits, only the local UAV discard remains.
+
+The internal signal advances the Assist timeline once per batch. The matching
+Compute wait leaves `SubmitInfo::waits` unchanged. Compute completion covers the
+Assist work, so the original context keeps both list/allocator pairs and the
+images alive together. There is no separate Assist context, submission token
+or retirement record.
 
 The backend closes all lists and enqueues the caller's explicit waits before
 starting Assist work. Failure at this stage rejects the submission. Once the

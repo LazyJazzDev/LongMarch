@@ -40,7 +40,7 @@ D3D12CommandContextImpl::D3D12CommandContextImpl(ID3D12Queue *queue) : device_(q
 }
 
 D3D12CommandContextImpl::~D3D12CommandContextImpl() {
-  for (auto commands : {&commands_, &init_commands_, &assist_commands_}) {
+  for (auto commands : {&commands_, &init_commands_}) {
     if (commands->list && (commands->closed || SUCCEEDED(commands->list->Close())))
       device_->RecycleCommandResources(std::move(commands->allocator), std::move(commands->list));
   }
@@ -86,8 +86,14 @@ bool D3D12CommandContextImpl::TransitionImage(ID3D12Image *image,
   if (!TransitionResource(image->NativeImage(), state, image->DefaultState(), first_mip, mip_count, &first_access))
     return false;
   // Only the first access can avoid a discard. Both paths mark the image initialized on submission.
-  if (first_access && image->NeedsInitialization())
+  if (first_access && image->NeedsInitialization()) {
     pending_images_.push_back({image, !initializes_whole_image});
+    // Keep Assist candidates first so the first remaining discard selects the queue for the batch.
+    if (compute_queue_ && !initializes_whole_image && !image->SupportsStorage()) {
+      std::swap(pending_images_[assist_image_count_], pending_images_.back());
+      ++assist_image_count_;
+    }
+  }
   return true;
 }
 
@@ -342,18 +348,19 @@ void DiscardImage(ID3D12GraphicsCommandList *list, ID3D12Image *image) {
 }  // namespace
 
 bool D3D12CommandContextImpl::RecordImageInitialization() {
-  for (const auto &[image, needs_discard] : pending_images_) {
+  for (size_t i = 0; i < pending_images_.size(); ++i) {
+    const auto &[image, needs_discard] = pending_images_[i];
     // Another context may have initialized the image since recording.
     if (!needs_discard || !image->NeedsInitialization())
       continue;
-    const bool use_assist = compute_queue_ && !image->SupportsStorage();
-    auto &commands = use_assist ? assist_commands_ : init_commands_;
-    const auto type = compute_queue_ && !use_assist ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (!commands.list && !AcquireCommands(commands, type))
-      return false;
-    DiscardImage(commands.list.Get(), image);
+    if (!init_commands_.list) {
+      const auto type = i < assist_image_count_ ? D3D12_COMMAND_LIST_TYPE_DIRECT : list_->GetType();
+      if (!AcquireCommands(init_commands_, type))
+        return false;
+    }
+    DiscardImage(init_commands_.list.Get(), image);
   }
-  return CloseCommands(init_commands_) && CloseCommands(assist_commands_);
+  return CloseCommands(init_commands_);
 }
 
 void D3D12CommandContextImpl::SubmitAssistInitialization() {
@@ -361,10 +368,10 @@ void D3D12CommandContextImpl::SubmitAssistInitialization() {
   auto fence = assist->GetTimeline()->NativeFence();
   std::lock_guard<std::mutex> lock(assist->QueueMutex());
   const auto value = assist->NextSerial();
-  ID3D12CommandList *list = assist_commands_.list.Get();
+  ID3D12CommandList *list = init_commands_.list.Get();
   assist->NativeQueue()->ExecuteCommandLists(1, &list);
 
-  // Compute completion retires all three lists and their images. Once Assist has
+  // Compute completion retires both lists and their images. Once Assist has
   // started, returning a rejection here could recycle resources still in use.
   if (!Check(assist->NativeQueue()->Signal(fence, value), "Signal Assist image initialization") ||
       !Check(queue_->NativeQueue()->Wait(fence, value), "Wait for Assist image initialization"))
@@ -391,14 +398,16 @@ ID3D12CommandContext::SubmitResult D3D12CommandContextImpl::SubmitNative(const S
       if (!Check(queue->NativeQueue()->Wait(timeline->NativeFence(), wait.value), "Queue::Wait"))
         return SUBMIT_RESULT_REJECTED;
     }
-    if (assist_commands_.list)
-      SubmitAssistInitialization();
-    submission_failed_ = true;
     ID3D12CommandList *lists[2];
     UINT count = 0;
-    if (init_commands_.list)
-      lists[count++] = init_commands_.list.Get();
+    if (init_commands_.list) {
+      if (compute_queue_ && init_commands_.list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT)
+        SubmitAssistInitialization();
+      else
+        lists[count++] = init_commands_.list.Get();
+    }
     lists[count++] = list_.Get();
+    submission_failed_ = true;
     queue->NativeQueue()->ExecuteCommandLists(count, lists);
     MarkSubmitted();
     for (const auto &pending : pending_images_)
