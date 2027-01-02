@@ -84,6 +84,26 @@ Integer values never pass through float. Tests read back extreme signed/unsigned
 32-bit values, 8-bit negative values, depth/stencil, and interleaved clear/dispatch
 results.
 
+## Vulkan image layouts and late bindings
+
+A graphics binding group can be bound after `CmdBeginRendering`. By then the
+backend cannot change image layouts inside the pass. Just before native
+rendering begins, it restores pending non-attachment mips to their default
+layout. Ordinary images use `GENERAL` for both sampled and storage bindings.
+Swapchain images use `PRESENT_SRC_KHR` as their default and remain Main-only.
+
+Color and depth attachments use mip 0. When two passes reuse an attachment,
+that mip keeps its attachment layout and the backend still synchronizes the
+accesses. Other mips of the same image are restored independently. A draw
+must not bind an active attachment as a shader resource.
+
+Outside rendering, each operation transitions only the mips it needs.
+For example, an upload followed by a download can go directly from
+`TRANSFER_DST_OPTIMAL` to `TRANSFER_SRC_OPTIMAL`. Uploads and the end of a
+rendering scope leave the current layout in place. At the end of recording,
+the backend restores any remaining non-default layouts for the next submission.
+Cross-queue use still requires the appropriate [event waits](rhi-queues.md).
+
 ## Buffer and image readback
 
 Record downloads outside a rendering scope, before submitting the command context:
@@ -170,7 +190,9 @@ python test/rhi/test_vulkan_rendering_paths.py path/to/test_rhi
 
 The Python check uses the Vulkan SDK API-dump, validation and Profiles layers to
 verify core dynamic rendering, KHR dynamic rendering and render-pass fallback.
-It runs the existing offscreen winding/culling regression and rejects any WSI calls.
+It checks offscreen winding and culling, consecutive depth passes, and late
+bindings after attachment writes, clears and transfers of different mips.
+It rejects any WSI calls.
 
 The RHI nbody module downloads GPU velocities asynchronously and plots a 100-bin speed
 histogram using the same binning and peak normalization as `nbody_cs`. Only one
