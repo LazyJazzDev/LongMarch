@@ -149,6 +149,45 @@ void CheckIndependentRetirement(BackendAPI api) {
 TEST(RhiTimeline, D3D12RetiresMainWhileAssistIsBlockedAndWaitsForAnyOrAll) {
   CheckIndependentRetirement(BACKEND_API_D3D12);
 }
+
+TEST(RhiTimeline, D3D12DeviceReleaseDrainsLastSubmission) {
+  ObjPtr<ICore> core = CreateCore(BACKEND_API_D3D12);
+  ASSERT_TRUE(core);
+  ObjPtr<IDevice> device = core->CreateDeviceByAutoSelection();
+  ASSERT_TRUE(device);
+  // Keep only native fences alive across device release. All RHI children
+  // must be dropped while the last submission is still blocked on the GPU.
+  backend::d3d12::ComPtr<ID3D12Fence> gate, completed;
+  uint64_t submitted;
+  {
+    auto timeline = backend::d3d12::ID3D12Timeline::Create(
+        rhi::QueryInterfacePtr<backend::d3d12::ID3D12Device>(device.Get()).Get());
+    ASSERT_TRUE(timeline);
+    gate = timeline->NativeFence();
+    ObjPtr<IQueue> main = device->GetQueue(QUEUE_TYPE_MAIN);
+    ASSERT_TRUE(main);
+    ObjPtr<ICommandContext> commands = main->CreateCommandContext();
+    ASSERT_TRUE(commands);
+    ObjPtr<ISubmissionToken> done = commands->Submit({{{rhi::QueryInterfacePtr<ITimeline>(timeline.Get()).Get(), 1}}});
+    if (!done)
+      gate->Signal(1);
+    ASSERT_TRUE(done);
+    const auto event = done->GetEvent();
+    submitted = event.value;
+    completed = rhi::QueryInterfacePtr<backend::d3d12::ID3D12Timeline>(event.timeline)->NativeFence();
+  }
+
+  std::promise<void> started;
+  auto shutdown = std::async(std::launch::async, [&] {
+    started.set_value();
+    device.Release();
+    return completed->GetCompletedValue();
+  });
+  started.get_future().wait();
+  EXPECT_EQ(shutdown.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  EXPECT_EQ(gate->Signal(1), S_OK);
+  EXPECT_EQ(shutdown.get(), submitted);
+}
 #endif
 #ifdef LONGMARCH_VULKAN_ENABLED
 TEST(RhiTimeline, VulkanRetiresMainWhileAssistIsBlockedAndWaitsForAnyOrAll) {

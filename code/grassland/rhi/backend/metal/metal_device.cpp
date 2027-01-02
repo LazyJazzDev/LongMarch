@@ -215,6 +215,8 @@ void MetalDeviceImpl::Collect() {
   std::vector<Event> next;
   next.reserve(queues_.size());
   for (;;) {
+    // A queue scanned before shutdown can still receive a final submission.
+    const bool stopping = stopping_.load();
     next.clear();
     bool empty = true;
     for (const auto &queue : queues_) {
@@ -228,7 +230,7 @@ void MetalDeviceImpl::Collect() {
       if (!queue->CollectCompleted(completed, timeline_valid))
         empty = false;
     }
-    if (stopping_ && empty)
+    if (stopping && empty)
       return;
     WaitForProgress(next);
   }
