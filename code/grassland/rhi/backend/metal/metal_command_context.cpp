@@ -427,13 +427,17 @@ bool MetalCommandContextImpl::CmdBindComputeProgram(IComputeProgram *program) {
 }
 
 bool MetalCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
+  return Dispatch(x, y, z, nullptr, 0);
+}
+
+bool MetalCommandContextImpl::Dispatch(uint32_t x, uint32_t y, uint32_t z, MTL::Buffer *arguments, uint64_t offset) {
   if (sealed_ || encoder_ || !compute_program_ || recording_failed_) {
     recording_failed_ = true;
     return false;
   }
   if (!ValidateGroups())
     return false;
-  if (!x || !y || !z)
+  if (!arguments && (!x || !y || !z))
     return true;
   auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
   auto acceleration_resources = AccelerationResources();
@@ -448,7 +452,10 @@ bool MetalCommandContextImpl::CmdDispatch(uint32_t x, uint32_t y, uint32_t z) {
   for (uint32_t i = 0; i < groups_.size(); ++i)
     if (groups_[i])
       groups_[i]->Bind(encoder, i);
-  encoder->dispatchThreadgroups(MTL::Size::Make(x, y, z), compute_program_->ThreadGroupSize());
+  if (arguments)
+    encoder->dispatchThreadgroups(arguments, offset, compute_program_->ThreadGroupSize());
+  else
+    encoder->dispatchThreadgroups(MTL::Size::Make(x, y, z), compute_program_->ThreadGroupSize());
   // Separate serial encoders plus tracked resource residency synchronize dependent
   // dispatches, blits and rendering, including resources in argument buffers.
   encoder->endEncoding();
@@ -742,11 +749,11 @@ bool MetalCommandContextImpl::ValidateGroups() {
 }
 
 bool MetalCommandContextImpl::ValidateDraw(bool indexed) {
-#if !defined(NDEBUG)
   if (sealed_ || !program_ || !render_target_ || !viewport_set_ || !scissor_set_ || (indexed && !index_)) {
     recording_failed_ = true;
     return false;
   }
+#if !defined(NDEBUG)
   if (program_->GetDesc().color_formats != color_formats_ ||
       program_->GetDesc().depth_stencil.format != depth_format_ ||
       std::any_of(vertex_buffers_.begin(), vertex_buffers_.end(), [](const auto &binding) { return !binding.first; })) {
@@ -759,6 +766,45 @@ bool MetalCommandContextImpl::ValidateDraw(bool indexed) {
   for (auto resource : AccelerationResources())
     encoder_->useResource(resource, MTL::ResourceUsageRead, MTL::RenderStageVertex | MTL::RenderStageFragment);
   return !recording_failed_;
+}
+
+MTL::Buffer *MetalCommandContextImpl::PrepareIndirect(IBuffer *arguments, uint64_t offset, uint64_t stride) {
+  auto native = rhi::QueryInterfacePtr<IMetalBuffer>(arguments).Get();
+  if (sealed_ || !native || native->Owner() != device_ ||
+      !ValidIndirectRange(arguments->GetDesc().size, offset, stride) || !RetainResource(native)) {
+    recording_failed_ = true;
+    return nullptr;
+  }
+  return native->NativeBuffer();
+}
+
+bool MetalCommandContextImpl::CmdDrawIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!RequireGraphicsQueue() || !ValidateDraw(false))
+    return false;
+  auto buffer = PrepareIndirect(arguments, offset, sizeof(DrawIndirectArgs));
+  if (!buffer)
+    return false;
+  encoder_->drawPrimitives(NativePrimitiveTopology(program_->GetDesc().topology), buffer, offset);
+  return true;
+}
+
+bool MetalCommandContextImpl::CmdDrawIndexedIndirect(IBuffer *arguments, uint64_t offset) {
+  if (!RequireGraphicsQueue() || !ValidateDraw(true))
+    return false;
+  auto buffer = PrepareIndirect(arguments, offset, sizeof(DrawIndexedIndirectArgs));
+  if (!buffer)
+    return false;
+  encoder_->drawIndexedPrimitives(NativePrimitiveTopology(program_->GetDesc().topology),
+                                  index_format_ == INDEX_FORMAT_UINT16 ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32,
+                                  index_->NativeBuffer(), index_offset_, buffer, offset);
+  return true;
+}
+
+bool MetalCommandContextImpl::CmdDispatchIndirect(IBuffer *arguments, uint64_t offset) {
+  auto buffer = PrepareIndirect(arguments, offset, sizeof(DispatchIndirectArgs));
+  if (!buffer)
+    return false;
+  return Dispatch(0, 0, 0, buffer, offset);
 }
 
 bool MetalCommandContextImpl::CmdDraw(uint32_t vertex_count,

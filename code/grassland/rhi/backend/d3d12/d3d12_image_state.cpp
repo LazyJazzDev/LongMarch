@@ -62,14 +62,12 @@ D3D12TrackedImage::D3D12TrackedImage(ID3D12Resource *resource, const D3D12_RESOU
 bool D3D12TrackedImage::Transition(uint32_t first_mip,
                                    uint32_t mip_count,
                                    D3D12_BARRIER_ACCESS access,
-                                   uint32_t initialized_planes,
                                    std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
   if (first_mip >= states_.size() || mip_count > states_.size() - first_mip)
     return false;
   if (!mip_count)
     mip_count = static_cast<uint32_t>(states_.size()) - first_mip;
   restore_ |= Layout(access) != D3D12_BARRIER_LAYOUT_COMMON;
-  const auto plane_mask = (1u << planes_) - 1;
   // A write followed by either read must be visible to both. A later switch
   // between sampling and copying can then reuse the same access scope.
   const auto reads = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE;
@@ -77,14 +75,9 @@ bool D3D12TrackedImage::Transition(uint32_t first_mip,
   for (uint32_t mip = first_mip; mip < first_mip + mip_count; ++mip) {
     const auto before = states_[mip];
     states_[mip] = next;
-    // COMMON marks an untouched mip. Only complete first overwrites of all
-    // planes can satisfy the image's metadata initialization requirement.
-    if (before == D3D12_BARRIER_ACCESS_COMMON) {
-      if ((initialized_planes & plane_mask) == plane_mask)
-        ++initialized_mips_;
-      if (next == reads || next == D3D12_BARRIER_ACCESS_COPY_DEST)
-        continue;
-    }
+    // The first copy or shader read can use the initial COMMON layout directly.
+    if (before == D3D12_BARRIER_ACCESS_COMMON && (next == reads || next == D3D12_BARRIER_ACCESS_COPY_DEST))
+      continue;
     // Repeated UAV accesses and copies to the same mip still need ordering.
     if (before == next && (next == reads || next == D3D12_BARRIER_ACCESS_RENDER_TARGET))
       continue;
@@ -102,10 +95,6 @@ void D3D12TrackedImage::Restore(std::vector<D3D12_TEXTURE_BARRIER> &barriers) {
       Append(barriers, MakeBarrier(resource_, {mip, 1, 0, 1, 0, planes_}, states_[mip], D3D12_BARRIER_ACCESS_COMMON));
   }
   restore_ = false;
-}
-
-bool D3D12TrackedImage::FullyInitialized() const {
-  return initialized_mips_ == states_.size();
 }
 
 void EmitTextureBarriers(ID3D12GraphicsCommandList7 *list, std::vector<D3D12_TEXTURE_BARRIER> &barriers) {

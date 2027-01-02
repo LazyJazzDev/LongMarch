@@ -117,7 +117,8 @@ rhi::ICore *VulkanCoreImpl::CreateVulkanCore(const CoreDesc &desc) {
     DeviceFeatures features(device, device_version);
     if (!features)
       return {};
-    if (!features.TimelineSemaphore())
+    if (!features.TimelineSemaphore() || !features.Features().features.drawIndirectFirstInstance ||
+        !features.ShaderDrawParameters())
       continue;
     PhysicalDevice info{};
     info.name = properties.deviceName;
@@ -179,11 +180,12 @@ rhi::ICore *VulkanCoreImpl::CreateVulkanCore(const CoreDesc &desc) {
       const auto flags = format_properties.optimalTilingFeatures;
       const bool sampled = (flags & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
       VkImageFormatProperties image_properties{};
-      if (vkGetPhysicalDeviceImageFormatProperties(
-              device, native, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-              sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0,
-              &image_properties) != VK_SUCCESS)
+      const auto result = vkGetPhysicalDeviceImageFormatProperties(
+          device, native, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+          sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &image_properties);
+      if (result == VK_ERROR_FORMAT_NOT_SUPPORTED)
         continue;
+      Check(result, "Query image format properties");
       auto &entry = info.format_features[index];
       entry.max_mip_levels = image_properties.maxMipLevels;
       entry.sampled = sampled;

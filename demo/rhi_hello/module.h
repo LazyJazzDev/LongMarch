@@ -13,6 +13,7 @@ int RunPCF(grassland::rhi::IDevice *device);
 int RunTexture(grassland::rhi::IDevice *device);
 int RunBlend(grassland::rhi::IDevice *device);
 int RunNBody(grassland::rhi::IDevice *device);
+int RunIndirect(grassland::rhi::IDevice *device);
 int RunRayTracing(grassland::rhi::IDevice *device);
 int RunRayQuery(grassland::rhi::IDevice *device);
 int RunHDR(grassland::rhi::IDevice *device);

@@ -34,6 +34,9 @@
 namespace grassland::rhi::backend::vulkan {
 
 namespace {
+constexpr VkImageUsageFlags kSwapchainUsage =
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
 std::optional<WindowPresentationOption> PresentationFormat(VkSurfaceFormatKHR native) {
   if (native.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
     if (native.format == VK_FORMAT_R8G8B8A8_UNORM)
@@ -255,9 +258,8 @@ std::vector<WindowPresentationOption> VulkanWindowImpl::GetSupportedPresentation
   VkSurfaceCapabilitiesKHR caps{};
   if (!Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface_, &caps), "Surface capabilities"))
     return {};
-  if ((caps.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) !=
-      (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-    ReportError(-1, "Surface does not support color attachments and transfer clears.");
+  if ((caps.supportedUsageFlags & kSwapchainUsage) != kSwapchainUsage) {
+    ReportError(-1, "Surface lacks required color attachment, transfer or readback support.");
     return {};
   }
   std::vector<VkSurfaceFormatKHR> formats;
@@ -302,7 +304,8 @@ void VulkanWindowImpl::DestroySwapchain() {
   // Main queue idle covers submitted waits; acquisition itself is a presentation-engine operation.
   for (auto &sync : acquire_sync_) {
     if (sync.acquired)
-      vkWaitForFences(device_->NativeDevice(), 1, &sync.fence, VK_TRUE, UINT64_MAX);
+      Check(vkWaitForFences(device_->NativeDevice(), 1, &sync.fence, VK_TRUE, UINT64_MAX),
+            "Wait for swapchain acquisition before destruction");
     sync.submission_value = 0;
     if (sync.semaphore)
       vkDestroySemaphore(device_->NativeDevice(), sync.semaphore, nullptr);
@@ -335,9 +338,8 @@ bool VulkanWindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
   VkSurfaceCapabilitiesKHR caps{};
   if (!Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface_, &caps), "Surface capabilities"))
     return false;
-  if ((caps.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) !=
-      (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-    ReportError(-1, "Surface does not support color attachments and transfer clears.");
+  if ((caps.supportedUsageFlags & kSwapchainUsage) != kSwapchainUsage) {
+    ReportError(-1, "Surface lacks required color attachment, transfer or readback support.");
     return false;
   }
   std::vector<VkSurfaceFormatKHR> formats;
@@ -386,8 +388,7 @@ bool VulkanWindowImpl::RebuildNativeSwapChain(PresentMode requested_mode) {
         std::clamp(static_cast<uint32_t>(height), caps.minImageExtent.height, caps.maxImageExtent.height);
   }
   create.imageArrayLayers = 1;
-  create.imageUsage =
-      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  create.imageUsage = kSwapchainUsage;
   create.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
   create.preTransform = caps.currentTransform;
   for (auto alpha : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,

@@ -29,7 +29,7 @@ class ID3D12CommandContext : public IObject {
   virtual void MarkSubmitted() = 0;
   virtual bool WasSubmitted() const = 0;
   virtual void UpdatePresentedImages() = 0;
-  virtual SubmitResult SubmitNative(SubmitInfo &info, Event signal) = 0;
+  virtual SubmitResult SubmitNative(const SubmitInfo &info, Event signal) = 0;
   virtual SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) = 0;
 };
 
@@ -60,7 +60,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
       const std::vector<RayTracingInstance> &instances,
       AccelerationStructureBuildMode mode = ACCELERATION_STRUCTURE_BUILD) override;
   ~D3D12CommandContextImpl() override;
-  static D3D12CommandContextImpl *Create(ID3D12Queue *queue);
+  static ICommandContext *Create(ID3D12Queue *queue);
   IDownloadToken *CmdDownloadBuffer(IBuffer *buffer, uint64_t offset, uint64_t size) override;
   IDownloadToken *CmdDownloadImage(IImage *image, const ImageDownloadRegion &region = {}) override;
   bool CmdUploadBuffer(IBuffer *buffer, uint64_t offset, const void *data, uint64_t size) override;
@@ -90,13 +90,18 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                       uint32_t first_index = 0,
                       int32_t vertex_offset = 0,
                       uint32_t first_instance = 0) override;
+  bool CmdDrawIndirect(IBuffer *arguments, uint64_t offset = 0) override;
+  bool CmdDrawIndexedIndirect(IBuffer *arguments, uint64_t offset = 0) override;
+  bool CmdDispatchIndirect(IBuffer *arguments, uint64_t offset = 0) override;
   bool CmdClearImage(rhi::IImage *image, const ClearValue &value) override;
   bool CmdPresent(rhi::IWindow *window) override;
   void UpdatePresentedImages() override;
-  SubmitResult SubmitNative(SubmitInfo &info, Event signal) override;
+  SubmitResult SubmitNative(const SubmitInfo &info, Event signal) override;
   SubmissionStatus PollCompletion(Event signal, uint64_t completed, bool timeline_valid) override;
 
  private:
+  bool PrepareDraw(bool indexed);
+  bool ExecuteIndirect(IBuffer *arguments, uint64_t offset, D3D12_INDIRECT_ARGUMENT_TYPE type, uint64_t stride);
   bool RequireGraphicsQueue();
   bool compute_queue_{};
   const void *DeviceIdentity() const;
@@ -109,7 +114,7 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
                   uint64_t destination_offset,
                   uint64_t size);
   D3D12CommandContextImpl(ID3D12Queue *queue);
-  bool ClearColor(ID3D12Image *image, ImageFormat format, const ClearColorValue &value);
+  bool ClearColor(ID3D12Image *image, const ImageDesc &desc, const ClearColorValue &value);
   bool PrepareGroups();
 
   struct BoundGroup {
@@ -136,34 +141,42 @@ class D3D12CommandContextImpl final : public Object<rhi::ICommandContext, ID3D12
   bool PrepareDrawBuffers(bool indexed);
   bool viewport_set_{}, scissor_set_{}, index_bound_{};
   bool EndRecording();
-  bool PrepareImageInitialization(SubmitInfo &info);
-  void DiscardImage(ID3D12Image *image);
+  bool RecordImageInitialization();
+  void SubmitAssistInitialization();
   bool TransitionImage(ID3D12Image *image,
                        D3D12_BARRIER_ACCESS access,
                        uint32_t first_mip = 0,
                        uint32_t mip_count = 1,
-                       uint32_t initialized_planes = 0);
+                       bool initializes_whole_image = false);
   bool TransitionResource(ID3D12Resource *resource, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_STATES default_state);
   std::unordered_map<ID3D12Resource *, D3D12_RESOURCE_STATES> buffer_states_;
   std::unordered_map<ID3D12Resource *, D3D12TrackedImage> image_states_;
   std::vector<D3D12_TEXTURE_BARRIER> texture_barriers_;
   std::vector<std::pair<ID3D12Window *, ID3D12SwapChainImage *>> presents_;
   ID3D12Device *device_;
-  ComPtr<ID3D12CommandAllocator> allocator_;
-  ComPtr<ID3D12GraphicsCommandList> list_;
-  ComPtr<ID3D12GraphicsCommandList7> enhanced_list_;
+
+  struct CommandResources {
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList7> list;
+    bool closed{};
+  };
+
+  bool AcquireCommands(CommandResources &commands, D3D12_COMMAND_LIST_TYPE type);
+  bool CloseCommands(CommandResources &commands);
+
+  CommandResources commands_;
+  CommandResources init_commands_;
+  const ComPtr<ID3D12GraphicsCommandList7> &list_{commands_.list};
 
   struct PendingImage {
     ID3D12Image *image;
-    const D3D12TrackedImage *state;
+    bool needs_discard;
   };
 
   std::vector<PendingImage> pending_images_;
-  ObjectPtr<D3D12CommandContextImpl> init_commands_;
+  bool init_requires_assist_{};
   ComPtr<ID3D12GraphicsCommandList4> ray_list_;
   bool submission_failed_{};
-  bool reusable_{};
-  bool closed_{};
 
  public:
   bool CmdDrawImGui(IWindow *window, IImage *target) override;

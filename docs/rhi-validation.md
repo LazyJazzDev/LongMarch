@@ -9,6 +9,21 @@ D3D12 Core owns the debug controller and disables the layer on destruction after
 caller-owned Devices have been released. Vulkan validation is configured per instance.
 Requested but unavailable D3D12/Vulkan validation fails Core creation.
 
+The Vulkan RHI requires both `drawIndirectFirstInstance` for nonzero indirect
+instance offsets and `shaderDrawParameters` for Slang's use of `BaseVertex`
+and `BaseInstance` in vertex shaders. These requirements apply to direct draws
+as well. Enumeration skips devices missing either feature. Device creation
+checks both again and reports the missing feature before calling `vkCreateDevice`.
+
+In both Debug and Release, the Vulkan backend logs the operation and aborts
+on negative `VkResult` values, including errors from VMA. For example, an
+allocation that reports `VK_ERROR_OUT_OF_DEVICE_MEMORY` terminates the process.
+Handle a recoverable result at the specific call site before calling `Check`.
+Format probing skips `VK_ERROR_FORMAT_NOT_SUPPORTED`, and swapchain acquisition
+and presentation handle `VK_ERROR_OUT_OF_DATE_KHR` by invalidating the swapchain.
+Positive status codes retain their API meanings. A timed wait can expire,
+a query can be pending, and an incomplete enumeration is retried.
+
 Metal uses `MTLCommandBufferErrorOptionEncoderExecutionStatus` for every RHI command
 buffer when enabled, including queue-idle markers. Disabled Cores use no enhanced
 error options. Command-buffer failures log the native error description and, when
@@ -74,6 +89,26 @@ Floating color and depth/stencil clears use their respective native clear comman
 Integer values never pass through float. Tests read back extreme signed/unsigned
 32-bit values, 8-bit negative values, depth/stencil, and interleaved clear/dispatch
 results.
+
+## Vulkan image layouts and late bindings
+
+A graphics binding group can be bound after `CmdBeginRendering`. By then the
+backend cannot change image layouts inside the pass. Just before native
+rendering begins, it restores pending non-attachment mips to their default
+layout. Ordinary images use `GENERAL` for both sampled and storage bindings.
+Swapchain images use `PRESENT_SRC_KHR` as their default and remain Main-only.
+
+Color and depth attachments use mip 0. When two passes reuse an attachment,
+that mip keeps its attachment layout and the backend still synchronizes the
+accesses. Other mips of the same image are restored independently. A draw
+must not bind an active attachment as a shader resource.
+
+Outside rendering, each operation transitions only the mips it needs.
+For example, an upload followed by a download can go directly from
+`TRANSFER_DST_OPTIMAL` to `TRANSFER_SRC_OPTIMAL`. Uploads and the end of a
+rendering scope leave the current layout in place. At the end of recording,
+the backend restores any remaining non-default layouts for the next submission.
+Cross-queue use still requires the appropriate [event waits](rhi-queues.md).
 
 ## Buffer and image readback
 
@@ -155,13 +190,18 @@ each module owns its window loop. Use the RHI download tests for readback valida
 Offscreen rendering and readback are covered by `test_rhi`:
 
 ```text
-test_rhi --gtest_filter=*RhiRasterizer*:*RhiDownload*
+test_rhi --gtest_filter=*RhiRasterizer*:*RhiDownload*:*RhiIndirect*:RhiEnumeration.RequiresBothDrawFeatures
 python test/rhi/test_vulkan_rendering_paths.py path/to/test_rhi
 ```
 
 The Python check uses the Vulkan SDK API-dump, validation and Profiles layers to
 verify core dynamic rendering, KHR dynamic rendering and render-pass fallback.
-It runs the existing offscreen winding/culling regression and rejects any WSI calls.
+It checks offscreen winding and culling, consecutive depth passes, and late
+bindings after attachment writes, clears and transfers of different mips.
+It also exercises GPU-generated indirect arguments and nonzero instance offsets
+on all three paths and rejects any WSI calls. On a device supporting both draw
+features, the script masks each one separately and verifies that enumeration
+and direct device creation reject the adapter before any native device is created.
 
 The RHI nbody module downloads GPU velocities asynchronously and plots a 100-bin speed
 histogram using the same binning and peak normalization as `nbody_cs`. Only one

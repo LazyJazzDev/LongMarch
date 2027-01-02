@@ -1,7 +1,7 @@
-"""Exercise native, KHR and fallback rendering on a dynamic-rendering-capable GPU.
+"""Check device selection and native, KHR and fallback rendering on a Vulkan GPU.
 
 Requires the Vulkan SDK API-dump, validation and Profiles layers.
-Runs existing offscreen rasterizer tests; no desktop is required.
+Requires dynamic rendering and both RHI draw features. No desktop is required.
 Usage: python test_vulkan_rendering_paths.py <test_rhi>
 Profiles only constrain capabilities; the real driver still executes the commands.
 """
@@ -15,6 +15,12 @@ import subprocess
 import tempfile
 
 
+DRAW_FEATURES = {
+    "drawIndirectFirstInstance": "VkPhysicalDeviceFeatures",
+    "shaderDrawParameters": "VkPhysicalDeviceVulkan11Features",
+}
+
+
 def check_path(executable, mode, directory):
     settings = [
         "khronos_validation.validate_sync = true",
@@ -26,23 +32,21 @@ def check_path(executable, mode, directory):
     ]
     layers = ["VK_LAYER_LUNARG_api_dump", "VK_LAYER_KHRONOS_validation"]
     if mode != "core":
+        if mode in DRAW_FEATURES:
+            features = {DRAW_FEATURES[mode]: {mode: False}}
+            if mode == "shaderDrawParameters":
+                settings.append("khronos_profiles.exclude_device_extensions = VK_KHR_shader_draw_parameters")
+        else:
+            features = {"VkPhysicalDeviceDynamicRenderingFeatures": {"dynamicRendering": mode == "khr"}}
         profile = {
             "$schema": "https://schema.khronos.org/vulkan/profiles-0.8.2-312.json#",
-            "capabilities": {
-                "rendering": {
-                    "features": {
-                        "VkPhysicalDeviceDynamicRenderingFeatures": {
-                            "dynamicRendering": mode == "khr"
-                        }
-                    }
-                }
-            },
+            "capabilities": {"rendering": {"features": features}},
             "profiles": {
                 "VP_LONGMARCH_rendering": {
                     "version": 1,
                     "api-version": "1.2.0",
                     "label": "RHI rendering regression",
-                    "description": "Constrain dynamic rendering on real hardware",
+                    "description": "Constrain Vulkan features on real hardware",
                     "capabilities": ["rendering"],
                 }
             },
@@ -60,13 +64,30 @@ def check_path(executable, mode, directory):
     env["VK_INSTANCE_LAYERS"] = os.pathsep.join(layers)
     env["VK_LAYER_SETTINGS_PATH"] = str(directory)
     env.pop("LONGMARCH_RHI_WINDOW_TESTS", None)
+    if mode in DRAW_FEATURES:
+        tests = "RhiEnumeration.RequiresBothDrawFeatures"
+    else:
+        tests = (
+            "Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"
+            ":Backends/RhiPCF.LateBindingSamplesPreviousDepthAndPreservesUntouchedMip/*"
+            ":Backends/RhiIndirect.ComputeGeneratesBothDraws/*"
+            ":Backends/RhiIndirect.AssistDrawsRetainCpuRecordsAndApplyFirstInstance/*"
+        )
     result = subprocess.run(
-        [str(executable), "--gtest_filter=Backends/RhiRasterizer.WindingCullAndViewportAgreeWithGraphicsConvention/*"],
+        [str(executable), f"--gtest_filter={tests}"],
         env=env, capture_output=True, timeout=120,
     )
     output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
     if result.returncode or re.search(r"Validation Error|VUID-|SYNC-HAZARD|PROFILES ERROR", output):
         raise RuntimeError(f"{executable.name}/{mode}: execution or validation failed\n{output}")
+    if mode in DRAW_FEATURES:
+        # The mask applies to every adapter, including machines with multiple GPUs.
+        if "No physical device satisfies" not in output or f"requires {mode} support" not in output:
+            raise RuntimeError(f"{executable.name}: expected all adapters to lack {mode}\n{output}")
+        if "vkEnumeratePhysicalDevices(" not in output or "vkCreateDevice(" in output:
+            raise RuntimeError(f"{executable.name}: missing {mode} was not rejected before vkCreateDevice\n{output}")
+        print(f"{executable.name}: rejected device without {mode}", flush=True)
+        return
     commands = {
         "core": ("vkCmdBeginRendering(", "vkCmdEndRendering("),
         "khr": ("vkCmdBeginRenderingKHR(", "vkCmdEndRenderingKHR("),
@@ -79,6 +100,9 @@ def check_path(executable, mode, directory):
     for command in ("vkCreateRenderPass(", "vkCreateFramebuffer("):
         if bool(output.count(command)) != (mode == "fallback"):
             raise RuntimeError(f"{executable.name}/{mode}: unexpected {command} usage\n{output}")
+    for command in ("vkCmdDispatchIndirect(", "vkCmdDrawIndirect(", "vkCmdDrawIndexedIndirect("):
+        if command not in output:
+            raise RuntimeError(f"{executable.name}/{mode}: missing {command} call")
     for command in ("vkCreateSwapchainKHR(", "vkAcquireNextImageKHR(", "vkQueuePresentKHR(",
                     "vkCreateWin32SurfaceKHR(", "vkCreateXlibSurfaceKHR(", "vkCreateXcbSurfaceKHR(",
                     "vkCreateWaylandSurfaceKHR(", "vkCreateMetalSurfaceEXT("):
@@ -92,6 +116,6 @@ if __name__ == "__main__":
     parser.add_argument("executables", nargs="+", type=Path)
     args = parser.parse_args()
     for executable in args.executables:
-        for mode in ("core", "khr", "fallback"):
+        for mode in ("core", "khr", "fallback", *DRAW_FEATURES):
             with tempfile.TemporaryDirectory(prefix="longmarch-rendering-") as temporary:
                 check_path(executable.resolve(), mode, Path(temporary))

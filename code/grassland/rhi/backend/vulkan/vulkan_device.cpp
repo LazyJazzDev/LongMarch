@@ -69,7 +69,7 @@ void VulkanDeviceImpl::WaitForProgress(const std::vector<Event> &next) {
   info.semaphoreCount = static_cast<uint32_t>(count);
   info.pSemaphores = semaphores.data();
   info.pValues = values.data();
-  vkWaitSemaphores(device_, &info, UINT64_MAX);
+  Check(vkWaitSemaphores(device_, &info, UINT64_MAX), "Wait for collector progress");
   // Consume the one-shot shutdown notification, then drain real GPU work.
   shutdown_consumed_ = stopping_;
 }
@@ -157,6 +157,15 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
     ReportError(-1, "Vulkan RHI requires timelineSemaphore support.");
     return {};
   }
+  if (!enabled.Features().features.drawIndirectFirstInstance) {
+    ReportError(-1, "Vulkan RHI requires drawIndirectFirstInstance support.");
+    return {};
+  }
+  // Slang uses BaseVertex and BaseInstance for SV_VertexID and SV_InstanceID even in direct draws.
+  if (!enabled.ShaderDrawParameters()) {
+    ReportError(-1, "Vulkan RHI requires shaderDrawParameters support.");
+    return {};
+  }
   if (!enabled.ScalarBlockLayout()) {
     ReportError(-1, "Vulkan RHI requires scalarBlockLayout for DX-compatible buffer layouts.");
     return {};
@@ -188,11 +197,7 @@ rhi::IDevice *VulkanDeviceImpl::CreateVulkanDevice(grassland::rhi::PhysicalDevic
   create.pQueueCreateInfos = queue_create.data();
   create.enabledExtensionCount = static_cast<uint32_t>(enabled.Extensions().size());
   create.ppEnabledExtensionNames = enabled.Extensions().data();
-  const VkResult result = vkCreateDevice(physical_device, &create, nullptr, &device->device_);
-  if (result != VK_SUCCESS) {
-    ReportError(result, "vkCreateDevice failed.");
-    return {};
-  }
+  Check(vkCreateDevice(physical_device, &create, nullptr, &device->device_), "vkCreateDevice");
   if (!device->procedures_.Load(device->device_, api_version, enabled))
     return {};
   const bool swapchain = std::any_of(enabled.Extensions().begin(), enabled.Extensions().end(), [](const char *name) {
@@ -458,6 +463,8 @@ void VulkanDeviceImpl::Collect() {
   std::vector<Event> next;
   next.reserve(queues_.size());
   for (;;) {
+    // A queue scanned before shutdown can still receive a final submission.
+    const bool stopping = stopping_.load();
     next.clear();
     bool empty = true;
     for (const auto &queue : queues_) {
@@ -471,7 +478,7 @@ void VulkanDeviceImpl::Collect() {
       if (!queue->CollectCompleted(completed, timeline_valid))
         empty = false;
     }
-    if (stopping_ && empty)
+    if (stopping && empty)
       return;
     WaitForProgress(next);
   }

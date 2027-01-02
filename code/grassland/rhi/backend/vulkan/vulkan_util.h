@@ -42,6 +42,8 @@ VkDescriptorType NativeDescriptorType(BindingType type);
 VkFormat NativeImageFormat(ImageFormat format);
 VkImageAspectFlags ImageAspect(ImageFormat format);
 
+// Errors are fatal unless handled at the call site. Positive status codes
+// (e.g. VK_TIMEOUT) are nonfatal but do not indicate VK_SUCCESS.
 bool Check(VkResult result, const char *operation);
 
 template <typename T, typename Enumerate>
@@ -85,6 +87,7 @@ class DeviceFeatures final {
 
   bool RayQuery() const;
   bool TimelineSemaphore() const;
+  bool ShaderDrawParameters() const;
   bool ScalarBlockLayout() const;
   bool DynamicRendering() const;
   bool ExternalMemory() const;

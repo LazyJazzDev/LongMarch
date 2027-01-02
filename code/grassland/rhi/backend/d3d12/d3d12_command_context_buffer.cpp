@@ -38,7 +38,7 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
     const D3D12_GLOBAL_BARRIER barrier{D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST,
                                        D3D12_BARRIER_ACCESS_COPY_DEST};
     const D3D12_BARRIER_GROUP group{D3D12_BARRIER_TYPE_GLOBAL, 1, &barrier};
-    enhanced_list_->Barrier(1, &group);
+    list_->Barrier(1, &group);
     return true;
   }
   const auto previous = entry->second;
@@ -56,9 +56,9 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
       return {shading, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS};
 
     // Make writes visible to every later reader, including a second read of a different type.
-    BufferScope reads{shading | D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_SHADER_RESOURCE |
-                                                             D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
-                                                             D3D12_BARRIER_ACCESS_COPY_SOURCE};
+    BufferScope reads{shading | D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                      D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
+                          D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT};
     if (!compute_queue_) {
       reads.sync |= D3D12_BARRIER_SYNC_INDEX_INPUT;
       reads.access |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_INDEX_BUFFER;
@@ -68,7 +68,7 @@ bool D3D12CommandContextImpl::TransitionResource(ID3D12Resource *resource,
     return reads;
   };
   // Repeated UAV writes and copies also require a dependency even when the usage is unchanged.
-  SynchronizeBuffer(enhanced_list_.Get(), resource, scope(previous), scope(state));
+  SynchronizeBuffer(list_.Get(), resource, scope(previous), scope(state));
   entry->second = state;
   return true;
 }

@@ -82,7 +82,7 @@ bool D3D12CommandContextImpl::CmdBuildBottomLevelAccelerationStructure(
     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     build.SourceAccelerationStructureData = target->Address();
   }
-  BuildStructure(enhanced_list_.Get(), target->NativeResource(), scratch->NativeBuffer(), build);
+  BuildStructure(list_.Get(), target->NativeResource(), scratch->NativeBuffer(), build);
   return true;
 }
 
@@ -165,7 +165,7 @@ bool D3D12CommandContextImpl::CmdBuildTopLevelAccelerationStructure(ITopLevelAcc
     build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     build.SourceAccelerationStructureData = target->Address();
   }
-  BuildStructure(enhanced_list_.Get(), target->NativeResource(), scratch->NativeBuffer(), build);
+  BuildStructure(list_.Get(), target->NativeResource(), scratch->NativeBuffer(), build);
   return true;
 }
 
@@ -187,9 +187,9 @@ bool D3D12CommandContextImpl::CmdQueryCompactedSize(IAccelerationStructure *stru
   if (!TransitionResource(target->CompactionReadback(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST))
     return false;
   ray_list_->EmitRaytracingAccelerationStructurePostbuildInfo(&query, 1, &address);
-  SynchronizeBuffer(enhanced_list_.Get(), target->CompactionOutput(), emit, copy);
+  SynchronizeBuffer(list_.Get(), target->CompactionOutput(), emit, copy);
   list_->CopyBufferRegion(target->CompactionReadback(), 0, target->CompactionOutput(), 0, sizeof(uint64_t));
-  SynchronizeBuffer(enhanced_list_.Get(), target->CompactionOutput(), copy, emit);
+  SynchronizeBuffer(list_.Get(), target->CompactionOutput(), copy, emit);
   return true;
 }
 
@@ -221,10 +221,10 @@ bool D3D12CommandContextImpl::CmdCompactAccelerationStructure(IAccelerationStruc
   }
   const BufferScope write{D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
                           D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE};
-  SynchronizeBuffer(enhanced_list_.Get(), to->NativeResource(), structure_read, write);
+  SynchronizeBuffer(list_.Get(), to->NativeResource(), structure_read, write);
   ray_list_->CopyRaytracingAccelerationStructure(to->Address(), from->Address(),
                                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-  SynchronizeBuffer(enhanced_list_.Get(), to->NativeResource(), write, structure_read);
+  SynchronizeBuffer(list_.Get(), to->NativeResource(), write, structure_read);
   return true;
 }
 }  // namespace grassland::rhi::backend::d3d12
